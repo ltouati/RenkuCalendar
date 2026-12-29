@@ -65,6 +65,8 @@ Date	Calendar		Datum
 Time	Calendar		Uhrzeit
 Start	Calendar		Beginn
 End	Calendar		Ende
+Hour	Calendar		Stunde
+Minute	Calendar		Minute
 Repeat	Calendar		Wiederholung
 Alert	Calendar		Erinnerung
 Location	Calendar		Ort

@@ -65,6 +65,8 @@ Date	Calendar		Date
 Time	Calendar		Time
 Start	Calendar		Start
 End	Calendar		End
+Hour	Calendar		Hour
+Minute	Calendar		Minute
 Repeat	Calendar		Repeat
 Alert	Calendar		Alert
 Location	Calendar		Location

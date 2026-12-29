@@ -65,6 +65,8 @@ Date	Calendar		Fecha
 Time	Calendar		Hora
 Start	Calendar		Inicio
 End	Calendar		Fin
+Hour	Calendar		Hora
+Minute	Calendar		Minuto
 Repeat	Calendar		Repetición
 Alert	Calendar		Alerta
 Location	Calendar		Ubicación

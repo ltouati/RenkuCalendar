@@ -15,6 +15,8 @@ pub enum CalIcon {
     Check,
     ChevronLeft,
     ChevronRight,
+    Calendar,
+    Clock,
     GoogleBadge,
     AppleBadge,
     CalDavBadge,
@@ -55,6 +57,40 @@ fn rasterize_icon(icon: CalIcon, sz: u32, rgb: u32) -> AaCanvas {
         CalIcon::ChevronRight => {
             c.stroke_line(f * 0.36, f * 0.20, f * 0.66, f * 0.50, sw * 1.2, rgb);
             c.stroke_line(f * 0.66, f * 0.50, f * 0.36, f * 0.80, sw * 1.2, rgb);
+        }
+        CalIcon::Calendar => {
+            let l = f * 0.16;
+            let r = f * 0.84;
+            let t = f * 0.24;
+            let b = f * 0.84;
+            // Frame
+            c.stroke_line(l, t, r, t, sw, rgb);
+            c.stroke_line(r, t, r, b, sw, rgb);
+            c.stroke_line(r, b, l, b, sw, rgb);
+            c.stroke_line(l, b, l, t, sw, rgb);
+            // Header divider & top binding rings
+            c.stroke_line(l, f * 0.42, r, f * 0.42, sw * 0.9, rgb);
+            c.stroke_line(f * 0.34, f * 0.14, f * 0.34, f * 0.30, sw * 1.1, rgb);
+            c.stroke_line(f * 0.66, f * 0.14, f * 0.66, f * 0.30, sw * 1.1, rgb);
+            // Date dots
+            let dr = (f * 0.055).max(0.9);
+            c.fill_circle(f * 0.35, f * 0.58, dr, rgb);
+            c.fill_circle(f * 0.50, f * 0.58, dr, rgb);
+            c.fill_circle(f * 0.65, f * 0.58, dr, rgb);
+            c.fill_circle(f * 0.35, f * 0.72, dr, rgb);
+            c.fill_circle(f * 0.50, f * 0.72, dr, rgb);
+        }
+        CalIcon::Clock => {
+            c.stroke_circle_directional(
+                f * 0.50,
+                f * 0.50,
+                (f * 0.36 - sw * 0.5).max(1.0),
+                f * 0.36 + sw * 0.5,
+                rgb,
+                rgb,
+            );
+            c.stroke_line(f * 0.50, f * 0.50, f * 0.50, f * 0.28, sw, rgb);
+            c.stroke_line(f * 0.50, f * 0.50, f * 0.68, f * 0.56, sw, rgb);
         }
         CalIcon::GoogleBadge => {
             c.fill_circle(f * 0.50, f * 0.50, f * 0.45, 0x2B73E6);

@@ -65,6 +65,8 @@ Date	Calendar		日付
 Time	Calendar		時間
 Start	Calendar		開始
 End	Calendar		終了
+Hour	Calendar		時
+Minute	Calendar		分
 Repeat	Calendar		繰り返し
 Alert	Calendar		通知
 Location	Calendar		場所

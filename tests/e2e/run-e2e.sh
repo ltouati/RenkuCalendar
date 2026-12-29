@@ -172,8 +172,22 @@ cmd new
 sleep 400
 type Renku GUI E2E Event
 sleep 300
+cmd open-date-picker
+sleep 300
+marker $WORK/markers/m_cal_date_picker.txt
+sleep 900
+cmd pick-date 2026-12-30
+sleep 300
+cmd open-start-picker
+sleep 300
+marker $WORK/markers/m_cal_time_picker.txt
+sleep 900
+cmd pick-start 09:30
+sleep 200
+cmd pick-end 11:00
+sleep 200
 marker $WORK/markers/m_cal_new.txt
-sleep 1000
+sleep 600
 key enter
 sleep 500
 marker $WORK/markers/m_cal_saved.txt
@@ -190,15 +204,29 @@ EOF
   grep -q "modal=add_account" "$WORK/markers/m_cal_accounts.txt"
   e2e_screenshot calendar_modal_add_account
 
+  wait_marker "$WORK/markers/m_cal_date_picker.txt" 20
+  grep -q "picker=date" "$WORK/markers/m_cal_date_picker.txt"
+  e2e_screenshot calendar_modal_date_picker
+
+  wait_marker "$WORK/markers/m_cal_time_picker.txt" 20
+  grep -q "picker=start_time" "$WORK/markers/m_cal_time_picker.txt"
+  e2e_screenshot calendar_modal_time_picker
+
   wait_marker "$WORK/markers/m_cal_new.txt" 20
   grep -q "modal=edit_event" "$WORK/markers/m_cal_new.txt"
+  grep -q "draft=2026-12-30 09:30..11:00" "$WORK/markers/m_cal_new.txt"
   e2e_screenshot calendar_modal_new_event
 
   wait_marker "$WORK/markers/m_cal_saved.txt" 20
   grep -q "modal=none" "$WORK/markers/m_cal_saved.txt"
   wait "$PID" 2>/dev/null || true
 
-  /boot/system/bin/renku-calendar list --data-dir "$WORK/data" --from 2026-12-28 --to 2027-01-05 --json | grep -q '"Renku GUI E2E Event"'
+  local EV_JSON
+  EV_JSON="$(/boot/system/bin/renku-calendar list --data-dir "$WORK/data" --from 2026-12-28 --to 2027-01-05 --json)"
+  echo "$EV_JSON" | grep -q '"Renku GUI E2E Event"'
+  echo "$EV_JSON" | grep -q '"2026-12-30"'
+  echo "$EV_JSON" | grep -q '"09:30"'
+  echo "$EV_JSON" | grep -q '"11:00"'
 }
 
 case_calendar_drag_move_and_resize_persistence() {

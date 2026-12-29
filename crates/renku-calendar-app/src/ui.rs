@@ -13,6 +13,10 @@ use crate::drag::{
     grid_42_cell_for_point,
 };
 use crate::icons::{CalIcon, cal_icon_image};
+use crate::picker::{
+    apply_picked_end_time, apply_picked_start_time, format_duration_compact, step_picker_month,
+    step_time_minutes,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, FontWeight, InteractiveElement,
@@ -101,6 +105,14 @@ enum ActiveModal {
     None,
     EditEvent { editing_uid: Option<String> },
     AddAccount,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventPicker {
+    None,
+    Date,
+    StartTime,
+    EndTime,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -212,6 +224,9 @@ pub struct CalendarView {
     selected_event_uid: Option<String>,
     active_field: ActiveField,
     modal: ActiveModal,
+    event_picker: EventPicker,
+    picker_year: i32,
+    picker_month: u8,
     event_draft: EventDraft,
     account_draft: AccountDraft,
     context_menu: Option<ContextMenuPopup>,
@@ -272,6 +287,9 @@ impl CalendarView {
             selected_event_uid,
             active_field: ActiveField::None,
             modal: ActiveModal::None,
+            event_picker: EventPicker::None,
+            picker_year: today.year,
+            picker_month: today.month,
             event_draft: EventDraft::default(),
             account_draft: AccountDraft::default(),
             context_menu: None,
@@ -469,6 +487,7 @@ impl CalendarView {
     fn close_modal(&mut self) {
         self.account_draft.secret.clear();
         self.modal = ActiveModal::None;
+        self.event_picker = EventPicker::None;
         self.active_field = ActiveField::None;
     }
 
@@ -492,6 +511,9 @@ impl CalendarView {
             repeat: None,
             alert_minutes: Some(15),
         };
+        self.picker_year = self.focus_date.year;
+        self.picker_month = self.focus_date.month;
+        self.event_picker = EventPicker::None;
         self.modal = ActiveModal::EditEvent { editing_uid: None };
         self.active_field = ActiveField::EvTitle;
         self.context_menu = None;
@@ -502,6 +524,9 @@ impl CalendarView {
         let Some(ev) = self.selected_event().cloned() else {
             return;
         };
+        self.picker_year = ev.start_date.year;
+        self.picker_month = ev.start_date.month;
+        self.event_picker = EventPicker::None;
         self.event_draft = EventDraft {
             title: ev.title,
             date_str: ev.start_date.to_iso(),
@@ -520,6 +545,60 @@ impl CalendarView {
         self.active_field = ActiveField::EvTitle;
         self.context_menu = None;
         cx.notify();
+    }
+
+    fn toggle_event_picker(&mut self, picker: EventPicker, cx: &mut Context<Self>) {
+        if self.event_picker == picker {
+            self.event_picker = EventPicker::None;
+        } else {
+            if picker == EventPicker::Date {
+                let d = CivilDate::parse(&self.event_draft.date_str).unwrap_or(self.focus_date);
+                self.picker_year = d.year;
+                self.picker_month = d.month;
+            }
+            self.event_picker = picker;
+            self.active_field = match picker {
+                EventPicker::Date => ActiveField::EvDate,
+                EventPicker::StartTime => ActiveField::EvStart,
+                EventPicker::EndTime => ActiveField::EvEnd,
+                EventPicker::None => self.active_field,
+            };
+        }
+        cx.notify();
+    }
+
+    fn pick_event_date(&mut self, date: CivilDate, cx: &mut Context<Self>) {
+        self.event_draft.date_str = date.to_iso();
+        self.picker_year = date.year;
+        self.picker_month = date.month;
+        self.event_picker = EventPicker::None;
+        cx.notify();
+    }
+
+    fn pick_event_time(&mut self, is_end: bool, new_time: CivilTime, cx: &mut Context<Self>) {
+        let cur_start =
+            CivilTime::parse(&self.event_draft.start_str).unwrap_or(CivilTime { hour: 14, minute: 0 });
+        let cur_end =
+            CivilTime::parse(&self.event_draft.end_str).unwrap_or(CivilTime { hour: 15, minute: 0 });
+        if is_end {
+            let clamped = apply_picked_end_time(cur_start, new_time);
+            self.event_draft.end_str = clamped.to_hhmm();
+        } else {
+            let (ns, ne) = apply_picked_start_time(cur_start, cur_end, new_time);
+            self.event_draft.start_str = ns.to_hhmm();
+            self.event_draft.end_str = ne.to_hhmm();
+        }
+        cx.notify();
+    }
+
+    fn step_event_time(&mut self, is_end: bool, delta_minutes: i32, cx: &mut Context<Self>) {
+        let cur = if is_end {
+            CivilTime::parse(&self.event_draft.end_str).unwrap_or(CivilTime { hour: 15, minute: 0 })
+        } else {
+            CivilTime::parse(&self.event_draft.start_str).unwrap_or(CivilTime { hour: 14, minute: 0 })
+        };
+        let next = step_time_minutes(cur, delta_minutes);
+        self.pick_event_time(is_end, next, cx);
     }
 
     fn open_add_account_modal(&mut self, cx: &mut Context<Self>) {
@@ -1266,6 +1345,24 @@ impl CalendarView {
                         && let Some(uid) = self.selected_event_uid.clone()
                     {
                         self.apply_drag_resize(&uid, new_end, cx);
+                    } else if other == "open-date-picker" {
+                        self.toggle_event_picker(EventPicker::Date, cx);
+                    } else if other == "open-start-picker" {
+                        self.toggle_event_picker(EventPicker::StartTime, cx);
+                    } else if other == "open-end-picker" {
+                        self.toggle_event_picker(EventPicker::EndTime, cx);
+                    } else if let Some(rest) = other.strip_prefix("pick-date ")
+                        && let Some(d) = CivilDate::parse(rest.trim())
+                    {
+                        self.pick_event_date(d, cx);
+                    } else if let Some(rest) = other.strip_prefix("pick-start ")
+                        && let Some(t) = CivilTime::parse(rest.trim())
+                    {
+                        self.pick_event_time(false, t, cx);
+                    } else if let Some(rest) = other.strip_prefix("pick-end ")
+                        && let Some(t) = CivilTime::parse(rest.trim())
+                    {
+                        self.pick_event_time(true, t, cx);
                     }
                 }
             },
@@ -1274,6 +1371,12 @@ impl CalendarView {
                     ActiveModal::None => "none",
                     ActiveModal::EditEvent { .. } => "edit_event",
                     ActiveModal::AddAccount => "add_account",
+                };
+                let picker = match self.event_picker {
+                    EventPicker::None => "none",
+                    EventPicker::Date => "date",
+                    EventPicker::StartTime => "start_time",
+                    EventPicker::EndTime => "end_time",
                 };
                 let view = match self.view_mode {
                     CalendarViewMode::Day => "day",
@@ -1286,11 +1389,15 @@ impl CalendarView {
                     .map(|e| format!("{} {}..{}", e.start_date, e.start_time, e.end_time))
                     .unwrap_or_else(|| "none".to_string());
                 let content = format!(
-                    "events={} accounts={} view={} modal={} selected={}\n",
+                    "events={} accounts={} view={} modal={} picker={} draft={} {}..{} selected={}\n",
                     self.workspace.events.len(),
                     self.workspace.accounts.len(),
                     view,
                     modal,
+                    picker,
+                    self.event_draft.date_str,
+                    self.event_draft.start_str,
+                    self.event_draft.end_str,
                     sel_info
                 );
                 write_e2e_marker(&path, &content);
@@ -1303,6 +1410,8 @@ impl CalendarView {
             "escape" => {
                 if self.event_drag.take().is_some() {
                     // Cancel active event drag without modifying the event.
+                } else if self.event_picker != EventPicker::None {
+                    self.event_picker = EventPicker::None;
                 } else if self.menu_state.open_menu.is_some() {
                     self.menu_state.close();
                 } else if self.context_menu.is_some() {
@@ -1332,6 +1441,18 @@ impl CalendarView {
                     (cur + 1) % FIELDS.len()
                 };
                 self.active_field = FIELDS[next];
+                self.event_picker = match self.active_field {
+                    ActiveField::EvDate => {
+                        let d = CivilDate::parse(&self.event_draft.date_str)
+                            .unwrap_or(self.focus_date);
+                        self.picker_year = d.year;
+                        self.picker_month = d.month;
+                        EventPicker::Date
+                    }
+                    ActiveField::EvStart if !self.event_draft.all_day => EventPicker::StartTime,
+                    ActiveField::EvEnd if !self.event_draft.all_day => EventPicker::EndTime,
+                    _ => EventPicker::None,
+                };
                 cx.notify();
             }
             "tab" if self.modal == ActiveModal::AddAccount => {
@@ -3831,6 +3952,7 @@ impl CalendarView {
                             MouseButton::Left,
                             cx.listener(move |this, _ev, _w, cx| {
                                 this.active_field = field;
+                                this.event_picker = EventPicker::None;
                                 cx.notify();
                             }),
                         )
@@ -4112,8 +4234,38 @@ impl CalendarView {
                 } else {
                     self.tr("New Event")
                 };
-                div()
-                    .w(px(s(440.0)))
+                let all_day = self.event_draft.all_day;
+                let date_open = self.event_picker == EventPicker::Date;
+                let start_open = self.event_picker == EventPicker::StartTime;
+                let end_open = self.event_picker == EventPicker::EndTime;
+                let picker_tint = soft_tint_rgb(accent, bg_card, dark);
+
+                let date_display = if self.active_field == ActiveField::EvDate && !date_open {
+                    format!("{}|", self.event_draft.date_str)
+                } else if let Some(d) = CivilDate::parse(&self.event_draft.date_str) {
+                    format!(
+                        "{}, {} {}, {}",
+                        self.tr(CivilDate::weekday_short_key(d.weekday_mon0())),
+                        self.tr(CivilDate::month_short_key(d.month)),
+                        d.day,
+                        d.year
+                    )
+                } else {
+                    self.event_draft.date_str.clone()
+                };
+                let start_display = if self.active_field == ActiveField::EvStart && !start_open {
+                    format!("{}|", self.event_draft.start_str)
+                } else {
+                    self.event_draft.start_str.clone()
+                };
+                let end_display = if self.active_field == ActiveField::EvEnd && !end_open {
+                    format!("{}|", self.event_draft.end_str)
+                } else {
+                    self.event_draft.end_str.clone()
+                };
+
+                let mut modal_box = div()
+                    .w(px(s(468.0)))
                     .p(px(s(18.0)))
                     .rounded(px(9.0))
                     .bg(rgb(bg_card))
@@ -4124,10 +4276,69 @@ impl CalendarView {
                     .gap(px(s(10.0)))
                     .child(
                         div()
-                            .text_size(px((font_sz * 1.25).round()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(fg))
-                            .child(heading.to_string()),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px((font_sz * 1.25).round()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(fg))
+                                    .child(heading.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("ev-toggle-allday")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(s(6.0)))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.event_draft.all_day = !this.event_draft.all_day;
+                                            if this.event_draft.all_day
+                                                && matches!(
+                                                    this.event_picker,
+                                                    EventPicker::StartTime | EventPicker::EndTime
+                                                )
+                                            {
+                                                this.event_picker = EventPicker::None;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(s(14.0)))
+                                            .h(px(s(14.0)))
+                                            .rounded(px(3.5))
+                                            .bg(rgb(if all_day { accent } else { bg_card }))
+                                            .border_1()
+                                            .border_color(rgb(if all_day { accent } else { border }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(all_day, |el| {
+                                                el.child(
+                                                    img(cal_icon_image(
+                                                        CalIcon::Check,
+                                                        s(10.0) as u32,
+                                                        0xFFFFFF,
+                                                    ))
+                                                    .w(px(s(10.0)))
+                                                    .h(px(s(10.0))),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(xs_sz))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(fg))
+                                            .child(self.tr("All-day").to_string()),
+                                    ),
+                            ),
                     )
                     .child(input_row(
                         "ev-in-title",
@@ -4140,28 +4351,213 @@ impl CalendarView {
                         div()
                             .flex()
                             .gap(px(s(8.0)))
-                            .child(div().flex_1().child(input_row(
-                                "ev-in-date",
-                                self.tr("Date").to_string(),
-                                self.event_draft.date_str.clone(),
-                                ActiveField::EvDate,
-                                cx,
-                            )))
-                            .child(div().w(px(s(86.0))).child(input_row(
-                                "ev-in-start",
-                                self.tr("Start").to_string(),
-                                self.event_draft.start_str.clone(),
-                                ActiveField::EvStart,
-                                cx,
-                            )))
-                            .child(div().w(px(s(86.0))).child(input_row(
-                                "ev-in-end",
-                                self.tr("End").to_string(),
-                                self.event_draft.end_str.clone(),
-                                ActiveField::EvEnd,
-                                cx,
-                            ))),
-                    )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(xs_sz))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(muted))
+                                            .child(self.tr("Date").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ev-in-date")
+                                            .h(px(s(28.0)))
+                                            .px(px(s(8.0)))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(if date_open { picker_tint } else { bg_card }))
+                                            .border_1()
+                                            .border_color(rgb(if date_open
+                                                || self.active_field == ActiveField::EvDate
+                                            {
+                                                accent
+                                            } else {
+                                                border
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(s(6.0)))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _ev, _w, cx| {
+                                                    this.toggle_event_picker(EventPicker::Date, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                img(cal_icon_image(
+                                                    CalIcon::Calendar,
+                                                    s(13.0) as u32,
+                                                    if date_open { accent } else { muted },
+                                                ))
+                                                .w(px(s(13.0)))
+                                                .h(px(s(13.0))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .overflow_hidden()
+                                                    .text_size(px(small_sz))
+                                                    .text_color(rgb(fg))
+                                                    .child(date_display),
+                                            ),
+                                    ),
+                            )
+                            .when(!all_day, |row| {
+                                row.child(
+                                    div()
+                                        .w(px(s(102.0)))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(xs_sz))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(muted))
+                                                .child(self.tr("Start").to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ev-in-start")
+                                                .h(px(s(28.0)))
+                                                .px(px(s(8.0)))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(if start_open {
+                                                    picker_tint
+                                                } else {
+                                                    bg_card
+                                                }))
+                                                .border_1()
+                                                .border_color(rgb(if start_open
+                                                    || self.active_field == ActiveField::EvStart
+                                                {
+                                                    accent
+                                                } else {
+                                                    border
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(s(5.0)))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        this.toggle_event_picker(
+                                                            EventPicker::StartTime,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(
+                                                    img(cal_icon_image(
+                                                        CalIcon::Clock,
+                                                        s(13.0) as u32,
+                                                        if start_open { accent } else { muted },
+                                                    ))
+                                                    .w(px(s(13.0)))
+                                                    .h(px(s(13.0))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(small_sz))
+                                                        .text_color(rgb(fg))
+                                                        .child(start_display),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(s(102.0)))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(xs_sz))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(muted))
+                                                .child(self.tr("End").to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ev-in-end")
+                                                .h(px(s(28.0)))
+                                                .px(px(s(8.0)))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(if end_open {
+                                                    picker_tint
+                                                } else {
+                                                    bg_card
+                                                }))
+                                                .border_1()
+                                                .border_color(rgb(if end_open
+                                                    || self.active_field == ActiveField::EvEnd
+                                                {
+                                                    accent
+                                                } else {
+                                                    border
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(s(5.0)))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        this.toggle_event_picker(
+                                                            EventPicker::EndTime,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(
+                                                    img(cal_icon_image(
+                                                        CalIcon::Clock,
+                                                        s(13.0) as u32,
+                                                        if end_open { accent } else { muted },
+                                                    ))
+                                                    .w(px(s(13.0)))
+                                                    .h(px(s(13.0))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(small_sz))
+                                                        .text_color(rgb(fg))
+                                                        .child(end_display),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    );
+
+                match self.event_picker {
+                    EventPicker::Date => {
+                        modal_box = modal_box.child(self.render_event_date_picker(
+                            bg_card, bg_inset, border, fg, muted, accent, small_sz, xs_sz, &s, cx,
+                        ));
+                    }
+                    EventPicker::StartTime if !all_day => {
+                        modal_box = modal_box.child(self.render_event_time_picker(
+                            false, bg_card, bg_inset, border, fg, muted, accent, small_sz, xs_sz,
+                            &s, cx,
+                        ));
+                    }
+                    EventPicker::EndTime if !all_day => {
+                        modal_box = modal_box.child(self.render_event_time_picker(
+                            true, bg_card, bg_inset, border, fg, muted, accent, small_sz, xs_sz,
+                            &s, cx,
+                        ));
+                    }
+                    _ => {}
+                }
+
+                modal_box
                     .child(input_row(
                         "ev-in-loc",
                         self.tr("Location").to_string(),
@@ -4251,5 +4647,441 @@ impl CalendarView {
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
                     .child(content),
             )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_event_date_picker(
+        &self,
+        bg_card: u32,
+        bg_inset: u32,
+        border: u32,
+        fg: u32,
+        muted: u32,
+        accent: u32,
+        small_sz: f32,
+        xs_sz: f32,
+        s: &impl Fn(f32) -> f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let selected_date = CivilDate::parse(&self.event_draft.date_str);
+        let grid = CivilDate::month_grid_42(self.picker_year, self.picker_month);
+        let title = self
+            .catalog
+            .format_month_year(self.picker_year, self.picker_month);
+        let wd_keys = ["M", "T", "W", "Th", "F", "S", "Su"];
+        let today = self.today;
+
+        let mut panel = div()
+            .p(px(s(10.0)))
+            .rounded(px(7.0))
+            .bg(rgb(bg_inset))
+            .border_1()
+            .border_color(rgb(border))
+            .flex()
+            .flex_col()
+            .gap(px(s(6.0)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("ev-cal-prev")
+                            .w(px(s(24.0)))
+                            .h(px(s(22.0)))
+                            .rounded(px(4.0))
+                            .bg(rgb(bg_card))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    let (y, m) =
+                                        step_picker_month(this.picker_year, this.picker_month, -1);
+                                    this.picker_year = y;
+                                    this.picker_month = m;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                img(cal_icon_image(CalIcon::ChevronLeft, s(11.0) as u32, fg))
+                                    .w(px(s(11.0)))
+                                    .h(px(s(11.0))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(fg))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .id("ev-cal-today")
+                                    .px(px(s(7.0)))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(bg_card))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .text_size(px((xs_sz * 0.92).round()))
+                                    .text_color(rgb(accent))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            this.pick_event_date(today, cx);
+                                        }),
+                                    )
+                                    .child(self.tr("Today").to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ev-cal-next")
+                            .w(px(s(24.0)))
+                            .h(px(s(22.0)))
+                            .rounded(px(4.0))
+                            .bg(rgb(bg_card))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    let (y, m) =
+                                        step_picker_month(this.picker_year, this.picker_month, 1);
+                                    this.picker_year = y;
+                                    this.picker_month = m;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                img(cal_icon_image(CalIcon::ChevronRight, s(11.0) as u32, fg))
+                                    .w(px(s(11.0)))
+                                    .h(px(s(11.0))),
+                            ),
+                    ),
+            )
+            .child({
+                let mut hdr = div().flex();
+                for key in wd_keys {
+                    hdr = hdr.child(
+                        div()
+                            .flex_1()
+                            .text_center()
+                            .text_size(px(xs_sz))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(muted))
+                            .child(self.tr(key).to_string()),
+                    );
+                }
+                hdr
+            });
+
+        for r in 0..6 {
+            let mut row = div().flex().gap(px(2.0));
+            for c in 0..7 {
+                let d = grid[r * 7 + c];
+                let in_month = d.month == self.picker_month;
+                let is_sel = selected_date == Some(d);
+                let is_today = d == today;
+                row = row.child(
+                    div()
+                        .id(("ev-cal-day", r * 7 + c))
+                        .flex_1()
+                        .h(px(s(24.0)))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(xs_sz))
+                        .cursor_pointer()
+                        .when(is_sel, |el| {
+                            el.bg(rgb(accent))
+                                .text_color(rgb(0xFFFFFF))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!is_sel && is_today, |el| {
+                            el.bg(rgb(bg_card))
+                                .border_1()
+                                .border_color(rgb(accent))
+                                .text_color(rgb(accent))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!is_sel && !is_today, |el| {
+                            el.text_color(rgb(if in_month { fg } else { muted }))
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.pick_event_date(d, cx);
+                            }),
+                        )
+                        .child(format!("{}", d.day)),
+                );
+            }
+            panel = panel.child(row);
+        }
+
+        panel
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_event_time_picker(
+        &self,
+        is_end: bool,
+        bg_card: u32,
+        bg_inset: u32,
+        border: u32,
+        fg: u32,
+        muted: u32,
+        accent: u32,
+        small_sz: f32,
+        xs_sz: f32,
+        s: &impl Fn(f32) -> f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let cur_start = CivilTime::parse(&self.event_draft.start_str)
+            .unwrap_or(CivilTime { hour: 14, minute: 0 });
+        let cur_end = CivilTime::parse(&self.event_draft.end_str)
+            .unwrap_or(CivilTime { hour: 15, minute: 0 });
+        let active_t = if is_end { cur_end } else { cur_start };
+        let label = if is_end {
+            self.tr("End")
+        } else {
+            self.tr("Start")
+        };
+        let dur_label = format_duration_compact(cur_start, cur_end);
+
+        let mut panel = div()
+            .p(px(s(10.0)))
+            .rounded(px(7.0))
+            .bg(rgb(bg_inset))
+            .border_1()
+            .border_color(rgb(border))
+            .flex()
+            .flex_col()
+            .gap(px(s(7.0)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .text_size(px(xs_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(fg))
+                                    .child(format!("{label}: {}", active_t.to_hhmm())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px((xs_sz * 0.92).round()))
+                                    .text_color(rgb(muted))
+                                    .child(dur_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s(4.0)))
+                            .child(
+                                div()
+                                    .id("ev-time-minus")
+                                    .h(px(s(22.0)))
+                                    .px(px(s(7.0)))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(bg_card))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(xs_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            this.step_event_time(is_end, -5, cx);
+                                        }),
+                                    )
+                                    .child("−5m"),
+                            )
+                            .child(
+                                div()
+                                    .id("ev-time-plus")
+                                    .h(px(s(22.0)))
+                                    .px(px(s(7.0)))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(bg_card))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(xs_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            this.step_event_time(is_end, 5, cx);
+                                        }),
+                                    )
+                                    .child("+5m"),
+                            )
+                            .child(
+                                div()
+                                    .id("ev-time-close")
+                                    .h(px(s(22.0)))
+                                    .px(px(s(8.0)))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(bg_card))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(xs_sz))
+                                    .text_color(rgb(accent))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.event_picker = EventPicker::None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Close").to_string()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px((xs_sz * 0.90).round()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(muted))
+                    .child(self.tr("Hour").to_string()),
+            );
+
+        // 24-hour grid (4 rows x 6 cols)
+        let mut hr_grid = div().flex().flex_col().gap(px(3.0));
+        for row_idx in 0..4u8 {
+            let mut row = div().flex().gap(px(3.0));
+            for col_idx in 0..6u8 {
+                let h = row_idx * 6 + col_idx;
+                let selected = active_t.hour == h;
+                let earlier = is_end && h < cur_start.hour;
+                let target_t = CivilTime {
+                    hour: h,
+                    minute: active_t.minute,
+                };
+                row = row.child(
+                    div()
+                        .id(("ev-time-hr", h as usize))
+                        .flex_1()
+                        .h(px(s(22.0)))
+                        .rounded(px(4.0))
+                        .when_else(
+                            selected,
+                            |el| {
+                                el.bg(rgb(accent))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            },
+                            |el| {
+                                el.bg(rgb(bg_card))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .text_color(rgb(if earlier { muted } else { fg }))
+                            },
+                        )
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(xs_sz))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.pick_event_time(is_end, target_t, cx);
+                            }),
+                        )
+                        .child(format!("{h:02}")),
+                );
+            }
+            hr_grid = hr_grid.child(row);
+        }
+        panel = panel.child(hr_grid);
+
+        // Minute quick selector (:00, :15, :30, :45)
+        panel = panel.child(
+            div()
+                .text_size(px((xs_sz * 0.90).round()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(muted))
+                .child(self.tr("Minute").to_string()),
+        );
+        let mut min_row = div().flex().gap(px(4.0));
+        for &m in &[0u8, 15, 30, 45] {
+            let selected = active_t.minute == m;
+            let target_t = CivilTime {
+                hour: active_t.hour,
+                minute: m,
+            };
+            min_row = min_row.child(
+                div()
+                    .id(("ev-time-min", m as usize))
+                    .flex_1()
+                    .h(px(s(24.0)))
+                    .rounded(px(4.0))
+                    .when_else(
+                        selected,
+                        |el| {
+                            el.bg(rgb(accent))
+                                .text_color(rgb(0xFFFFFF))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        },
+                        |el| {
+                            el.bg(rgb(bg_card))
+                                .border_1()
+                                .border_color(rgb(border))
+                                .text_color(rgb(fg))
+                        },
+                    )
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(small_sz))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _w, cx| {
+                            this.pick_event_time(is_end, target_t, cx);
+                        }),
+                    )
+                    .child(format!(":{m:02}")),
+            );
+        }
+        panel.child(min_row)
     }
 }
