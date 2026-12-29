@@ -820,7 +820,7 @@ impl TasksView {
                             .workspace
                             .tasks
                             .iter()
-                            .find(|t| t.title == needle)
+                            .find(|t| t.title.eq_ignore_ascii_case(needle))
                             .map(|t| t.uid.clone())
                         {
                             self.selected_task_uid = Some(uid);
@@ -833,7 +833,7 @@ impl TasksView {
                             .workspace
                             .task_lists
                             .iter()
-                            .find(|l| l.name == needle)
+                            .find(|l| l.name.eq_ignore_ascii_case(needle))
                             .map(|l| l.id.clone())
                         {
                             self.draft.list_id = lid;
@@ -845,7 +845,7 @@ impl TasksView {
                             .workspace
                             .task_lists
                             .iter()
-                            .find(|l| l.name == needle)
+                            .find(|l| l.name.eq_ignore_ascii_case(needle))
                             .map(|l| l.id.clone())
                         {
                             self.selected_list_id = Some(lid);
@@ -1446,7 +1446,7 @@ impl Render for TasksView {
                         .id("tasks-toast")
                         .absolute()
                         .bottom(px(s(14.0)))
-                        .right(px(s(18.0)))
+                        .right(px(s(280.0)))
                         .px(px(s(12.0)))
                         .py(px(s(6.0)))
                         .rounded(px(6.0))
@@ -2982,6 +2982,7 @@ impl TasksView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(s(4.0)))
