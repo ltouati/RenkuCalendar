@@ -11,7 +11,8 @@ use crate::icons::{TaskIcon, task_icon_image};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, Styled, Window, div, img, px, rgb, rgba,
+    KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
+    Styled, Window, deferred, div, img, px, rgb, rgba,
 };
 use renku_calendar_core::datetime::{CivilDate, CivilTime, now_unix_secs, today_utc};
 use renku_calendar_core::fs_util::{read_regular_text_bounded, sanitize_display_text};
@@ -76,6 +77,7 @@ enum ActiveField {
 enum ActiveModal {
     None,
     EditTask { editing_uid: Option<String> },
+    ConfirmDelete { uid: String, title: String },
     AddList,
 }
 
@@ -118,7 +120,11 @@ pub struct TasksView {
     modal: ActiveModal,
     draft: TaskDraft,
     context_menu: Option<ContextMenuPopup>,
+    sidebar_lists_scroll: ScrollHandle,
+    task_list_scroll: ScrollHandle,
+    inspector_scroll: ScrollHandle,
     toast_msg: Option<(String, Instant)>,
+    toast_expiry_scheduled: Option<Instant>,
 }
 
 impl TasksView {
@@ -176,29 +182,13 @@ impl TasksView {
             modal: ActiveModal::None,
             draft: TaskDraft::default(),
             context_menu: None,
+            sidebar_lists_scroll: ScrollHandle::new(),
+            task_list_scroll: ScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
             toast_msg: None,
+            toast_expiry_scheduled: None,
         };
         view.rebuild_menus();
-
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let keep = this
-                    .update(cx, |v, cx| {
-                        if let Some((_, until)) = &v.toast_msg
-                            && Instant::now() >= *until
-                        {
-                            v.toast_msg = None;
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !keep {
-                    break;
-                }
-            }
-        })
-        .detach();
 
         if let Some(script_path) = config.e2e_actions_path
             && let Ok(script) = read_regular_text_bounded(&script_path, 16 * 1024)
@@ -262,20 +252,27 @@ impl TasksView {
         self.workspace.task_by_uid(uid)
     }
 
+    fn visible_task_uids_ordered(&self) -> Vec<String> {
+        let all = self.workspace.filtered_tasks(
+            self.smart_filter,
+            self.selected_list_id.as_deref(),
+            self.today,
+            &self.search_query,
+            self.sort_order,
+            true,
+        );
+        let mut out = Vec::with_capacity(all.len());
+        for t in all.iter().filter(|t| !t.completed) {
+            out.push(t.uid.clone());
+        }
+        for t in all.iter().filter(|t| t.completed) {
+            out.push(t.uid.clone());
+        }
+        out
+    }
+
     fn ensure_valid_selection(&mut self) {
-        let visible: Vec<String> = self
-            .workspace
-            .filtered_tasks(
-                self.smart_filter,
-                self.selected_list_id.as_deref(),
-                self.today,
-                &self.search_query,
-                self.sort_order,
-                true,
-            )
-            .into_iter()
-            .map(|t| t.uid.clone())
-            .collect();
+        let visible = self.visible_task_uids_ordered();
         if let Some(ref cur) = self.selected_task_uid
             && visible.iter().any(|id| id == cur)
         {
@@ -284,8 +281,47 @@ impl TasksView {
         self.selected_task_uid = visible.into_iter().next();
     }
 
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let visible = self.visible_task_uids_ordered();
+        if visible.is_empty() {
+            return;
+        }
+        let next_idx = match self
+            .selected_task_uid
+            .as_deref()
+            .and_then(|cur| visible.iter().position(|id| id == cur))
+        {
+            Some(idx) => {
+                let target = idx as isize + delta;
+                target.clamp(0, (visible.len() - 1) as isize) as usize
+            }
+            None => 0,
+        };
+        if self.selected_task_uid.as_deref() != Some(visible[next_idx].as_str()) {
+            self.selected_task_uid = Some(visible[next_idx].clone());
+            self.rebuild_menus();
+            cx.notify();
+        }
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search_query.clear();
+        if self.active_field == ActiveField::Search {
+            self.active_field = ActiveField::None;
+        }
+        self.ensure_valid_selection();
+        self.rebuild_menus();
+        cx.notify();
+    }
+
     fn rebuild_menus(&mut self) {
         let has_sel = self.selected_task().is_some();
+        let sel_done = self.selected_task().is_some_and(|t| t.completed);
+        let toggle_label = if sel_done {
+            self.tr("Mark Incomplete")
+        } else {
+            self.tr("Mark Complete")
+        };
         type MenuGroup = (String, Vec<(MenuItem, Option<TaskCmd>)>);
         let groups: Vec<MenuGroup> = vec![
             (
@@ -323,7 +359,9 @@ impl TasksView {
                     ),
                     (MenuItem::Separator, None),
                     (
-                        MenuItem::action(self.tr("Delete")).with_enabled(has_sel),
+                        MenuItem::action(self.tr("Delete"))
+                            .with_shortcut("Del")
+                            .with_enabled(has_sel),
                         Some(TaskCmd::DeleteSelected),
                     ),
                 ],
@@ -357,7 +395,7 @@ impl TasksView {
                 self.tr("Task").to_string(),
                 vec![
                     (
-                        MenuItem::action(self.tr("Mark Complete"))
+                        MenuItem::action(toggle_label)
                             .with_shortcut("Alt+D")
                             .with_enabled(has_sel),
                         Some(TaskCmd::ToggleComplete),
@@ -554,9 +592,46 @@ impl TasksView {
         }
     }
 
+    fn request_delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.selected_task().cloned() else {
+            return;
+        };
+        self.context_menu = None;
+        self.menu_state.close();
+        self.active_field = ActiveField::None;
+        self.modal = ActiveModal::ConfirmDelete {
+            uid: t.uid,
+            title: t.title,
+        };
+        cx.notify();
+    }
+
+    fn confirm_delete_task(&mut self, cx: &mut Context<Self>) {
+        let ActiveModal::ConfirmDelete { uid, .. } = self.modal.clone() else {
+            return;
+        };
+        let before = self.workspace.tasks.len();
+        self.workspace.tasks.retain(|t| t.uid != uid);
+        self.close_modal();
+        if self.workspace.tasks.len() != before {
+            if self.selected_task_uid.as_deref() == Some(uid.as_str()) {
+                self.selected_task_uid = None;
+            }
+            self.persist_if_writable();
+            self.ensure_valid_selection();
+            let msg = self.tr("Task deleted.").to_string();
+            self.show_toast(msg);
+            self.rebuild_menus();
+        }
+        cx.notify();
+    }
+
     fn commit_add_list(&mut self, cx: &mut Context<Self>) {
         let name = self.new_list_name.trim().to_string();
         if name.is_empty() {
+            let msg = self.tr("List name is required.").to_string();
+            self.show_toast(msg);
+            cx.notify();
             return;
         }
         if let Ok(uuid) = random_uuid_v4() {
@@ -620,15 +695,7 @@ impl TasksView {
                     cx.notify();
                 }
             }
-            TaskCmd::DeleteSelected => {
-                if let Some(uid) = self.selected_task_uid.take() {
-                    self.workspace.tasks.retain(|t| t.uid != uid);
-                    self.persist_if_writable();
-                    self.ensure_valid_selection();
-                    self.rebuild_menus();
-                    cx.notify();
-                }
-            }
+            TaskCmd::DeleteSelected => self.request_delete_selected(cx),
             TaskCmd::CopyTitle => {
                 if let Some(t) = self.selected_task() {
                     cx.write_to_clipboard(ClipboardItem::new_string(t.title.clone()));
@@ -687,25 +754,130 @@ impl TasksView {
             E2eAction::Key(k) => self.handle_named_key(&k, false, cx),
             E2eAction::Cmd(c) => match c.as_str() {
                 "new" => self.dispatch_cmd(TaskCmd::NewTask, cx),
+                "edit" => self.dispatch_cmd(TaskCmd::EditSelected, cx),
+                "delete" => self.dispatch_cmd(TaskCmd::DeleteSelected, cx),
+                "confirm-delete" => self.confirm_delete_task(cx),
+                "cancel-delete" => {
+                    if matches!(self.modal, ActiveModal::ConfirmDelete { .. }) {
+                        self.close_modal();
+                        cx.notify();
+                    }
+                }
                 "quick-add" => {
                     self.active_field = ActiveField::QuickAdd;
                     cx.notify();
                 }
+                "subtask-add" => {
+                    self.active_field = ActiveField::SubtaskAdd;
+                    cx.notify();
+                }
                 "toggle-done" => self.dispatch_cmd(TaskCmd::ToggleComplete, cx),
+                "toggle-flag" => self.dispatch_cmd(TaskCmd::ToggleFlag, cx),
+                "add-list" => self.dispatch_cmd(TaskCmd::OpenAddList, cx),
+                "sort" => self.dispatch_cmd(TaskCmd::CycleSort, cx),
                 "today" => self.dispatch_cmd(TaskCmd::FilterToday, cx),
+                "scheduled" => self.dispatch_cmd(TaskCmd::FilterScheduled, cx),
                 "all" => self.dispatch_cmd(TaskCmd::FilterAll, cx),
                 "flagged" => self.dispatch_cmd(TaskCmd::FilterFlagged, cx),
+                "completed" => self.dispatch_cmd(TaskCmd::FilterCompleted, cx),
+                "clear-search" => self.clear_search(cx),
+                "close-modal" => {
+                    self.close_modal();
+                    cx.notify();
+                }
                 "quit" => self.dispatch_cmd(TaskCmd::Quit, cx),
-                _ => {}
+                other => {
+                    if let Some(rest) = other.strip_prefix("priority ") {
+                        let prio = match rest.trim().to_ascii_lowercase().as_str() {
+                            "low" => TaskPriority::Low,
+                            "high" => TaskPriority::High,
+                            _ => TaskPriority::Medium,
+                        };
+                        if matches!(self.modal, ActiveModal::EditTask { .. }) {
+                            self.draft.priority = prio;
+                            cx.notify();
+                        } else {
+                            self.set_task_priority(prio, cx);
+                        }
+                    } else if let Some(rest) = other.strip_prefix("toggle-subtask ")
+                        && let Ok(idx) = rest.trim().parse::<usize>()
+                        && let Some(uid) = self.selected_task_uid.clone()
+                        && let Some(t) = self.workspace.task_by_uid_mut(&uid)
+                        && let Some(st) = t.subtasks.get_mut(idx)
+                    {
+                        st.completed = !st.completed;
+                        self.persist_if_writable();
+                        cx.notify();
+                    } else if let Some(rest) = other.strip_prefix("search ") {
+                        self.active_field = ActiveField::Search;
+                        self.search_query = rest.trim().to_string();
+                        self.ensure_valid_selection();
+                        self.rebuild_menus();
+                        cx.notify();
+                    } else if let Some(rest) = other.strip_prefix("select-task ") {
+                        let needle = rest.trim();
+                        if let Some(uid) = self
+                            .workspace
+                            .tasks
+                            .iter()
+                            .find(|t| t.title == needle)
+                            .map(|t| t.uid.clone())
+                        {
+                            self.selected_task_uid = Some(uid);
+                            self.rebuild_menus();
+                            cx.notify();
+                        }
+                    } else if let Some(rest) = other.strip_prefix("set-list ") {
+                        let needle = rest.trim();
+                        if let Some(lid) = self
+                            .workspace
+                            .task_lists
+                            .iter()
+                            .find(|l| l.name == needle)
+                            .map(|l| l.id.clone())
+                        {
+                            self.draft.list_id = lid;
+                            cx.notify();
+                        }
+                    } else if let Some(rest) = other.strip_prefix("select-list ") {
+                        let needle = rest.trim();
+                        if let Some(lid) = self
+                            .workspace
+                            .task_lists
+                            .iter()
+                            .find(|l| l.name == needle)
+                            .map(|l| l.id.clone())
+                        {
+                            self.selected_list_id = Some(lid);
+                            self.smart_filter = None;
+                            self.ensure_valid_selection();
+                            self.rebuild_menus();
+                            cx.notify();
+                        }
+                    }
+                }
             },
             E2eAction::Marker(path) => {
                 let open = self.workspace.tasks.iter().filter(|t| !t.completed).count();
                 let done = self.workspace.tasks.iter().filter(|t| t.completed).count();
+                let modal = match &self.modal {
+                    ActiveModal::None => "none",
+                    ActiveModal::EditTask { .. } => "edit_task",
+                    ActiveModal::ConfirmDelete { .. } => "confirm_delete",
+                    ActiveModal::AddList => "add_list",
+                };
+                let sel = self
+                    .selected_task()
+                    .map(|t| t.title.as_str())
+                    .unwrap_or("none");
                 let content = format!(
-                    "tasks={} open={} completed={}\n",
+                    "tasks={} open={} completed={} lists={} modal={} selected={}\n",
                     self.workspace.tasks.len(),
                     open,
-                    done
+                    done,
+                    self.workspace.task_lists.len(),
+                    modal,
+                    sel
                 );
                 write_e2e_marker(&path, &content);
             }
@@ -744,6 +916,7 @@ impl TasksView {
             }
             "enter" | "return" => match self.modal {
                 ActiveModal::EditTask { .. } => self.commit_task_draft(cx),
+                ActiveModal::ConfirmDelete { .. } => self.confirm_delete_task(cx),
                 ActiveModal::AddList => self.commit_add_list(cx),
                 ActiveModal::None => match self.active_field {
                     ActiveField::QuickAdd => self.commit_quick_add(cx),
@@ -751,6 +924,15 @@ impl TasksView {
                     _ => {}
                 },
             },
+            "delete" if self.modal == ActiveModal::None && self.active_field == ActiveField::None => {
+                self.dispatch_cmd(TaskCmd::DeleteSelected, cx);
+            }
+            "up" if self.modal == ActiveModal::None => {
+                self.move_selection(-1, cx);
+            }
+            "down" if self.modal == ActiveModal::None => {
+                self.move_selection(1, cx);
+            }
             "backspace" => {
                 self.backspace_active_field();
                 cx.notify();
@@ -773,13 +955,14 @@ impl TasksView {
         }
         if cmd_mod {
             let in_modal = self.modal != ActiveModal::None;
+            let typing = self.active_field != ActiveField::None;
             match key {
                 "q" => self.dispatch_cmd(TaskCmd::Quit, cx),
-                "n" if !in_modal => self.dispatch_cmd(TaskCmd::NewTask, cx),
-                "e" if !in_modal => self.dispatch_cmd(TaskCmd::EditSelected, cx),
-                "d" if !in_modal => self.dispatch_cmd(TaskCmd::ToggleComplete, cx),
-                "g" if !in_modal => self.dispatch_cmd(TaskCmd::ToggleFlag, cx),
-                "c" if !in_modal && self.active_field == ActiveField::None => {
+                "n" if !in_modal && !typing => self.dispatch_cmd(TaskCmd::NewTask, cx),
+                "e" if !in_modal && !typing => self.dispatch_cmd(TaskCmd::EditSelected, cx),
+                "d" if !in_modal && !typing => self.dispatch_cmd(TaskCmd::ToggleComplete, cx),
+                "g" if !in_modal && !typing => self.dispatch_cmd(TaskCmd::ToggleFlag, cx),
+                "c" if !in_modal && !typing => {
                     self.dispatch_cmd(TaskCmd::CopyTitle, cx);
                 }
                 "v" => {
@@ -791,17 +974,20 @@ impl TasksView {
                     }
                 }
                 "f" if !in_modal => self.dispatch_cmd(TaskCmd::FocusSearch, cx),
-                "l" if !in_modal => self.dispatch_cmd(TaskCmd::OpenAddList, cx),
-                "1" if !in_modal => self.dispatch_cmd(TaskCmd::FilterToday, cx),
-                "2" if !in_modal => self.dispatch_cmd(TaskCmd::FilterScheduled, cx),
-                "3" if !in_modal => self.dispatch_cmd(TaskCmd::FilterAll, cx),
-                "4" if !in_modal => self.dispatch_cmd(TaskCmd::FilterFlagged, cx),
-                "5" if !in_modal => self.dispatch_cmd(TaskCmd::FilterCompleted, cx),
+                "l" if !in_modal && !typing => self.dispatch_cmd(TaskCmd::OpenAddList, cx),
+                "1" if !in_modal && !typing => self.dispatch_cmd(TaskCmd::FilterToday, cx),
+                "2" if !in_modal && !typing => self.dispatch_cmd(TaskCmd::FilterScheduled, cx),
+                "3" if !in_modal && !typing => self.dispatch_cmd(TaskCmd::FilterAll, cx),
+                "4" if !in_modal && !typing => self.dispatch_cmd(TaskCmd::FilterFlagged, cx),
+                "5" if !in_modal && !typing => self.dispatch_cmd(TaskCmd::FilterCompleted, cx),
                 _ => {}
             }
             return;
         }
-        if matches!(key, "tab" | "enter" | "return" | "backspace") {
+        if matches!(
+            key,
+            "tab" | "enter" | "return" | "backspace" | "delete" | "up" | "down"
+        ) {
             self.handle_named_key(key, mods.shift, cx);
             return;
         }
@@ -819,7 +1005,11 @@ impl TasksView {
     fn clear_active_field(&mut self) {
         match self.active_field {
             ActiveField::None => {}
-            ActiveField::Search => self.search_query.clear(),
+            ActiveField::Search => {
+                self.search_query.clear();
+                self.ensure_valid_selection();
+                self.rebuild_menus();
+            }
             ActiveField::QuickAdd => self.quick_add_text.clear(),
             ActiveField::SubtaskAdd => self.subtask_add_text.clear(),
             ActiveField::EditTitle => self.draft.title.clear(),
@@ -837,7 +1027,11 @@ impl TasksView {
             .collect();
         match self.active_field {
             ActiveField::None => {}
-            ActiveField::Search => self.search_query.push_str(&clean),
+            ActiveField::Search => {
+                self.search_query.push_str(&clean);
+                self.ensure_valid_selection();
+                self.rebuild_menus();
+            }
             ActiveField::QuickAdd => self.quick_add_text.push_str(&clean),
             ActiveField::SubtaskAdd => self.subtask_add_text.push_str(&clean),
             ActiveField::EditTitle => self.draft.title.push_str(&clean),
@@ -853,6 +1047,8 @@ impl TasksView {
             ActiveField::None => {}
             ActiveField::Search => {
                 self.search_query.pop();
+                self.ensure_valid_selection();
+                self.rebuild_menus();
             }
             ActiveField::QuickAdd => {
                 self.quick_add_text.pop();
@@ -1003,7 +1199,26 @@ impl Render for TasksView {
                             } else {
                                 self.search_query.clone()
                             }),
-                    ),
+                    )
+                    .when(!self.search_query.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id("tasks-search-clear")
+                                .px(px(4.0))
+                                .rounded(px(4.0))
+                                .text_size(px(small_sz))
+                                .text_color(rgb(muted))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.clear_search(cx);
+                                    }),
+                                )
+                                .child("×"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1092,34 +1307,38 @@ impl Render for TasksView {
                     .child(inspector),
             );
 
-        if let Some((ref msg, _)) = self.toast_msg {
-            root = root.child(
-                div()
-                    .absolute()
-                    .bottom(px(s(14.0)))
-                    .right(px(s(18.0)))
-                    .px(px(s(12.0)))
-                    .py(px(s(6.0)))
-                    .rounded(px(6.0))
-                    .bg(rgb(if dark { 0x262930 } else { 0x1F242D }))
-                    .text_size(px(small_sz))
-                    .text_color(rgb(0xFFFFFF))
-                    .child(msg.clone()),
-            );
-        }
-
         if let Some(ref popup) = self.context_menu {
-            let x = popup.x;
-            let y = popup.y;
             let uid = popup.task_uid.clone();
+            let is_done = self.workspace.task_by_uid(&uid).is_some_and(|t| t.completed);
+            let toggle_lbl = if is_done {
+                self.tr("Mark Incomplete")
+            } else {
+                self.tr("Mark Complete")
+            };
             let items = vec![
-                MenuItem::action(self.tr("Mark Complete")).with_shortcut("Alt+D"),
+                MenuItem::action(toggle_lbl).with_shortcut("Alt+D"),
                 MenuItem::action(self.tr("Edit Task")).with_shortcut("Alt+E"),
                 MenuItem::action(self.tr("Toggle Flag")).with_shortcut("Alt+G"),
                 MenuItem::action(self.tr("Copy Title")).with_shortcut("Alt+C"),
                 MenuItem::Separator,
-                MenuItem::action(self.tr("Delete")),
+                MenuItem::action(self.tr("Delete")).with_shortcut("Del"),
             ];
+            let vp = window.viewport_size();
+            let vp_w: f32 = vp.width.into();
+            let vp_h: f32 = vp.height.into();
+            let menu_w = s(200.0);
+            let item_h = (self.theme.plain_font_size + 10.0).ceil();
+            let menu_h = item_h * 5.0 + 18.0;
+            let x = if vp_w.is_finite() && vp_w > menu_w + 16.0 {
+                popup.x.clamp(8.0, vp_w - menu_w - 8.0)
+            } else {
+                popup.x.max(8.0)
+            };
+            let y = if vp_h.is_finite() && vp_h > menu_h + 16.0 {
+                popup.y.clamp(8.0, vp_h - menu_h - 8.0)
+            } else {
+                popup.y.max(8.0)
+            };
             let entity_ctx = cx.entity().clone();
             root = root
                 .child(
@@ -1144,24 +1363,36 @@ impl Render for TasksView {
                         ),
                 )
                 .child(
-                    div().absolute().left(px(x)).top(px(y)).child(
-                        renku_popup_menu_items(&self.theme, &items, None, s(190.0), move |idx, _ev, _w, cx| {
-                            entity_ctx.update(cx, |v, cx| {
-                                v.selected_task_uid = Some(uid.clone());
-                                let cmd = match idx {
-                                    0 => Some(TaskCmd::ToggleComplete),
-                                    1 => Some(TaskCmd::EditSelected),
-                                    2 => Some(TaskCmd::ToggleFlag),
-                                    3 => Some(TaskCmd::CopyTitle),
-                                    5 => Some(TaskCmd::DeleteSelected),
-                                    _ => None,
-                                };
-                                if let Some(c) = cmd {
-                                    v.dispatch_cmd(c, cx);
-                                }
-                            });
-                        }),
-                    ),
+                    deferred(
+                        div()
+                            .absolute()
+                            .left(px(x))
+                            .top(px(y))
+                            .occlude()
+                            .child(renku_popup_menu_items(
+                                &self.theme,
+                                &items,
+                                None,
+                                menu_w,
+                                move |idx, _ev, _w, cx| {
+                                    entity_ctx.update(cx, |v, cx| {
+                                        v.selected_task_uid = Some(uid.clone());
+                                        let cmd = match idx {
+                                            0 => Some(TaskCmd::ToggleComplete),
+                                            1 => Some(TaskCmd::EditSelected),
+                                            2 => Some(TaskCmd::ToggleFlag),
+                                            3 => Some(TaskCmd::CopyTitle),
+                                            5 => Some(TaskCmd::DeleteSelected),
+                                            _ => None,
+                                        };
+                                        if let Some(c) = cmd {
+                                            v.dispatch_cmd(c, cx);
+                                        }
+                                    });
+                                },
+                            )),
+                    )
+                    .with_priority(25),
                 );
         }
 
@@ -1180,7 +1411,51 @@ impl Render for TasksView {
         }
 
         if self.modal != ActiveModal::None {
-            root = root.child(self.render_modal(bg_card, border, fg, muted, accent, font_sz, small_sz, xs_sz, s, cx));
+            root = root.child(self.render_modal(
+                bg_card, border, fg, muted, accent, danger, dark, font_sz, small_sz, xs_sz, s, cx,
+            ));
+        }
+
+        // Toast rendered after modals so validation errors appear above the modal backdrop
+        // (one-shot expiry timer — zero idle wakeups)
+        if let Some((ref msg, until)) = self.toast_msg {
+            let now = Instant::now();
+            if now >= until {
+                self.toast_msg = None;
+                self.toast_expiry_scheduled = None;
+            } else {
+                if self.toast_expiry_scheduled != Some(until) {
+                    self.toast_expiry_scheduled = Some(until);
+                    let delay = until.saturating_duration_since(now);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = this.update(cx, |v, cx| {
+                            if let Some((_, u)) = v.toast_msg
+                                && Instant::now() >= u
+                            {
+                                v.toast_msg = None;
+                                v.toast_expiry_scheduled = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                root = root.child(
+                    div()
+                        .id("tasks-toast")
+                        .absolute()
+                        .bottom(px(s(14.0)))
+                        .right(px(s(18.0)))
+                        .px(px(s(12.0)))
+                        .py(px(s(6.0)))
+                        .rounded(px(6.0))
+                        .bg(rgb(if dark { 0x262930 } else { 0x1F242D }))
+                        .text_size(px(small_sz))
+                        .text_color(rgb(0xFFFFFF))
+                        .child(msg.clone()),
+                );
+            }
         }
 
         root
@@ -1311,8 +1586,11 @@ impl TasksView {
             );
 
         let mut lists_col = div()
+            .id("tasks-sidebar-lists")
             .flex_1()
             .min_h(px(0.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_lists_scroll)
             .px(px(s(12.0)))
             .py(px(s(6.0)))
             .flex()
@@ -1497,9 +1775,11 @@ impl TasksView {
         let high_bg = soft_tint_rgb(COLOR_AMBER, bg_list, dark);
 
         let mut rows = div()
+            .id("tasks-center-list")
             .flex_1()
             .min_h(px(0.0))
-            .overflow_hidden()
+            .overflow_y_scroll()
+            .track_scroll(&self.task_list_scroll)
             .px(px(s(14.0)))
             .flex()
             .flex_col()
@@ -1569,12 +1849,16 @@ impl TasksView {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, _w, cx| {
+                        cx.listener(move |this, ev_m: &gpui::MouseDownEvent, _w, cx| {
                             this.selected_task_uid = Some(uid_sel.clone());
                             this.active_field = ActiveField::None;
                             this.context_menu = None;
                             this.rebuild_menus();
-                            cx.notify();
+                            if ev_m.click_count >= 2 {
+                                this.open_edit_task_modal(cx);
+                            } else {
+                                cx.notify();
+                            }
                         }),
                     )
                     .on_mouse_down(
@@ -1673,8 +1957,10 @@ impl TasksView {
                     .child(done_hdr),
             );
             for (idx, t) in done_tasks.iter().enumerate() {
+                let selected = self.selected_task_uid.as_deref() == Some(t.uid.as_str());
                 let uid_chk = t.uid.clone();
                 let uid_sel = t.uid.clone();
+                let uid_ctx = t.uid.clone();
                 let list_name = self
                     .workspace
                     .task_list_by_id(&t.list_id)
@@ -1684,17 +1970,49 @@ impl TasksView {
                         .id(("done-row", idx))
                         .px(px(s(10.0)))
                         .py(px(s(7.0)))
+                        .when_else(
+                            selected,
+                            |el| {
+                                el.rounded(px(7.0))
+                                    .bg(rgb(sel_bg))
+                                    .border_1()
+                                    .border_color(rgb(accent))
+                            },
+                            |el| el.border_b_1().border_color(rgb(hairline)),
+                        )
                         .flex()
                         .items_center()
                         .gap(px(s(10.0)))
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _ev, _w, cx| {
+                            cx.listener(move |this, ev_m: &gpui::MouseDownEvent, _w, cx| {
                                 this.selected_task_uid = Some(uid_sel.clone());
                                 this.active_field = ActiveField::None;
+                                this.context_menu = None;
                                 this.rebuild_menus();
-                                cx.notify();
+                                if ev_m.click_count >= 2 {
+                                    this.open_edit_task_modal(cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev_m: &gpui::MouseDownEvent, _w, cx| {
+                                let x: f32 = ev_m.position.x.into();
+                                let y: f32 = ev_m.position.y.into();
+                                if x.is_finite() && y.is_finite() {
+                                    this.selected_task_uid = Some(uid_ctx.clone());
+                                    this.context_menu = Some(ContextMenuPopup {
+                                        x: x.max(8.0),
+                                        y: y.max(8.0),
+                                        task_uid: uid_ctx.clone(),
+                                    });
+                                    this.rebuild_menus();
+                                    cx.notify();
+                                }
                             }),
                         )
                         .child(
@@ -1847,7 +2165,7 @@ impl TasksView {
         s: impl Fn(f32) -> f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut panel = div()
+        let panel = div()
             .w(px(s(280.0)))
             .h_full()
             .bg(rgb(bg_inspector))
@@ -2114,16 +2432,25 @@ impl TasksView {
                 }),
         );
 
-        panel = panel.child(
-            div()
-                .text_size(px((font_sz * 1.15).round()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(fg))
-                .child(task.title.clone()),
-        );
+        let mut details = div()
+            .id("tasks-insp-details")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.inspector_scroll)
+            .flex()
+            .flex_col()
+            .gap(px(s(11.0)))
+            .child(
+                div()
+                    .text_size(px((font_sz * 1.15).round()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(fg))
+                    .child(task.title.clone()),
+            );
 
         if !task.notes.is_empty() {
-            panel = panel.child(
+            details = details.child(
                 div()
                     .p(px(s(10.0)))
                     .rounded(px(7.0))
@@ -2149,26 +2476,31 @@ impl TasksView {
             );
         }
 
+        details = details.child(meta_card).child(subtasks_card);
+
         let complete_btn_label = if task.completed {
             self.tr("Mark Incomplete")
         } else {
             self.tr("Mark Complete")
         };
+        let del_border = lerp_rgb(danger, border, 0.45);
 
         panel
-            .child(meta_card)
-            .child(subtasks_card)
+            .child(details)
             .child(
                 div()
-                    .mt_auto()
+                    .flex_shrink_0()
+                    .pt(px(s(6.0)))
+                    .border_t_1()
+                    .border_color(rgb(hairline))
                     .flex()
                     .items_center()
-                    .gap(px(s(12.0)))
+                    .gap(px(s(6.0)))
                     .child(
                         div()
                             .id("task-insp-complete")
                             .h(px(s(28.0)))
-                            .px(px(s(14.0)))
+                            .px(px(s(10.0)))
                             .rounded(px(6.0))
                             .bg(rgb(accent))
                             .flex()
@@ -2180,6 +2512,7 @@ impl TasksView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
                                     this.dispatch_cmd(TaskCmd::ToggleComplete, cx);
                                 }),
                             )
@@ -2187,7 +2520,39 @@ impl TasksView {
                     )
                     .child(
                         div()
+                            .id("task-insp-edit")
+                            .h(px(s(28.0)))
+                            .px(px(s(10.0)))
+                            .rounded(px(6.0))
+                            .bg(rgb(bg_card))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .flex()
+                            .items_center()
+                            .text_size(px(small_sz))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(fg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.dispatch_cmd(TaskCmd::EditSelected, cx);
+                                }),
+                            )
+                            .child(self.tr("Edit").to_string()),
+                    )
+                    .child(
+                        div()
                             .id("task-insp-del")
+                            .h(px(s(28.0)))
+                            .px(px(s(10.0)))
+                            .rounded(px(6.0))
+                            .bg(rgb(bg_card))
+                            .border_1()
+                            .border_color(rgb(del_border))
+                            .flex()
+                            .items_center()
                             .text_size(px(small_sz))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(danger))
@@ -2195,6 +2560,7 @@ impl TasksView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
                                     this.dispatch_cmd(TaskCmd::DeleteSelected, cx);
                                 }),
                             )
@@ -2211,6 +2577,8 @@ impl TasksView {
         fg: u32,
         muted: u32,
         accent: u32,
+        danger: u32,
+        dark: bool,
         font_sz: f32,
         small_sz: f32,
         xs_sz: f32,
@@ -2266,8 +2634,109 @@ impl TasksView {
                 } else {
                     self.tr("New Task")
                 };
+                let draft_prio_pill = |id: &'static str,
+                                       p: TaskPriority,
+                                       label: String,
+                                       active: bool,
+                                       cx: &mut Context<Self>| {
+                    let hi_bg = soft_tint_rgb(COLOR_AMBER, bg_card, dark);
+                    div()
+                        .id(id)
+                        .h(px(s(26.0)))
+                        .px(px(s(10.0)))
+                        .rounded(px(5.0))
+                        .bg(rgb(if active && p == TaskPriority::High {
+                            hi_bg
+                        } else if active {
+                            soft_tint_rgb(accent, bg_card, dark)
+                        } else {
+                            bg_card
+                        }))
+                        .border_1()
+                        .border_color(rgb(if active && p == TaskPriority::High {
+                            COLOR_AMBER
+                        } else if active {
+                            accent
+                        } else {
+                            border
+                        }))
+                        .flex()
+                        .items_center()
+                        .text_size(px(xs_sz))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if active && p == TaskPriority::High {
+                            if dark { 0xF5B942 } else { 0xA66A00 }
+                        } else if active {
+                            accent
+                        } else {
+                            fg
+                        }))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.draft.priority = p;
+                                cx.notify();
+                            }),
+                        )
+                        .child(label)
+                };
+
+                let flag_active = self.draft.flagged;
+                let flag_bg = soft_tint_rgb(COLOR_AMBER, bg_card, dark);
+                let mut list_chips = div().flex().flex_wrap().gap(px(s(6.0)));
+                for (idx, list) in self.workspace.task_lists.iter().enumerate() {
+                    let active = self.draft.list_id == list.id;
+                    let lid = list.id.clone();
+                    let lcol = list.color_rgb;
+                    let chip_bg = soft_tint_rgb(lcol, bg_card, dark);
+                    list_chips = list_chips.child(
+                        div()
+                            .id(("tk-draft-list", idx))
+                            .h(px(s(24.0)))
+                            .px(px(s(8.0)))
+                            .rounded(px(5.0))
+                            .bg(rgb(if active { chip_bg } else { bg_card }))
+                            .border_1()
+                            .border_color(rgb(if active { lcol } else { border }))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    this.draft.list_id = lid.clone();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(s(7.0)))
+                                    .h(px(s(7.0)))
+                                    .rounded(px(s(4.0)))
+                                    .bg(rgb(lcol)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(xs_sz))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(fg))
+                                    .child(list.name.clone()),
+                            ),
+                    );
+                }
+
                 div()
-                    .w(px(s(420.0)))
+                    .w(px(s(440.0)))
                     .p(px(s(18.0)))
                     .rounded(px(9.0))
                     .bg(rgb(bg_card))
@@ -2308,6 +2777,109 @@ impl TasksView {
                                 ActiveField::EditDueTime,
                                 cx,
                             ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .justify_between()
+                            .gap(px(s(10.0)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(xs_sz))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(muted))
+                                            .child(self.tr("Priority").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(s(4.0)))
+                                            .child(draft_prio_pill(
+                                                "tk-draft-pr-low",
+                                                TaskPriority::Low,
+                                                self.tr("Low").to_string(),
+                                                self.draft.priority == TaskPriority::Low,
+                                                cx,
+                                            ))
+                                            .child(draft_prio_pill(
+                                                "tk-draft-pr-med",
+                                                TaskPriority::Medium,
+                                                self.tr("Med").to_string(),
+                                                self.draft.priority == TaskPriority::Medium,
+                                                cx,
+                                            ))
+                                            .child(draft_prio_pill(
+                                                "tk-draft-pr-hi",
+                                                TaskPriority::High,
+                                                self.tr("High").to_string(),
+                                                self.draft.priority == TaskPriority::High,
+                                                cx,
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("tk-draft-flagged")
+                                    .h(px(s(26.0)))
+                                    .px(px(s(10.0)))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(if flag_active { flag_bg } else { bg_card }))
+                                    .border_1()
+                                    .border_color(rgb(if flag_active { COLOR_AMBER } else { border }))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.draft.flagged = !this.draft.flagged;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(s(8.0)))
+                                            .h(px(s(8.0)))
+                                            .rounded(px(s(4.0)))
+                                            .bg(rgb(if flag_active { COLOR_AMBER } else { border })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(xs_sz))
+                                            .font_weight(if flag_active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(if flag_active {
+                                                if dark { 0xF5B942 } else { 0xA66A00 }
+                                            } else {
+                                                fg
+                                            }))
+                                            .child(self.tr("Flagged").to_string()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(xs_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(muted))
+                                    .child(self.tr("List").to_string()),
+                            )
+                            .child(list_chips),
                     )
                     .child(input_row(
                         "tk-in-notes",
@@ -2364,6 +2936,118 @@ impl TasksView {
                                         }),
                                     )
                                     .child(self.tr("Save").to_string()),
+                            ),
+                    )
+            }
+            ActiveModal::ConfirmDelete { title, .. } => {
+                let body = self.tr_fmt(
+                    "Are you sure you want to delete \"{title}\"? This action cannot be undone.",
+                    &[("{title}", title.as_str())],
+                );
+                let warn_bg = soft_tint_rgb(danger, bg_card, dark);
+                div()
+                    .w(px(s(400.0)))
+                    .p(px(s(18.0)))
+                    .rounded(px(9.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(s(12.0)))
+                            .child(
+                                div()
+                                    .w(px(s(36.0)))
+                                    .h(px(s(36.0)))
+                                    .rounded(px(s(18.0)))
+                                    .bg(rgb(warn_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(task_icon_image(
+                                            TaskIcon::Warning,
+                                            s(20.0) as u32,
+                                            danger,
+                                        ))
+                                        .w(px(s(20.0)))
+                                        .h(px(s(20.0))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(s(4.0)))
+                                    .child(
+                                        div()
+                                            .text_size(px((font_sz * 1.18).round()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(fg))
+                                            .child(self.tr("Delete Task?").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(small_sz))
+                                            .text_color(rgb(muted))
+                                            .child(body),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(s(4.0)))
+                            .flex()
+                            .justify_end()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("tk-del-cancel")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.close_modal();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Cancel").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("tk-del-confirm")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(14.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(danger))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.confirm_delete_task(cx);
+                                        }),
+                                    )
+                                    .child(self.tr("Delete").to_string()),
                             ),
                     )
             }
@@ -2465,5 +3149,705 @@ impl TasksView {
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
                     .child(content),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        AppContext, Application, Bounds, Keystroke, Modifiers, MouseDownEvent, PlatformInput,
+        Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, WindowBounds, WindowOptions,
+        size,
+    };
+    use gpui_renku::RenkuPlatform;
+
+    fn mouse_down_clicks(button: MouseButton, x: f32, y: f32, click_count: usize) -> PlatformInput {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        })
+    }
+
+    fn mouse_down(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        mouse_down_clicks(button, x, y, 1)
+    }
+
+    fn key_down(key: &str) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn alt_key(key: &str) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn scroll_wheel(x: f32, y: f32, delta_y_px: f32) -> PlatformInput {
+        PlatformInput::Scroll(ScrollEvent {
+            position: Point::new(px(x), px(y)),
+            delta: ScrollDelta::Pixels(Point::new(px(0.0), px(delta_y_px))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        })
+    }
+
+    #[test]
+    fn tasks_full_crud_edit_modal_toggle_complete_and_confirm_delete() {
+        let tmp = std::env::temp_dir().join(format!("renku_tasks_crud_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = CalendarStore::new(tmp.clone());
+        let mut ws = CalendarWorkspace::new_default();
+        ws.task_lists.push(TaskList {
+            id: "list-work".to_string(),
+            account_id: "local".to_string(),
+            name: "Work".to_string(),
+            color_rgb: 0x34A853,
+            remote_href: String::new(),
+        });
+        let today = CivilDate::new(2026, 12, 29).unwrap();
+        let mut seed = TaskItem::new("list-inbox", "Seed Task").unwrap();
+        seed.uid = "task-seed".to_string();
+        seed.due_date = Some(today);
+        ws.tasks.push(seed);
+        store.save_workspace(&ws).unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let data_dir = tmp.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1080.0), px(660.0)), cx);
+            let cfg = TasksLaunchConfig {
+                data_dir: Some(data_dir),
+                e2e_actions_path: None,
+                reference_date: Some(today),
+                demo_mode: false,
+            };
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| TasksView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                draw(cx);
+
+                // 1. Quick-Add persists new task
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.active_field = ActiveField::QuickAdd;
+                    view.insert_into_active_field("Quick Added Task");
+                    cx.notify();
+                });
+                dispatch(cx, key_down("enter"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        view.workspace
+                            .tasks
+                            .iter()
+                            .any(|t| t.title == "Quick Added Task")
+                    );
+                    view.active_field = ActiveField::None;
+                });
+                draw(cx);
+
+                // 2. Alt+N opens New Task modal; empty title shows validation toast while modal stays open
+                dispatch(cx, alt_key("n"));
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(view.modal, ActiveModal::EditTask { editing_uid: None });
+                    view.commit_task_draft(cx);
+                    assert_eq!(view.modal, ActiveModal::EditTask { editing_uid: None });
+                    assert!(view.toast_msg.is_some());
+
+                    // Fill Priority, Flagged, List, Due Date, Time, Notes and save
+                    view.draft.title = "Modal Created Task".to_string();
+                    view.draft.priority = TaskPriority::High;
+                    view.draft.flagged = true;
+                    view.draft.list_id = "list-work".to_string();
+                    view.draft.due_date_str = "2026-12-29".to_string();
+                    view.draft.due_time_str = "15:30".to_string();
+                    view.draft.notes = "Ship clean release".to_string();
+                    view.commit_task_draft(cx);
+                    assert_eq!(view.modal, ActiveModal::None);
+                    let created = view
+                        .workspace
+                        .tasks
+                        .iter()
+                        .find(|t| t.title == "Modal Created Task")
+                        .expect("modal task created");
+                    assert_eq!(created.priority, TaskPriority::High);
+                    assert!(created.flagged);
+                    assert_eq!(created.list_id, "list-work");
+                    assert_eq!(created.due_time, Some(CivilTime { hour: 15, minute: 30 }));
+                    assert_eq!(created.notes, "Ship clean release");
+                });
+                draw(cx);
+
+                // 3. Edit Task modal via Alt+E, Inspector Edit button, double-click, and context menu
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.selected_task_uid = Some("task-seed".to_string());
+                    view.active_field = ActiveField::None;
+                    view.rebuild_menus();
+                    cx.notify();
+                });
+                draw(cx);
+
+                // Alt+E opens EditTask for selected task
+                dispatch(cx, alt_key("e"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(
+                        view.modal,
+                        ActiveModal::EditTask {
+                            editing_uid: Some("task-seed".to_string())
+                        }
+                    );
+                    view.close_modal();
+                });
+                draw(cx);
+
+                // Double-clicking a task row opens EditTask modal
+                dispatch(cx, mouse_down_clicks(MouseButton::Left, 400.0, 150.0, 2));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        matches!(view.modal, ActiveModal::EditTask { editing_uid: Some(_) }),
+                        "double-clicking a task row must open EditTask modal"
+                    );
+                    view.close_modal();
+                });
+                draw(cx);
+
+                // Right-click context menu on open task row -> Edit Task
+                dispatch(cx, mouse_down(MouseButton::Right, 400.0, 150.0));
+                draw(cx);
+                let ctx_pos = handle
+                    .update(cx, |view, _, _| view.context_menu.as_ref().map(|p| (p.x, p.y)))
+                    .unwrap()
+                    .expect("right-click on open task row must open context menu");
+                // Item 1 in context menu is "Edit Task" (item 0 is Mark Complete, ~22px per row)
+                dispatch(
+                    cx,
+                    mouse_down(MouseButton::Left, ctx_pos.0 + 40.0, ctx_pos.1 + 36.0),
+                );
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        matches!(view.modal, ActiveModal::EditTask { editing_uid: Some(_) }),
+                        "context menu Edit Task must open EditTask modal"
+                    );
+                    view.close_modal();
+                });
+                draw(cx);
+
+                // Row checkbox (task-chk) toggles completion
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.selected_task_uid = Some("task-seed".to_string());
+                    view.rebuild_menus();
+                    cx.notify();
+                });
+                draw(cx);
+                // Click task-chk circle on the first open row using exact measured row bounds
+                let (chk_x, chk_y) = handle
+                    .update(cx, |view, _, _| {
+                        let b = view
+                            .task_list_scroll
+                            .bounds_for_item(0)
+                            .expect("first task row bounds measured");
+                        (f32::from(b.origin.x) + 19.0, f32::from(b.center().y))
+                    })
+                    .unwrap();
+                dispatch(cx, mouse_down(MouseButton::Left, chk_x, chk_y));
+                let _ = handle.update(cx, |view, _, _| {
+                    let done_cnt = view.workspace.tasks.iter().filter(|t| t.completed).count();
+                    assert_eq!(done_cnt, 1, "clicking row checkbox must toggle completion");
+                });
+                draw(cx);
+                // Reset all tasks to incomplete before testing Inspector Edit & Toggle Complete
+                let _ = handle.update(cx, |view, _, cx| {
+                    for t in &mut view.workspace.tasks {
+                        t.completed = false;
+                    }
+                    view.selected_task_uid = Some("task-seed".to_string());
+                    view.rebuild_menus();
+                    cx.notify();
+                });
+                draw(cx);
+
+                // Inspector Edit button opens EditTask modal and saves edit
+                // Inspector bottom buttons are at y ~ 632 (Mark Complete | Edit | Delete)
+                dispatch(cx, mouse_down(MouseButton::Left, 955.0, 632.0));
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(
+                        view.modal,
+                        ActiveModal::EditTask {
+                            editing_uid: Some("task-seed".to_string())
+                        }
+                    );
+                    view.draft.title = "Edited Seed Task".to_string();
+                    view.commit_task_draft(cx);
+                    assert_eq!(
+                        view.workspace.task_by_uid("task-seed").unwrap().title,
+                        "Edited Seed Task"
+                    );
+                });
+                draw(cx);
+
+                // 4. Toggle Complete (Alt+D & Inspector button) + dynamic Task menu label
+                let _ = handle.update(cx, |view, _, _| {
+                    let task_menu_label = match &view.menu_state.menus[3].items[0] {
+                        MenuItem::Action { label, .. } => label.clone(),
+                        _ => String::new(),
+                    };
+                    assert_eq!(task_menu_label, "Mark Complete");
+                });
+                dispatch(cx, alt_key("d"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.workspace.task_by_uid("task-seed").unwrap().completed);
+                    let task_menu_label = match &view.menu_state.menus[3].items[0] {
+                        MenuItem::Action { label, .. } => label.clone(),
+                        _ => String::new(),
+                    };
+                    assert_eq!(
+                        task_menu_label, "Mark Incomplete",
+                        "Task menu must dynamically switch to Mark Incomplete for completed task"
+                    );
+                });
+                draw(cx);
+                // Click Inspector Mark Incomplete button to toggle back to incomplete
+                dispatch(cx, mouse_down(MouseButton::Left, 855.0, 632.0));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.workspace.task_by_uid("task-seed").unwrap().completed);
+                });
+                draw(cx);
+
+                // 5. Delete NEVER deletes immediately — opens ConfirmDelete modal
+                let count_before = handle
+                    .update(cx, |view, _, _| view.workspace.tasks.len())
+                    .unwrap();
+
+                // Via Inspector Delete button
+                dispatch(cx, mouse_down(MouseButton::Left, 1020.0, 632.0));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(
+                        view.modal,
+                        ActiveModal::ConfirmDelete {
+                            uid: "task-seed".to_string(),
+                            title: "Edited Seed Task".to_string(),
+                        }
+                    );
+                    assert_eq!(view.workspace.tasks.len(), count_before);
+                });
+                // Escape cancels safely
+                dispatch(cx, key_down("escape"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.modal, ActiveModal::None);
+                    assert_eq!(view.workspace.tasks.len(), count_before);
+                });
+                draw(cx);
+
+                // Via Top Menu Bar Edit -> Delete -> ConfirmDelete -> Cancel preserves task
+                dispatch(cx, mouse_down(MouseButton::Left, 48.0, 10.0));
+                draw(cx);
+                dispatch(cx, mouse_down(MouseButton::Left, 65.0, 84.0));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        matches!(view.modal, ActiveModal::ConfirmDelete { .. }),
+                        "Edit -> Delete must open ConfirmDelete"
+                    );
+                    view.close_modal();
+                    assert_eq!(view.workspace.tasks.len(), count_before);
+                });
+                draw(cx);
+
+                // Via Right-click context menu Delete -> ConfirmDelete -> Cancel preserves task
+                dispatch(cx, mouse_down(MouseButton::Right, 400.0, 150.0));
+                draw(cx);
+                let ctx_pos = handle
+                    .update(cx, |view, _, _| view.context_menu.as_ref().map(|p| (p.x, p.y)))
+                    .unwrap()
+                    .expect("context menu open for delete");
+                dispatch(
+                    cx,
+                    mouse_down(MouseButton::Left, ctx_pos.0 + 40.0, ctx_pos.1 + 114.0),
+                );
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        matches!(view.modal, ActiveModal::ConfirmDelete { .. }),
+                        "context menu Delete must open ConfirmDelete"
+                    );
+                    view.close_modal();
+                    assert_eq!(view.workspace.tasks.len(), count_before);
+                });
+                draw(cx);
+
+                // Via Keyboard Delete key -> opens ConfirmDelete -> Enter confirms & deletes
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.selected_task_uid = Some("task-seed".to_string());
+                    view.rebuild_menus();
+                    cx.notify();
+                });
+                dispatch(cx, key_down("delete"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(matches!(view.modal, ActiveModal::ConfirmDelete { .. }));
+                    assert_eq!(view.workspace.tasks.len(), count_before);
+                });
+                dispatch(cx, key_down("enter"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.modal, ActiveModal::None);
+                    assert!(view.workspace.task_by_uid("task-seed").is_none());
+                    assert_eq!(view.workspace.tasks.len(), count_before - 1);
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "tasks full CRUD test must finish");
+        let reloaded = store.load_workspace().unwrap();
+        assert!(reloaded.task_by_uid("task-seed").is_none());
+        assert!(reloaded.tasks.iter().any(|t| t.title == "Quick Added Task"));
+        assert!(reloaded.tasks.iter().any(|t| {
+            t.title == "Modal Created Task"
+                && t.priority == TaskPriority::High
+                && t.flagged
+                && t.list_id == "list-work"
+        }));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tasks_inspector_sidebar_search_guards_context_menu_and_scrolling() {
+        let tmp = std::env::temp_dir().join(format!("renku_tasks_full_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = CalendarStore::new(tmp.clone());
+        let mut ws = CalendarWorkspace::new_default();
+        let today = CivilDate::new(2026, 12, 29).unwrap();
+
+        for i in 0..15 {
+            ws.task_lists.push(TaskList {
+                id: format!("list-extra-{i}"),
+                account_id: "local".to_string(),
+                name: format!("Project {i}"),
+                color_rgb: PALETTE_COLORS[i % PALETTE_COLORS.len()],
+                remote_href: String::new(),
+            });
+        }
+
+        for i in 0..24 {
+            let mut t = TaskItem::new("list-inbox", format!("Task Item {i:02}")).unwrap();
+            t.uid = format!("tk-{i:02}");
+            t.due_date = Some(today);
+            if i == 0 {
+                for s in 0..16 {
+                    t.subtasks
+                        .push(Subtask::new(format!("Subtask step {s}"), false).unwrap());
+                }
+            }
+            if i == 23 {
+                t.completed = true;
+                t.title = "Completed Milestone".to_string();
+            }
+            ws.tasks.push(t);
+        }
+        store.save_workspace(&ws).unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let data_dir = tmp.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1080.0), px(540.0)), cx);
+            let cfg = TasksLaunchConfig {
+                data_dir: Some(data_dir),
+                e2e_actions_path: None,
+                reference_date: Some(today),
+                demo_mode: false,
+            };
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| TasksView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                draw(cx);
+
+                // 1. Inspector Priority (Low/Med/High), Subtask add + toggle, Flag (Alt+G), Copy Title (Alt+C)
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.selected_task_uid = Some("tk-00".to_string());
+                    view.set_task_priority(TaskPriority::Low, cx);
+                    assert_eq!(
+                        view.workspace.task_by_uid("tk-00").unwrap().priority,
+                        TaskPriority::Low
+                    );
+                    view.set_task_priority(TaskPriority::Medium, cx);
+                    assert_eq!(
+                        view.workspace.task_by_uid("tk-00").unwrap().priority,
+                        TaskPriority::Medium
+                    );
+                    view.set_task_priority(TaskPriority::High, cx);
+                    assert_eq!(
+                        view.workspace.task_by_uid("tk-00").unwrap().priority,
+                        TaskPriority::High
+                    );
+                    view.active_field = ActiveField::SubtaskAdd;
+                    view.insert_into_active_field("Final verification");
+                    view.commit_subtask_add(cx);
+                    assert_eq!(view.workspace.task_by_uid("tk-00").unwrap().subtasks.len(), 17);
+                    // Guard: Alt+N while in SubtaskAdd must NOT open modal
+                });
+                dispatch(cx, alt_key("n"));
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(view.modal, ActiveModal::None);
+                    // Guard: Alt+D while in QuickAdd must NOT toggle completion
+                    view.active_field = ActiveField::QuickAdd;
+                    cx.notify();
+                });
+                dispatch(cx, alt_key("d"));
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert!(!view.workspace.task_by_uid("tk-00").unwrap().completed);
+                    // Toggle first subtask via E2E action / state and persist
+                    view.run_e2e_action(E2eAction::Cmd("toggle-subtask 0".to_string()), cx);
+                    assert!(view.workspace.task_by_uid("tk-00").unwrap().subtasks[0].completed);
+                    view.active_field = ActiveField::None;
+                });
+                dispatch(cx, alt_key("g"));
+                dispatch(cx, alt_key("c"));
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert!(view.workspace.task_by_uid("tk-00").unwrap().flagged);
+                    assert_eq!(
+                        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                        Some("Task Item 00")
+                    );
+                });
+
+                // 2. Smart list cards + Sort cycling
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.dispatch_cmd(TaskCmd::FilterScheduled, cx);
+                    assert_eq!(view.smart_filter, Some(SmartListFilter::Scheduled));
+                    view.dispatch_cmd(TaskCmd::FilterAll, cx);
+                    assert_eq!(view.smart_filter, Some(SmartListFilter::All));
+                    view.dispatch_cmd(TaskCmd::FilterFlagged, cx);
+                    assert_eq!(view.smart_filter, Some(SmartListFilter::Flagged));
+                    view.dispatch_cmd(TaskCmd::FilterCompleted, cx);
+                    assert_eq!(view.smart_filter, Some(SmartListFilter::Completed));
+                    view.dispatch_cmd(TaskCmd::FilterToday, cx);
+                    assert_eq!(view.smart_filter, Some(SmartListFilter::Today));
+
+                    assert_eq!(view.sort_order, TaskSortOrder::DueDate);
+                    view.dispatch_cmd(TaskCmd::CycleSort, cx);
+                    assert_eq!(view.sort_order, TaskSortOrder::Priority);
+                    view.dispatch_cmd(TaskCmd::CycleSort, cx);
+                    assert_eq!(view.sort_order, TaskSortOrder::Title);
+                    view.dispatch_cmd(TaskCmd::CycleSort, cx);
+                    assert_eq!(view.sort_order, TaskSortOrder::DueDate);
+                });
+
+                // 3. + Add List empty validation toast + valid list creation
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.dispatch_cmd(TaskCmd::OpenAddList, cx);
+                    assert_eq!(view.modal, ActiveModal::AddList);
+                    view.toast_msg = None;
+                    view.commit_add_list(cx);
+                    assert_eq!(view.modal, ActiveModal::AddList);
+                    assert!(
+                        view.toast_msg.is_some(),
+                        "empty AddList submit must show validation toast"
+                    );
+                    view.new_list_name = "Releases".to_string();
+                    view.commit_add_list(cx);
+                    assert_eq!(view.modal, ActiveModal::None);
+                    let rel_id = view
+                        .workspace
+                        .task_lists
+                        .iter()
+                        .find(|l| l.name == "Releases")
+                        .expect("Releases list created")
+                        .id
+                        .clone();
+                    // Move tk-00 to the new Releases list via EditTask modal
+                    view.dispatch_cmd(TaskCmd::FilterToday, cx);
+                    view.selected_task_uid = Some("tk-00".to_string());
+                    view.open_edit_task_modal(cx);
+                    view.draft.list_id = rel_id.clone();
+                    view.commit_task_draft(cx);
+                    assert_eq!(view.workspace.open_count_for_list(&rel_id), 1);
+                });
+                draw(cx);
+
+                // 4. Search filtering + ensure_valid_selection (on type & backspace) + shortcut guards + x clear button
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.selected_task_uid = Some("tk-00".to_string());
+                    view.dispatch_cmd(TaskCmd::FocusSearch, cx);
+                    view.insert_into_active_field("Completed Milestone");
+                    assert_eq!(
+                        view.selected_task_uid.as_deref(),
+                        Some("tk-23"),
+                        "search text change must call ensure_valid_selection()"
+                    );
+                    cx.notify();
+                });
+                draw(cx);
+                // Global shortcuts Alt+N/E/D/G/L/1..5 must NOT fire while typing in Search!
+                for k in ["n", "e", "d", "g", "l", "1", "2", "3", "4", "5"] {
+                    dispatch(cx, alt_key(k));
+                }
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.modal, ActiveModal::None);
+                    assert_eq!(view.active_field, ActiveField::Search);
+                    assert!(view.workspace.task_by_uid("tk-23").unwrap().completed);
+                });
+                // Right-click on completed row (done-row) opens context menu
+                dispatch(cx, mouse_down(MouseButton::Right, 400.0, 185.0));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        view.context_menu.is_some(),
+                        "right-click on completed done-row must open context menu"
+                    );
+                    view.context_menu = None;
+                });
+                // Backspace in Search syncs selection when non-matching suffix is removed
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.insert_into_active_field("ZZZ");
+                    assert_eq!(view.selected_task_uid, None);
+                    view.backspace_active_field();
+                    view.backspace_active_field();
+                    view.backspace_active_field();
+                    assert_eq!(
+                        view.selected_task_uid.as_deref(),
+                        Some("tk-23"),
+                        "backspacing search text must restore valid selection"
+                    );
+                    cx.notify();
+                });
+                draw(cx);
+                // Click the clear-search '×' button inside the search box (x ~ 218, y ~ 44)
+                dispatch(cx, mouse_down(MouseButton::Left, 218.0, 44.0));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        view.search_query.is_empty(),
+                        "clicking clear-search × button must clear search query"
+                    );
+                });
+                draw(cx);
+
+                // 5. Up/Down arrow navigation when not editing a modal
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.active_field = ActiveField::None;
+                    view.selected_task_uid = Some("tk-00".to_string());
+                    cx.notify();
+                });
+                dispatch(cx, key_down("down"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.selected_task_uid.as_deref(), Some("tk-01"));
+                });
+                dispatch(cx, key_down("up"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.selected_task_uid.as_deref(), Some("tk-00"));
+                });
+                draw(cx);
+
+                // 6. All 3 panes (Sidebar Lists, Center Task List, Inspector Details) are scrollable
+                let (sb_max, list_max, insp_max) = handle
+                    .update(cx, |view, _, _| {
+                        (
+                            view.sidebar_lists_scroll.max_offset().y,
+                            view.task_list_scroll.max_offset().y,
+                            view.inspector_scroll.max_offset().y,
+                        )
+                    })
+                    .unwrap();
+                assert!(sb_max > px(0.0), "sidebar lists must overflow/scroll");
+                assert!(list_max > px(0.0), "center task list must overflow/scroll");
+                assert!(insp_max > px(0.0), "inspector details must overflow/scroll");
+
+                dispatch(cx, scroll_wheel(100.0, 380.0, -80.0));
+                dispatch(cx, scroll_wheel(450.0, 300.0, -80.0));
+                dispatch(cx, scroll_wheel(940.0, 300.0, -80.0));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.sidebar_lists_scroll.offset().y < px(0.0));
+                    assert!(view.task_list_scroll.offset().y < px(0.0));
+                    assert!(view.inspector_scroll.offset().y < px(0.0));
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "tasks full matrix test must finish");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

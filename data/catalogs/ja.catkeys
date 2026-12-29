@@ -129,8 +129,11 @@ Event moved.	Calendar		予定を移動しました。
 Event resized.	Calendar		予定の時間を変更しました。
 This calendar is read-only.	Calendar		このカレンダーは読み取り専用です。
 Delete Event?	Calendar		予定を削除しますか？
+Delete Task?	Tasks		タスクを削除しますか？
 Are you sure you want to delete "{title}"? This action cannot be undone.	Calendar		「{title}」を削除してもよろしいですか？この操作は取り消せません。
 Event deleted.	Calendar		予定を削除しました。
+Task deleted.	Tasks		タスクを削除しました。
+List name is required.	Tasks		リスト名は必須です。
 No matching events.	Calendar		一致する予定はありません。
 No remote accounts configured.	Calendar		リモートアカウントが設定されていません。
 January	Calendar		1月

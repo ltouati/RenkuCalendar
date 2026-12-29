@@ -2,7 +2,7 @@
 # Copyright 2026, RenkuOS Contributors.
 # SPDX-License-Identifier: MIT
 #
-# Deep QEMU E2E test suite for RenkuCalendar & RenkuTasks (8 cases) with
+# Deep QEMU E2E test suite for RenkuCalendar & RenkuTasks (12 cases) with
 # live mock Google Calendar / Apple iCloud / CalDAV / ICS sync server and
 # Light EN / Dark FR / Modal live screenshots:
 #   1. Binaries, CLI --help, raw-secret argv rejection & SpotLight plugin
@@ -11,8 +11,12 @@
 #   4. Tasks CLI CRUD, subtasks, linked event & completion round-trip
 #   5. Headless GPUI software render for BOTH Calendar and Tasks
 #   6. Calendar GUI 3-pane Week (Light EN & Dark FR) + Month view screenshots
-#   7. Calendar interactive Add Account modal (Google/iCloud/CalDAV) & New Event persistence
-#   8. Tasks GUI 3-pane (Light EN & Dark FR) + interactive quick-add & completion persistence
+#   7. Calendar interactive Add Account modal (submit + persistence) & New Event persistence
+#   8. Calendar drag-and-drop move & resize ICS persistence
+#   9. Calendar Edit Event & Delete Event confirmation warning + ICS persistence
+#  10. Calendar global Search jump, Day/Month/Year views, Repeat & Alert persistence
+#  11. Tasks GUI 3-pane (Light EN & Dark FR) + interactive quick-add persistence
+#  12. Tasks interactive New/Edit Task, Subtasks, Priority, Complete, Add List & Confirm-Delete VTODO persistence
 
 set -euo pipefail
 
@@ -166,7 +170,17 @@ cmd accounts
 sleep 500
 marker $WORK/markers/m_cal_accounts.txt
 sleep 1200
-cmd close-modal
+cmd provider-ics
+sleep 200
+clear
+type http://127.0.0.1:18443/holidays.ics
+key tab
+clear
+type GUI Mock ICS Feed
+sleep 200
+cmd connect-account
+sleep 500
+marker $WORK/markers/m_cal_acc_saved.txt
 sleep 300
 cmd new
 sleep 400
@@ -204,6 +218,9 @@ EOF
   grep -q "modal=add_account" "$WORK/markers/m_cal_accounts.txt"
   e2e_screenshot calendar_modal_add_account
 
+  wait_marker "$WORK/markers/m_cal_acc_saved.txt" 20
+  grep -q "modal=none" "$WORK/markers/m_cal_acc_saved.txt"
+
   wait_marker "$WORK/markers/m_cal_date_picker.txt" 20
   grep -q "picker=date" "$WORK/markers/m_cal_date_picker.txt"
   e2e_screenshot calendar_modal_date_picker
@@ -220,6 +237,11 @@ EOF
   wait_marker "$WORK/markers/m_cal_saved.txt" 20
   grep -q "modal=none" "$WORK/markers/m_cal_saved.txt"
   wait "$PID" 2>/dev/null || true
+
+  local ACC_JSON
+  ACC_JSON="$(/boot/system/bin/renku-calendar account-list --data-dir "$WORK/data" --json)"
+  echo "$ACC_JSON" | grep -q '"GUI Mock ICS Feed"'
+  echo "$ACC_JSON" | grep -q 'http://127.0.0.1:18443/holidays.ics'
 
   local EV_JSON
   EV_JSON="$(/boot/system/bin/renku-calendar list --data-dir "$WORK/data" --from 2026-12-28 --to 2027-01-05 --json)"
@@ -449,14 +471,119 @@ EOF
   /boot/system/bin/renku-tasks list --data-dir "$WORK/data" --filter all --json | grep -q "GUI Quick Added Task"
 }
 
+case_tasks_interactive_crud_lists_subtasks_and_confirm_delete() {
+  local TASKS_DIR="$WORK/tasks_full_data"
+  rm -rf "$TASKS_DIR" && mkdir -p "$TASKS_DIR"
+  chmod 0700 "$TASKS_DIR"
+
+  /boot/system/bin/renku-tasks add --data-dir "$TASKS_DIR" \
+    --title "Disposable Task" --due 2026-12-29 >/dev/null
+
+  local ACTIONS="$WORK/markers/tasks_full.actions"
+  rm -f "$WORK/markers"/m_tfull_*.txt
+  cat > "$ACTIONS" <<EOF
+sleep 1200
+cmd add-list
+sleep 300
+type Release Prep
+key enter
+sleep 400
+marker $WORK/markers/m_tfull_list.txt
+cmd today
+sleep 200
+cmd new
+sleep 300
+type Draft Release Notes
+cmd priority high
+cmd set-list Release Prep
+sleep 200
+key enter
+sleep 400
+marker $WORK/markers/m_tfull_created.txt
+cmd edit
+sleep 300
+clear
+type Finalize Release Notes
+sleep 200
+key enter
+sleep 400
+cmd subtask-add
+type Verify VTODO round-trip
+key enter
+sleep 300
+cmd toggle-subtask 0
+sleep 200
+cmd priority low
+sleep 200
+cmd priority high
+sleep 200
+cmd toggle-done
+sleep 400
+marker $WORK/markers/m_tfull_completed.txt
+cmd select-task Disposable Task
+sleep 200
+cmd delete
+sleep 400
+marker $WORK/markers/m_tfull_confirm_open.txt
+sleep 900
+cmd cancel-delete
+sleep 300
+marker $WORK/markers/m_tfull_cancelled.txt
+cmd delete
+sleep 300
+cmd confirm-delete
+sleep 400
+marker $WORK/markers/m_tfull_deleted.txt
+sleep 300
+cmd quit
+EOF
+
+  /boot/system/apps/Tasks --data-dir "$TASKS_DIR" --date 2026-12-29 --light --locale en \
+    --e2e-actions "$ACTIONS" < /dev/null > /tmp/tasks_full.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Tasks" 15
+
+  wait_marker "$WORK/markers/m_tfull_list.txt" 20
+  grep -q "modal=none" "$WORK/markers/m_tfull_list.txt"
+
+  wait_marker "$WORK/markers/m_tfull_created.txt" 20
+  grep -q "tasks=2" "$WORK/markers/m_tfull_created.txt"
+
+  wait_marker "$WORK/markers/m_tfull_completed.txt" 20
+  grep -q "completed=1" "$WORK/markers/m_tfull_completed.txt"
+
+  wait_marker "$WORK/markers/m_tfull_confirm_open.txt" 20
+  grep -q "modal=confirm_delete" "$WORK/markers/m_tfull_confirm_open.txt"
+  e2e_screenshot tasks_modal_confirm_delete
+
+  wait_marker "$WORK/markers/m_tfull_cancelled.txt" 20
+  grep -q "modal=none" "$WORK/markers/m_tfull_cancelled.txt"
+  grep -q "tasks=2" "$WORK/markers/m_tfull_cancelled.txt"
+
+  wait_marker "$WORK/markers/m_tfull_deleted.txt" 20
+  grep -q "modal=none" "$WORK/markers/m_tfull_deleted.txt"
+  grep -q "tasks=1" "$WORK/markers/m_tfull_deleted.txt"
+  wait "$PID" 2>/dev/null || true
+
+  # Verify VTODO & custom list persistence on disk via renku-tasks CLI
+  /boot/system/bin/renku-tasks lists --data-dir "$TASKS_DIR" --json | grep -q '"Release Prep"'
+  local ALL_JSON
+  ALL_JSON="$(/boot/system/bin/renku-tasks list --data-dir "$TASKS_DIR" --filter all --json)"
+  echo "$ALL_JSON" | grep -q '"Finalize Release Notes"'
+  echo "$ALL_JSON" | grep -q '"Verify VTODO round-trip"'
+  echo "$ALL_JSON" | grep -q '"completed": true'
+  ! echo "$ALL_JSON" | grep -q '"Disposable Task"'
+}
+
 e2e_run "Binaries, CLI --help, raw-secret rejection & SpotLight plugin" case_binaries_cli_and_spotlight
 e2e_run "Calendar CRUD, RRULE recurrence & RFC 5545 .ics import/export" case_calendar_crud_rrule_and_ics
 e2e_run "Live mock Google Calendar, Apple iCloud CalDAV (VEVENT+VTODO) & ICS sync" case_live_mock_google_icloud_caldav_sync
 e2e_run "Tasks CLI CRUD, subtasks & completion round-trip" case_tasks_cli_subtasks_and_completion
 e2e_run "Headless GPUI software render (Calendar + Tasks)" case_headless_gpui_render
 e2e_run "Calendar GUI Week (Light EN & Dark FR) & Month screenshots" case_calendar_gui_light_dark_and_month
-e2e_run "Calendar interactive Add Account modal & New Event ICS persistence" case_calendar_interactive_accounts_and_new_event
+e2e_run "Calendar interactive Add Account submit & New Event ICS persistence" case_calendar_interactive_accounts_and_new_event
 e2e_run "Calendar drag-and-drop move & resize ICS persistence" case_calendar_drag_move_and_resize_persistence
 e2e_run "Calendar Edit Event & Delete Event confirmation warning + ICS persistence" case_calendar_edit_and_delete_with_confirmation
 e2e_run "Calendar global Search jump, Day/Month/Year views, Repeat & Alert persistence" case_calendar_search_views_repeat_and_visibility
 e2e_run "Tasks GUI Today (Light EN & Dark FR) & interactive Quick-Add persistence" case_tasks_gui_light_dark_and_quick_add
+e2e_run "Tasks interactive New/Edit, Subtasks, Priority, Complete, Add List & Confirm-Delete VTODO persistence" case_tasks_interactive_crud_lists_subtasks_and_confirm_delete

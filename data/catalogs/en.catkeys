@@ -129,8 +129,11 @@ Event moved.	Calendar		Event moved.
 Event resized.	Calendar		Event resized.
 This calendar is read-only.	Calendar		This calendar is read-only.
 Delete Event?	Calendar		Delete Event?
+Delete Task?	Tasks		Delete Task?
 Are you sure you want to delete "{title}"? This action cannot be undone.	Calendar		Are you sure you want to delete "{title}"? This action cannot be undone.
 Event deleted.	Calendar		Event deleted.
+Task deleted.	Tasks		Task deleted.
+List name is required.	Tasks		List name is required.
 No matching events.	Calendar		No matching events.
 No remote accounts configured.	Calendar		No remote accounts configured.
 January	Calendar		January

@@ -129,8 +129,11 @@ Event moved.	Calendar		Ereignis verschoben.
 Event resized.	Calendar		Dauer geändert.
 This calendar is read-only.	Calendar		Dieser Kalender ist schreibgeschützt.
 Delete Event?	Calendar		Ereignis löschen?
+Delete Task?	Tasks		Aufgabe löschen?
 Are you sure you want to delete "{title}"? This action cannot be undone.	Calendar		Möchten Sie „{title}“ wirklich löschen? Diese Aktion kann nicht rückgängig gemacht werden.
 Event deleted.	Calendar		Ereignis gelöscht.
+Task deleted.	Tasks		Aufgabe gelöscht.
+List name is required.	Tasks		Listenname ist erforderlich.
 No matching events.	Calendar		Keine passenden Ereignisse.
 No remote accounts configured.	Calendar		Keine Remote-Konten konfiguriert.
 January	Calendar		Januar

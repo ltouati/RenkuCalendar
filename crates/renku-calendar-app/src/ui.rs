@@ -21,7 +21,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    ScrollDelta, ScrollEvent, Styled, Window, canvas, deferred, div, img, px, relative, rgb, rgba,
+    ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas,
+    deferred, div, img, px, relative, rgb, rgba,
 };
 use renku_calendar_core::datetime::{CivilDate, CivilTime, now_civil_utc, now_unix_secs, today_utc};
 use renku_calendar_core::fs_util::{read_regular_text_bounded, sanitize_display_text};
@@ -239,6 +240,8 @@ pub struct CalendarView {
     day_grid_rect: Rc<Cell<LayoutRect>>,
     month_grid_rect: Rc<Cell<LayoutRect>>,
     mini_grid_rect: Rc<Cell<LayoutRect>>,
+    sidebar_cal_scroll: ScrollHandle,
+    inspector_scroll: ScrollHandle,
     syncing: bool,
     toast_msg: Option<(String, Instant)>,
     toast_expiry_scheduled: Option<Instant>,
@@ -304,6 +307,8 @@ impl CalendarView {
             day_grid_rect: Rc::new(Cell::new(LayoutRect::default())),
             month_grid_rect: Rc::new(Cell::new(LayoutRect::default())),
             mini_grid_rect: Rc::new(Cell::new(LayoutRect::default())),
+            sidebar_cal_scroll: ScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
             syncing: false,
             toast_msg: None,
             toast_expiry_scheduled: None,
@@ -1213,6 +1218,7 @@ impl CalendarView {
     ) {
         self.selected_event_uid = Some(uid.clone());
         self.active_field = ActiveField::None;
+        self.search_dropdown_open = false;
         self.context_menu = None;
         self.rebuild_menus();
 
@@ -1506,6 +1512,8 @@ impl CalendarView {
                 "provider-google" => self.select_account_provider(AccountProvider::GoogleCalendar, cx),
                 "provider-icloud" => self.select_account_provider(AccountProvider::AppleIcloud, cx),
                 "provider-caldav" => self.select_account_provider(AccountProvider::CalDav, cx),
+                "provider-ics" => self.select_account_provider(AccountProvider::IcsSubscription, cx),
+                "connect-account" => self.commit_add_account(cx),
                 "day" => self.dispatch_cmd(CalCmd::ViewDay, cx),
                 "week" => self.dispatch_cmd(CalCmd::ViewWeek, cx),
                 "month" => self.dispatch_cmd(CalCmd::ViewMonth, cx),
@@ -1947,6 +1955,8 @@ impl Render for CalendarView {
             &self.menu_state,
             move |idx, _ev, _w, cx| {
                 entity.update(cx, |v, cx| {
+                    v.search_dropdown_open = false;
+                    v.context_menu = None;
                     v.menu_state.toggle(idx);
                     cx.notify();
                 });
@@ -2388,46 +2398,6 @@ impl Render for CalendarView {
                     .child(inspector),
             );
 
-        // Toast notification pill (one-shot expiry timer — zero idle wakeups)
-        if let Some((ref msg, until)) = self.toast_msg {
-            let now = Instant::now();
-            if now >= until {
-                self.toast_msg = None;
-                self.toast_expiry_scheduled = None;
-            } else {
-                if self.toast_expiry_scheduled != Some(until) {
-                    self.toast_expiry_scheduled = Some(until);
-                    let delay = until.saturating_duration_since(now);
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(delay).await;
-                        let _ = this.update(cx, |v, cx| {
-                            if let Some((_, u)) = v.toast_msg
-                                && Instant::now() >= u
-                            {
-                                v.toast_msg = None;
-                                v.toast_expiry_scheduled = None;
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
-                }
-                root = root.child(
-                    div()
-                        .absolute()
-                        .bottom(px(s(14.0)))
-                        .right(px(s(276.0)))
-                        .px(px(s(12.0)))
-                        .py(px(s(6.0)))
-                        .rounded(px(6.0))
-                        .bg(rgb(if dark { 0x262930 } else { 0x1F242D }))
-                        .text_size(px(small_sz))
-                        .text_color(rgb(0xFFFFFF))
-                        .child(msg.clone()),
-                );
-            }
-        }
-
         // Context menu backdrop & viewport-clamped, occluded popup
         if let Some(ref popup) = self.context_menu {
             let uid = popup.event_uid.clone();
@@ -2533,6 +2503,48 @@ impl Render for CalendarView {
         // Active modal overlay (Add Account / New or Edit Event / Confirm Delete)
         if self.modal != ActiveModal::None {
             root = root.child(self.render_modal(bg_card, bg_inspector, border, hairline, fg, muted, accent, danger, dark, font_sz, small_sz, xs_sz, s, cx));
+        }
+
+        // Toast notification pill (rendered after modals so validation feedback appears above backdrop;
+        // uses a one-shot expiry timer for zero idle wakeups)
+        if let Some((ref msg, until)) = self.toast_msg {
+            let now = Instant::now();
+            if now >= until {
+                self.toast_msg = None;
+                self.toast_expiry_scheduled = None;
+            } else {
+                if self.toast_expiry_scheduled != Some(until) {
+                    self.toast_expiry_scheduled = Some(until);
+                    let delay = until.saturating_duration_since(now);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = this.update(cx, |v, cx| {
+                            if let Some((_, u)) = v.toast_msg
+                                && Instant::now() >= u
+                            {
+                                v.toast_msg = None;
+                                v.toast_expiry_scheduled = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                root = root.child(
+                    div()
+                        .id("cal-toast")
+                        .absolute()
+                        .bottom(px(s(14.0)))
+                        .right(px(s(276.0)))
+                        .px(px(s(12.0)))
+                        .py(px(s(6.0)))
+                        .rounded(px(6.0))
+                        .bg(rgb(if dark { 0x262930 } else { 0x1F242D }))
+                        .text_size(px(small_sz))
+                        .text_color(rgb(0xFFFFFF))
+                        .child(msg.clone()),
+                );
+            }
         }
 
         root
@@ -2733,9 +2745,11 @@ impl CalendarView {
             AccountProvider::IcsSubscription,
         ];
         let mut cal_list = div()
+            .id("cal-sidebar-list")
             .flex_1()
             .min_h(px(0.0))
-            .overflow_hidden()
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_cal_scroll)
             .p(px(s(12.0)))
             .flex()
             .flex_col()
@@ -4319,9 +4333,11 @@ impl CalendarView {
 
         let is_read_only = self.workspace.is_event_read_only(&ev.uid);
         let mut details = div()
+            .id("cal-insp-details")
             .flex_1()
             .min_h(px(0.0))
-            .overflow_hidden()
+            .overflow_y_scroll()
+            .track_scroll(&self.inspector_scroll)
             .flex()
             .flex_col()
             .gap(px(s(12.0)))
@@ -5973,8 +5989,9 @@ impl CalendarView {
 mod tests {
     use super::*;
     use gpui::{
-        AppContext, Application, Bounds, Keystroke, Modifiers, MouseDownEvent, PlatformInput,
-        Point, WindowBounds, WindowOptions, size,
+        AppContext, Application, Bounds, Keystroke, Modifiers, MouseDownEvent, MouseMoveEvent,
+        MouseUpEvent, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
+        WindowBounds, WindowOptions, size,
     };
     use gpui_renku::RenkuPlatform;
 
@@ -5985,6 +6002,33 @@ mod tests {
             modifiers: Modifiers::default(),
             click_count: 1,
             first_mouse: false,
+        })
+    }
+
+    fn mouse_move(pressed: Option<MouseButton>, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: Point::new(px(x), px(y)),
+            pressed_button: pressed,
+            modifiers: Modifiers::default(),
+        })
+    }
+
+    fn mouse_up(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+    }
+
+    fn scroll_wheel(x: f32, y: f32, delta_y_px: f32) -> PlatformInput {
+        PlatformInput::Scroll(ScrollEvent {
+            position: Point::new(px(x), px(y)),
+            delta: ScrollDelta::Pixels(Point::new(px(0.0), px(delta_y_px))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
         })
     }
 
@@ -6434,6 +6478,357 @@ mod tests {
         assert_eq!(
             persisted.rrule.as_ref().map(|r| r.freq),
             Some(Frequency::Weekly)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn real_mouse_drag_move_and_resize_persist_to_ics() {
+        let tmp = std::env::temp_dir().join(format!("renku_cal_mouse_drag_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = CalendarStore::new(tmp.clone());
+        let mut ws = CalendarWorkspace::new_default();
+        let tue = CivilDate::new(2026, 12, 29).unwrap();
+        let thu = CivilDate::new(2026, 12, 31).unwrap();
+        let mut ev = CalendarEvent::new(
+            "cal-personal",
+            "Mouse Drag Event",
+            tue,
+            CivilTime { hour: 10, minute: 0 },
+            tue,
+            CivilTime { hour: 11, minute: 0 },
+        )
+        .unwrap();
+        ev.uid = "ev-drag-mouse".to_string();
+        ws.events.push(ev);
+        store.save_workspace(&ws).unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let data_dir = tmp.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1080.0), px(660.0)), cx);
+            let cfg = CalendarLaunchConfig {
+                data_dir: Some(data_dir),
+                e2e_actions_path: None,
+                initial_date: Some(tue),
+                initial_view: CalendarViewMode::Week,
+                demo_mode: false,
+            };
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| CalendarView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                draw(cx);
+
+                let (grid, start_h, end_h) = handle
+                    .update(cx, |view, _, _| {
+                        (
+                            view.week_grid_rect.get(),
+                            view.grid_start_hour(),
+                            view.grid_end_hour(),
+                        )
+                    })
+                    .unwrap();
+                assert!(grid.is_valid(), "week grid rect must be measured after draw");
+                let col_w = grid.width / 7.0;
+                let total_h = (end_h - start_h + 1) as f32;
+                let hour_h = grid.height / total_h;
+
+                // 1. Real mouse drag-move: Tuesday 10:30 -> Thursday 13:30 (preserving 1h duration)
+                let start_x = grid.x + col_w * 1.5;
+                let start_y = grid.y + (10.5 - start_h as f32) * hour_h;
+                let dst_x = grid.x + col_w * 3.5;
+                let dst_y = grid.y + (13.5 - start_h as f32) * hour_h;
+
+                dispatch(cx, mouse_down(MouseButton::Left, start_x, start_y));
+                dispatch(cx, mouse_move(Some(MouseButton::Left), dst_x, dst_y));
+                dispatch(cx, mouse_up(MouseButton::Left, dst_x, dst_y));
+                draw(cx);
+
+                let _ = handle.update(cx, |view, _, _| {
+                    let moved = view.workspace.event_by_uid("ev-drag-mouse").unwrap();
+                    assert_eq!(moved.start_date, thu);
+                    assert_eq!(moved.start_time, CivilTime { hour: 13, minute: 0 });
+                    assert_eq!(moved.end_time, CivilTime { hour: 14, minute: 0 });
+                });
+
+                // 2. Real mouse resize handle drag: Thursday bottom edge (14:00) -> 15:30
+                // Card spans top_px = +1, h_px = hour_h - 3, so bottom is -2px; center of 7px handle is -5.5px.
+                let resize_x = grid.x + col_w * 3.5;
+                let resize_y = grid.y + (14.0 - start_h as f32) * hour_h - 5.5;
+                let resize_dst_y = grid.y + (15.5 - start_h as f32) * hour_h;
+
+                dispatch(cx, mouse_down(MouseButton::Left, resize_x, resize_y));
+                dispatch(cx, mouse_move(Some(MouseButton::Left), resize_x, resize_dst_y));
+                dispatch(cx, mouse_up(MouseButton::Left, resize_x, resize_dst_y));
+                draw(cx);
+
+                let _ = handle.update(cx, |view, _, _| {
+                    let resized = view.workspace.event_by_uid("ev-drag-mouse").unwrap();
+                    assert_eq!(resized.start_date, thu);
+                    assert_eq!(resized.start_time, CivilTime { hour: 13, minute: 0 });
+                    assert_eq!(resized.end_time, CivilTime { hour: 15, minute: 30 });
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "real mouse drag move & resize test must finish");
+        let reloaded = store.load_workspace().unwrap();
+        let persisted = reloaded.event_by_uid("ev-drag-mouse").unwrap();
+        assert_eq!(persisted.start_date, thu);
+        assert_eq!(persisted.start_time, CivilTime { hour: 13, minute: 0 });
+        assert_eq!(persisted.end_time, CivilTime { hour: 15, minute: 30 });
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn add_account_allday_search_dismiss_and_scrollable_panels() {
+        let tmp = std::env::temp_dir().join(format!("renku_cal_acc_scroll_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = CalendarStore::new(tmp.clone());
+        let mut ws = CalendarWorkspace::new_default();
+        let today = CivilDate::new(2026, 12, 29).unwrap();
+        for i in 0..14 {
+            ws.calendars.push(renku_calendar_core::model::CalendarSource {
+                id: format!("cal-extra-{i}"),
+                account_id: "local".to_string(),
+                name: format!("Extra Calendar {i}"),
+                color_rgb: 0x2F7CF6,
+                visible: true,
+                remote_href: String::new(),
+                sync_token: String::new(),
+                read_only: false,
+            });
+        }
+        let mut ev = CalendarEvent::new(
+            "cal-personal",
+            "Long Notes Event",
+            today,
+            CivilTime { hour: 10, minute: 0 },
+            today,
+            CivilTime { hour: 11, minute: 0 },
+        )
+        .unwrap();
+        ev.uid = "ev-scroll-test".to_string();
+        ev.location = "Main Conference Room B".to_string();
+        ev.notes = (0..40)
+            .map(|i| format!("Detailed agenda line {i}: review quarterly milestones."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ws.events.push(ev);
+        store.save_workspace(&ws).unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let data_dir = tmp.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1080.0), px(520.0)), cx);
+            let cfg = CalendarLaunchConfig {
+                data_dir: Some(data_dir),
+                e2e_actions_path: None,
+                initial_date: Some(today),
+                initial_view: CalendarViewMode::Week,
+                demo_mode: false,
+            };
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| CalendarView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                draw(cx);
+
+                // 1. AddAccount provider selection + invalid URL validation toast + valid submit
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.dispatch_cmd(CalCmd::OpenAddAccount, cx);
+                    assert_eq!(view.modal, ActiveModal::AddAccount);
+                    view.select_account_provider(AccountProvider::AppleIcloud, cx);
+                    assert_eq!(view.account_draft.provider, AccountProvider::AppleIcloud);
+                    view.select_account_provider(AccountProvider::CalDav, cx);
+                    assert_eq!(view.account_draft.provider, AccountProvider::CalDav);
+                    view.select_account_provider(AccountProvider::IcsSubscription, cx);
+                    assert_eq!(view.account_draft.provider, AccountProvider::IcsSubscription);
+
+                    // Invalid URL rejected with validation toast, modal stays open
+                    view.account_draft.server_url = "not-a-url".to_string();
+                    view.commit_add_account(cx);
+                    assert_eq!(view.modal, ActiveModal::AddAccount);
+                    assert!(view.toast_msg.is_some());
+
+                    // Valid URL submits & persists
+                    view.account_draft.server_url = "http://127.0.0.1:18443/holidays.ics".to_string();
+                    view.account_draft.display_name = "Team Holidays".to_string();
+                    view.commit_add_account(cx);
+                    assert_eq!(view.modal, ActiveModal::None);
+                    assert!(
+                        view.workspace
+                            .accounts
+                            .iter()
+                            .any(|a| a.display_name == "Team Holidays")
+                    );
+                });
+                draw(cx);
+
+                // 2. All-day event creation via EditEvent modal
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.open_new_event_modal_at(today, 9, cx);
+                    view.event_draft.title = "Release Freeze".to_string();
+                    view.event_draft.all_day = true;
+                    view.commit_event_draft(cx);
+                    let created = view
+                        .workspace
+                        .events
+                        .iter()
+                        .find(|e| e.title == "Release Freeze")
+                        .expect("all-day event created");
+                    assert!(created.all_day);
+                });
+                draw(cx);
+
+                // 3. Search dropdown dismissed on grid event click (begin_event_drag) & menu bar open
+                let (grid, start_h, end_h) = handle
+                    .update(cx, |view, _, cx| {
+                        view.dispatch_cmd(CalCmd::FocusSearch, cx);
+                        view.insert_into_active_field("Long");
+                        assert!(view.search_dropdown_open);
+                        (
+                            view.week_grid_rect.get(),
+                            view.grid_start_hour(),
+                            view.grid_end_hour(),
+                        )
+                    })
+                    .unwrap();
+                let col_w = grid.width / 7.0;
+                let hour_h = grid.height / ((end_h - start_h + 1) as f32);
+                let ev_x = grid.x + col_w * 1.5;
+                let ev_y = grid.y + (10.5 - start_h as f32) * hour_h;
+                dispatch(cx, mouse_down(MouseButton::Left, ev_x, ev_y));
+                dispatch(cx, mouse_up(MouseButton::Left, ev_x, ev_y));
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert!(
+                        !view.search_dropdown_open,
+                        "clicking event on grid must dismiss search dropdown"
+                    );
+                    view.dispatch_cmd(CalCmd::FocusSearch, cx);
+                    view.search_dropdown_open = true;
+                });
+                draw(cx);
+                // Click top menu bar ("File" at x=20, y=10)
+                dispatch(cx, mouse_down(MouseButton::Left, 20.0, 10.0));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        !view.search_dropdown_open,
+                        "opening top menu bar must dismiss search dropdown"
+                    );
+                    view.menu_state.close();
+                });
+                draw(cx);
+
+                // 4. Sidebar calendar list & Inspector details are scrollable
+                let (sb_max, insp_max) = handle
+                    .update(cx, |view, _, _| {
+                        (
+                            view.sidebar_cal_scroll.max_offset().y,
+                            view.inspector_scroll.max_offset().y,
+                        )
+                    })
+                    .unwrap();
+                assert!(sb_max > px(0.0), "sidebar calendar list must overflow/scroll");
+                assert!(insp_max > px(0.0), "inspector details must overflow/scroll");
+
+                // Dispatch wheel scroll over sidebar calendar list and inspector details
+                dispatch(cx, scroll_wheel(100.0, 420.0, -80.0));
+                dispatch(cx, scroll_wheel(950.0, 260.0, -80.0));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        view.sidebar_cal_scroll.offset().y < px(0.0),
+                        "sidebar calendar list must scroll on wheel"
+                    );
+                    assert!(
+                        view.inspector_scroll.offset().y < px(0.0),
+                        "inspector details must scroll on wheel"
+                    );
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "add_account/allday/search/scroll test must finish");
+        let reloaded = store.load_workspace().unwrap();
+        assert!(
+            reloaded
+                .accounts
+                .iter()
+                .any(|a| a.display_name == "Team Holidays")
+        );
+        assert!(
+            reloaded
+                .events
+                .iter()
+                .any(|e| e.title == "Release Freeze" && e.all_day)
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

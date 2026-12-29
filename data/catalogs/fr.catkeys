@@ -129,8 +129,11 @@ Event moved.	Calendar		Événement déplacé.
 Event resized.	Calendar		Durée modifiée.
 This calendar is read-only.	Calendar		Ce calendrier est en lecture seule.
 Delete Event?	Calendar		Supprimer l'événement ?
+Delete Task?	Tasks		Supprimer la tâche ?
 Are you sure you want to delete "{title}"? This action cannot be undone.	Calendar		Voulez-vous vraiment supprimer « {title} » ? Cette action est irréversible.
 Event deleted.	Calendar		Événement supprimé.
+Task deleted.	Tasks		Tâche supprimée.
+List name is required.	Tasks		Le nom de la liste est requis.
 No matching events.	Calendar		Aucun événement correspondant.
 No remote accounts configured.	Calendar		Aucun compte distant configuré.
 January	Calendar		Janvier
