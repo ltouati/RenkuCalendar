@@ -128,6 +128,9 @@ Account connected.	Calendar		Konto verbunden.
 Event moved.	Calendar		Ereignis verschoben.
 Event resized.	Calendar		Dauer geändert.
 This calendar is read-only.	Calendar		Dieser Kalender ist schreibgeschützt.
+Delete Event?	Calendar		Ereignis löschen?
+Are you sure you want to delete "{title}"? This action cannot be undone.	Calendar		Möchten Sie „{title}“ wirklich löschen? Diese Aktion kann nicht rückgängig gemacht werden.
+Event deleted.	Calendar		Ereignis gelöscht.
 January	Calendar		Januar
 February	Calendar		Februar
 March	Calendar		März

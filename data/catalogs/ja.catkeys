@@ -128,6 +128,9 @@ Account connected.	Calendar		アカウントを接続しました。
 Event moved.	Calendar		予定を移動しました。
 Event resized.	Calendar		予定の時間を変更しました。
 This calendar is read-only.	Calendar		このカレンダーは読み取り専用です。
+Delete Event?	Calendar		予定を削除しますか？
+Are you sure you want to delete "{title}"? This action cannot be undone.	Calendar		「{title}」を削除してもよろしいですか？この操作は取り消せません。
+Event deleted.	Calendar		予定を削除しました。
 January	Calendar		1月
 February	Calendar		2月
 March	Calendar		3月

@@ -17,6 +17,7 @@ pub enum CalIcon {
     ChevronRight,
     Calendar,
     Clock,
+    Warning,
     GoogleBadge,
     AppleBadge,
     CalDavBadge,
@@ -91,6 +92,13 @@ fn rasterize_icon(icon: CalIcon, sz: u32, rgb: u32) -> AaCanvas {
             );
             c.stroke_line(f * 0.50, f * 0.50, f * 0.50, f * 0.28, sw, rgb);
             c.stroke_line(f * 0.50, f * 0.50, f * 0.68, f * 0.56, sw, rgb);
+        }
+        CalIcon::Warning => {
+            c.stroke_line(f * 0.50, f * 0.14, f * 0.88, f * 0.84, sw * 1.1, rgb);
+            c.stroke_line(f * 0.88, f * 0.84, f * 0.12, f * 0.84, sw * 1.1, rgb);
+            c.stroke_line(f * 0.12, f * 0.84, f * 0.50, f * 0.14, sw * 1.1, rgb);
+            c.stroke_line(f * 0.50, f * 0.40, f * 0.50, f * 0.62, sw * 1.1, rgb);
+            c.fill_circle(f * 0.50, f * 0.73, (f * 0.065).max(1.1), rgb);
         }
         CalIcon::GoogleBadge => {
             c.fill_circle(f * 0.50, f * 0.50, f * 0.45, 0x2B73E6);

@@ -128,6 +128,9 @@ Account connected.	Calendar		Cuenta conectada.
 Event moved.	Calendar		Evento movido.
 Event resized.	Calendar		Duración actualizada.
 This calendar is read-only.	Calendar		Este calendario es de solo lectura.
+Delete Event?	Calendar		¿Eliminar evento?
+Are you sure you want to delete "{title}"? This action cannot be undone.	Calendar		¿Seguro que desea eliminar «{title}»? Esta acción no se puede deshacer.
+Event deleted.	Calendar		Evento eliminado.
 January	Calendar		Enero
 February	Calendar		Febrero
 March	Calendar		Marzo

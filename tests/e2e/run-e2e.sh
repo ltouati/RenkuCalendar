@@ -271,6 +271,69 @@ EOF
   echo "$LIST_JSON" | grep -q '"12:15"'
 }
 
+case_calendar_edit_and_delete_with_confirmation() {
+  local EDIT_DIR="$WORK/edit_delete_data"
+  rm -rf "$EDIT_DIR" && mkdir -p "$EDIT_DIR"
+  chmod 0700 "$EDIT_DIR"
+
+  /boot/system/bin/renku-calendar add --data-dir "$EDIT_DIR" \
+    --title "Original Review" --date 2026-12-29 --start 16:00 --end 17:00
+
+  local ACTIONS="$WORK/markers/cal_edit_del.actions"
+  rm -f "$WORK/markers"/m_ed_*.txt
+  cat > "$ACTIONS" <<EOF
+sleep 1200
+cmd edit
+sleep 300
+clear
+type Updated Review Title
+sleep 200
+key enter
+sleep 400
+marker $WORK/markers/m_ed_edited.txt
+cmd delete
+sleep 400
+marker $WORK/markers/m_ed_confirm_open.txt
+sleep 900
+cmd cancel-delete
+sleep 300
+marker $WORK/markers/m_ed_cancelled.txt
+cmd delete
+sleep 300
+cmd confirm-delete
+sleep 400
+marker $WORK/markers/m_ed_deleted.txt
+sleep 300
+cmd quit
+EOF
+
+  /boot/system/apps/Calendar --data-dir "$EDIT_DIR" --date 2026-12-29 --view week --light --locale en \
+    --e2e-actions "$ACTIONS" < /dev/null > /tmp/cal_edit_del.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Calendar" 15
+
+  wait_marker "$WORK/markers/m_ed_edited.txt" 20
+  grep -q "events=1" "$WORK/markers/m_ed_edited.txt"
+  /boot/system/bin/renku-calendar list --data-dir "$EDIT_DIR" --from 2026-12-28 --to 2027-01-05 --json | grep -q '"Updated Review Title"'
+
+  wait_marker "$WORK/markers/m_ed_confirm_open.txt" 20
+  grep -q "modal=confirm_delete" "$WORK/markers/m_ed_confirm_open.txt"
+  e2e_screenshot calendar_modal_confirm_delete
+
+  wait_marker "$WORK/markers/m_ed_cancelled.txt" 20
+  grep -q "modal=none" "$WORK/markers/m_ed_cancelled.txt"
+  grep -q "events=1" "$WORK/markers/m_ed_cancelled.txt"
+
+  wait_marker "$WORK/markers/m_ed_deleted.txt" 20
+  grep -q "modal=none" "$WORK/markers/m_ed_deleted.txt"
+  grep -q "events=0" "$WORK/markers/m_ed_deleted.txt"
+  wait "$PID" 2>/dev/null || true
+
+  local AFTER_JSON
+  AFTER_JSON="$(/boot/system/bin/renku-calendar list --data-dir "$EDIT_DIR" --from 2026-12-28 --to 2027-01-05 --json)"
+  ! echo "$AFTER_JSON" | grep -q '"Updated Review Title"'
+}
+
 case_tasks_gui_light_dark_and_quick_add() {
   # 1. Tasks Demo Light EN (matching approved BeOS mockup)
   /boot/system/apps/Tasks --demo --date 2026-12-29 --light --locale en \
@@ -325,4 +388,5 @@ e2e_run "Headless GPUI software render (Calendar + Tasks)" case_headless_gpui_re
 e2e_run "Calendar GUI Week (Light EN & Dark FR) & Month screenshots" case_calendar_gui_light_dark_and_month
 e2e_run "Calendar interactive Add Account modal & New Event ICS persistence" case_calendar_interactive_accounts_and_new_event
 e2e_run "Calendar drag-and-drop move & resize ICS persistence" case_calendar_drag_move_and_resize_persistence
+e2e_run "Calendar Edit Event & Delete Event confirmation warning + ICS persistence" case_calendar_edit_and_delete_with_confirmation
 e2e_run "Tasks GUI Today (Light EN & Dark FR) & interactive Quick-Add persistence" case_tasks_gui_light_dark_and_quick_add
