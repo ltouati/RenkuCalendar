@@ -1,0 +1,28 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+resource app_signature "application/x-vnd.RenkuOS-Calendar";
+resource app_flags B_SINGLE_LAUNCH;
+resource app_version {
+	major  = 0,
+	middle = 1,
+	minor  = 0,
+	variety = B_APPV_FINAL,
+	internal = 0,
+	short_info = "Calendar",
+	long_info = "Native BeOS-Style Calendar for RenkuOS (Local, Google Calendar, Apple iCloud & CalDAV)"
+};
+
+resource file_types message {
+	"types" = "text/calendar"
+};
+
+resource vector_icon {
+	$"6E636966060330364203FAFAF803DC4C4603FFCB00032B73E603C8CED80B0A04"
+	$"262A5A2A5A5A265A0A04282C582C585828580A04282C582C583928390A043026"
+	$"3626363030300A044A26502650304A300A042E3E373E37462E460A043B3E453E"
+	$"45463B460A04493E523E524649460A042E4A374A37522E520A043B4A454A4552"
+	$"3B520A04494A524A525249520B0A000100000A010101000A020102000A030103"
+	$"000A030104000A050105000A040106000A050107000A050108000A050109000A"
+	$"05010A00"
+};

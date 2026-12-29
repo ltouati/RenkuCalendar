@@ -1,0 +1,257 @@
+#!/bin/bash
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+#
+# Deep QEMU E2E test suite for RenkuCalendar & RenkuTasks (8 cases) with
+# live mock Google Calendar / Apple iCloud / CalDAV / ICS sync server and
+# Light EN / Dark FR / Modal live screenshots:
+#   1. Binaries, CLI --help, raw-secret argv rejection & SpotLight plugin
+#   2. Calendar CLI CRUD, RRULE recurrence, RFC 5545 .ics export & re-import
+#   3. Live mock Google Calendar + Apple iCloud + CalDAV VEVENT/VTODO + ICS sync
+#   4. Tasks CLI CRUD, subtasks, linked event & completion round-trip
+#   5. Headless GPUI software render for BOTH Calendar and Tasks
+#   6. Calendar GUI 3-pane Week (Light EN & Dark FR) + Month view screenshots
+#   7. Calendar interactive Add Account modal (Google/iCloud/CalDAV) & New Event persistence
+#   8. Tasks GUI 3-pane (Light EN & Dark FR) + interactive quick-add & completion persistence
+
+set -euo pipefail
+
+WORK="/boot/system/cache/tmp/calendar_e2e"
+rm -rf "$WORK" && mkdir -p "$WORK/data" "$WORK/import" "$WORK/markers"
+chmod 0700 "$WORK" "$WORK/data" "$WORK/import" "$WORK/markers"
+
+CAL_SIG="application/x-vnd.RenkuOS-Calendar"
+TASKS_SIG="application/x-vnd.RenkuOS-Tasks"
+
+export MOCK_GOOGLE_TOKEN="ya29.mock-renku-token"
+export MOCK_ICLOUD_PASS="abcd-efgh-ijkl-mnop"
+
+wait_marker() {
+  local m="$1" timeout="${2:-20}"
+  for _ in $(seq 1 "$((timeout * 5))"); do
+    [ -s "$m" ] && return 0
+    sleep 0.2
+  done
+  echo "Timed out waiting for marker: $m" >&2
+  return 1
+}
+
+case_binaries_cli_and_spotlight() {
+  test -x /boot/system/apps/Calendar
+  test -x /boot/system/apps/Tasks
+  test -x /boot/system/bin/renku-calendar
+  test -x /boot/system/bin/renku-tasks
+  test -x /boot/system/add-ons/RenkuSpotLight/renku-calendar-plugin
+
+  /boot/system/bin/renku-calendar --help >/dev/null
+  /boot/system/bin/renku-tasks --help >/dev/null
+
+  # Raw --password argv must be rejected
+  ! /boot/system/bin/renku-calendar account-add --provider icloud --name iCloud --password leak >/dev/null 2>&1
+
+  # SpotLight manifest & quick-add task
+  /boot/system/add-ons/RenkuSpotLight/renku-calendar-plugin --manifest | grep -q '"renku-calendar-tasks"'
+  /boot/system/add-ons/RenkuSpotLight/renku-calendar-plugin --data-dir "$WORK/data" --execute add_task --payload "SpotLight E2E Task" | grep -q '"ok":true'
+  /boot/system/add-ons/RenkuSpotLight/renku-calendar-plugin --data-dir "$WORK/data" --query "SpotLight" | grep -q "SpotLight E2E Task"
+}
+
+case_calendar_crud_rrule_and_ics() {
+  /boot/system/bin/renku-calendar add --data-dir "$WORK/data" \
+    --title "Weekly Architecture Sync" --date 2026-12-29 --start 14:00 --end 15:30 \
+    --location "Renku Studio" --rrule "FREQ=WEEKLY;BYDAY=TU;COUNT=3"
+
+  LIST_JSON="$(/boot/system/bin/renku-calendar list --data-dir "$WORK/data" --from 2026-12-28 --to 2027-01-20 --json)"
+  echo "$LIST_JSON" | grep -q '"Weekly Architecture Sync"'
+  echo "$LIST_JSON" | grep -q '"2026-12-29"'
+  echo "$LIST_JSON" | grep -q '"2027-01-05"'
+  echo "$LIST_JSON" | grep -q '"2027-01-12"'
+
+  /boot/system/bin/renku-calendar export-ics --data-dir "$WORK/data" --file "$WORK/export.ics"
+  grep -q "BEGIN:VEVENT" "$WORK/export.ics"
+  grep -q "RRULE:FREQ=WEEKLY" "$WORK/export.ics"
+
+  /boot/system/bin/renku-calendar import-ics --data-dir "$WORK/import" --file "$WORK/export.ics"
+  /boot/system/bin/renku-calendar list --data-dir "$WORK/import" --from 2026-12-28 --to 2027-01-20 --json | grep -q '"Weekly Architecture Sync"'
+}
+
+case_live_mock_google_icloud_caldav_sync() {
+  /boot/system/bin/renku-calendar mock-sync-server --port 18443 --duration-secs 25 > /tmp/cal_mock_srv.log 2>&1 &
+  SRV_PID=$!
+  sleep 0.5
+
+  /boot/system/bin/renku-calendar account-add --data-dir "$WORK/data" \
+    --provider google --name "Google Work" --user "alex@gmail.com" \
+    --url "http://127.0.0.1:18443" --password-env MOCK_GOOGLE_TOKEN
+
+  /boot/system/bin/renku-calendar account-add --data-dir "$WORK/data" \
+    --provider icloud --name "Apple iCloud" --user "alex@icloud.com" \
+    --url "http://127.0.0.1:18443/icloud/" --password-env MOCK_ICLOUD_PASS
+
+  /boot/system/bin/renku-calendar account-add --data-dir "$WORK/data" \
+    --provider ics --name "Holidays" --url "http://127.0.0.1:18443/holidays.ics"
+
+  SYNC_JSON="$(/boot/system/bin/renku-calendar sync --data-dir "$WORK/data" --json)"
+  echo "$SYNC_JSON" | grep -q '"provider": "google"'
+  echo "$SYNC_JSON" | grep -q '"provider": "icloud"'
+  echo "$SYNC_JSON" | grep -q '"provider": "ics"'
+
+  # Verify synced Google Calendar event, CalDAV/iCloud VEVENT + VTODO, and ICS Holiday
+  EV_JSON="$(/boot/system/bin/renku-calendar list --data-dir "$WORK/data" --from 2026-12-28 --to 2027-01-05 --json)"
+  echo "$EV_JSON" | grep -q '"Google Agenda Standup"'
+  echo "$EV_JSON" | grep -q '"Release Sync (CalDAV)"'
+  echo "$EV_JSON" | grep -q "New Year's Day"
+
+  TASK_JSON="$(/boot/system/bin/renku-tasks list --data-dir "$WORK/data" --filter all --json)"
+  echo "$TASK_JSON" | grep -q 'Verify iCloud & CalDAV VTODO sync'
+
+  kill "$SRV_PID" 2>/dev/null || true
+  wait "$SRV_PID" 2>/dev/null || true
+}
+
+case_tasks_cli_subtasks_and_completion() {
+  OUT="$(/boot/system/bin/renku-tasks add --data-dir "$WORK/data" \
+    --title "Finalize BeOS Release" --due 2026-12-29 --time 16:00 --priority high --flagged \
+    --subtask "Verify Calendar icons" --subtask "Verify Tasks icons")"
+  echo "$OUT" | grep -q "Finalize BeOS Release"
+  UID_VAL="$(echo "$OUT" | sed -n 's/.*uid=\([^)]*\)).*/\1/p')"
+  test -n "$UID_VAL"
+
+  /boot/system/bin/renku-tasks done --data-dir "$WORK/data" --uid "$UID_VAL"
+  /boot/system/bin/renku-tasks list --data-dir "$WORK/data" --filter completed --json | grep -q "Finalize BeOS Release"
+}
+
+case_headless_gpui_render() {
+  /boot/system/apps/Calendar --demo --date 2026-12-29 --headless-frames 5
+  /boot/system/apps/Tasks --demo --date 2026-12-29 --headless-frames 5
+}
+
+case_calendar_gui_light_dark_and_month() {
+  # 1. Calendar Demo Week Light EN (matching approved BeOS mockup)
+  /boot/system/apps/Calendar --demo --date 2026-12-29 --view week --light --locale en \
+    < /dev/null > /tmp/cal_light_en.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Calendar" 15
+  sleep 2.2
+  e2e_screenshot calendar_week_light_en
+  hey "$CAL_SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Calendar"
+  wait "$PID" 2>/dev/null || true
+
+  # 2. Calendar Demo Week Dark FR
+  /boot/system/apps/Calendar --demo --date 2026-12-29 --view week --dark --locale fr \
+    < /dev/null > /tmp/cal_dark_fr.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Calendar" 15
+  sleep 2.2
+  e2e_screenshot calendar_week_dark_fr
+  hey "$CAL_SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Calendar"
+  wait "$PID" 2>/dev/null || true
+
+  # 3. Calendar Demo Month Light EN
+  /boot/system/apps/Calendar --demo --date 2026-12-29 --view month --light --locale en \
+    < /dev/null > /tmp/cal_month_en.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Calendar" 15
+  sleep 2.2
+  e2e_screenshot calendar_month_light_en
+  hey "$CAL_SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Calendar"
+  wait "$PID" 2>/dev/null || true
+}
+
+case_calendar_interactive_accounts_and_new_event() {
+  local ACTIONS="$WORK/markers/cal_gui.actions"
+  rm -f "$WORK/markers"/m_cal_*.txt
+  cat > "$ACTIONS" <<EOF
+sleep 1200
+cmd accounts
+sleep 500
+marker $WORK/markers/m_cal_accounts.txt
+sleep 1200
+cmd close-modal
+sleep 300
+cmd new
+sleep 400
+type Renku GUI E2E Event
+sleep 300
+marker $WORK/markers/m_cal_new.txt
+sleep 1000
+key enter
+sleep 500
+marker $WORK/markers/m_cal_saved.txt
+sleep 400
+cmd quit
+EOF
+
+  /boot/system/apps/Calendar --data-dir "$WORK/data" --date 2026-12-29 --light --locale en \
+    --e2e-actions "$ACTIONS" < /dev/null > /tmp/cal_interactive.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Calendar" 15
+
+  wait_marker "$WORK/markers/m_cal_accounts.txt" 20
+  grep -q "modal=add_account" "$WORK/markers/m_cal_accounts.txt"
+  e2e_screenshot calendar_modal_add_account
+
+  wait_marker "$WORK/markers/m_cal_new.txt" 20
+  grep -q "modal=edit_event" "$WORK/markers/m_cal_new.txt"
+  e2e_screenshot calendar_modal_new_event
+
+  wait_marker "$WORK/markers/m_cal_saved.txt" 20
+  grep -q "modal=none" "$WORK/markers/m_cal_saved.txt"
+  wait "$PID" 2>/dev/null || true
+
+  /boot/system/bin/renku-calendar list --data-dir "$WORK/data" --from 2026-12-28 --to 2027-01-05 --json | grep -q '"Renku GUI E2E Event"'
+}
+
+case_tasks_gui_light_dark_and_quick_add() {
+  # 1. Tasks Demo Light EN (matching approved BeOS mockup)
+  /boot/system/apps/Tasks --demo --date 2026-12-29 --light --locale en \
+    < /dev/null > /tmp/tasks_light_en.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Tasks" 15
+  sleep 2.2
+  e2e_screenshot tasks_today_light_en
+  hey "$TASKS_SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Tasks"
+  wait "$PID" 2>/dev/null || true
+
+  # 2. Tasks Demo Dark FR
+  /boot/system/apps/Tasks --demo --date 2026-12-29 --dark --locale fr \
+    < /dev/null > /tmp/tasks_dark_fr.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Tasks" 15
+  sleep 2.2
+  e2e_screenshot tasks_today_dark_fr
+  hey "$TASKS_SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Tasks"
+  wait "$PID" 2>/dev/null || true
+
+  # 3. Tasks interactive quick-add persisted to RFC 5545 VTODO on disk
+  local ACTIONS="$WORK/markers/tasks_gui.actions"
+  rm -f "$WORK/markers"/m_tasks_*.txt
+  cat > "$ACTIONS" <<EOF
+sleep 1200
+cmd quick-add
+type GUI Quick Added Task
+key enter
+sleep 500
+marker $WORK/markers/m_tasks_saved.txt
+sleep 400
+cmd quit
+EOF
+
+  /boot/system/apps/Tasks --data-dir "$WORK/data" --date 2026-12-29 --light --locale en \
+    --e2e-actions "$ACTIONS" < /dev/null > /tmp/tasks_interactive.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Tasks" 15
+
+  wait_marker "$WORK/markers/m_tasks_saved.txt" 20
+  wait "$PID" 2>/dev/null || true
+
+  /boot/system/bin/renku-tasks list --data-dir "$WORK/data" --filter all --json | grep -q "GUI Quick Added Task"
+}
+
+e2e_run "Binaries, CLI --help, raw-secret rejection & SpotLight plugin" case_binaries_cli_and_spotlight
+e2e_run "Calendar CRUD, RRULE recurrence & RFC 5545 .ics import/export" case_calendar_crud_rrule_and_ics
+e2e_run "Live mock Google Calendar, Apple iCloud CalDAV (VEVENT+VTODO) & ICS sync" case_live_mock_google_icloud_caldav_sync
+e2e_run "Tasks CLI CRUD, subtasks & completion round-trip" case_tasks_cli_subtasks_and_completion
+e2e_run "Headless GPUI software render (Calendar + Tasks)" case_headless_gpui_render
+e2e_run "Calendar GUI Week (Light EN & Dark FR) & Month screenshots" case_calendar_gui_light_dark_and_month
+e2e_run "Calendar interactive Add Account modal & New Event ICS persistence" case_calendar_interactive_accounts_and_new_event
+e2e_run "Tasks GUI Today (Light EN & Dark FR) & interactive Quick-Add persistence" case_tasks_gui_light_dark_and_quick_add

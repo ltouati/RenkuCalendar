@@ -1,0 +1,29 @@
+name			renku_calendar
+version			@VERSION@-1
+architecture		x86_64
+summary			"BeOS-Style Calendar & Tasks Suite for RenkuOS (Local, Google Calendar, Apple iCloud & CalDAV)"
+description		"Native pure-Rust Calendar and Tasks applications for RenkuOS built on GPUI, featuring Day/Week/Month/Year views, 2x2 Smart Task Summary Cards, subtasks, RFC 5545 VEVENT/VTODO import & export, Google Calendar OAuth 2.0, Apple iCloud CalDAV, generic CalDAV/ICS sync, bidirectional Event <-> Task linking, and a SpotLight capability plugin."
+packager		"RenkuOS Contributors <dev@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_calendar = @VERSION@-1
+	app:Calendar = @VERSION@-1
+	app:Tasks = @VERSION@-1
+	cmd:renku_calendar = @VERSION@-1
+	cmd:renku_tasks = @VERSION@-1
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuCalendar"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuCalendar"
+}

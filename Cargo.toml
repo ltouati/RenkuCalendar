@@ -1,0 +1,16 @@
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/renku-calendar-core",
+    "crates/renku-calendar-app",
+    "crates/renku-tasks-app",
+    "crates/renku-calendar-spotlight",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"

@@ -1,0 +1,23 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+resource app_signature "application/x-vnd.RenkuOS-Tasks";
+resource app_flags B_SINGLE_LAUNCH;
+resource app_version {
+	major  = 0,
+	middle = 1,
+	minor  = 0,
+	variety = B_APPV_FINAL,
+	internal = 0,
+	short_info = "Tasks",
+	long_info = "Native BeOS-Style Tasks & Reminders for RenkuOS with Smart Lists, Subtasks & CalDAV VTODO Sync"
+};
+
+resource vector_icon {
+	$"6E636966060330364203FAFAF803FFCB00032B73E603525C6E032EA056090A04"
+	$"282A582A585C285C0A042A2C562C565A2A5A0A0434254C254C2F342F0A042F36"
+	$"3736373E2F3E0A043B385038503C3B3C0A042F423742374A2F4A0A043B444D44"
+	$"4D483B480A042F4E374E37562F560A043B50505050543B54090A000100000A01"
+	$"0101000A020102000A030103000A040104000A050105000A040106000A030107"
+	$"000A04010800"
+};

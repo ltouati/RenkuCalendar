@@ -1,0 +1,169 @@
+1	french	application/x-vnd.RenkuOS-Calendar	0
+Calendar	Calendar		Calendrier
+Tasks	Tasks		Tâches
+File	Calendar		Fichier
+Edit	Calendar		Édition
+View	Calendar		Affichage
+Accounts	Calendar		Comptes
+Task	Tasks		Tâche
+Help	Calendar		Aide
+New Event	Calendar		Nouvel événement
++ New Event	Calendar		+ Nouvel événement
+New Task	Tasks		Nouvelle tâche
++ New Task	Tasks		+ Nouvelle tâche
+Edit Event	Calendar		Modifier
+Edit Task	Tasks		Modifier
+Delete	Calendar		Supprimer
+Cancel	Calendar		Annuler
+Save	Calendar		Enregistrer
+Close	Calendar		Fermer
+Quit	Calendar		Quitter
+Day	Calendar		Jour
+Week	Calendar		Semaine
+Month	Calendar		Mois
+Year	Calendar		Année
+Today	Calendar		Aujourd'hui
+Previous	Calendar		Précédent
+Next	Calendar		Suivant
+Search events…	Calendar		Rechercher…
+Search tasks…	Tasks		Rechercher…
+All-day	Calendar		Journée
+ON THIS COMPUTER	Calendar		SUR CET ORDINATEUR
+GOOGLE CALENDAR	Calendar		GOOGLE AGENDA
+ICLOUD	Calendar		ICLOUD
+CALDAV	Calendar		CALDAV
+SUBSCRIPTIONS	Calendar		ABONNEMENTS
+On This Computer	Calendar		Sur cet ordinateur
+Google Calendar	Calendar		Google Agenda
+Apple iCloud Calendar	Calendar		Calendrier Apple iCloud
+CalDAV Server	Calendar		Serveur CalDAV
+ICS Subscription	Calendar		Abonnement ICS
++ Add Account…	Calendar		+ Ajouter un compte…
+Add Account…	Calendar		Ajouter un compte…
+Add Calendar Account	Calendar		Ajouter un compte calendrier
+Connect Google Calendar, Apple iCloud, or any CalDAV server.	Calendar		Connectez Google Agenda, Apple iCloud ou un serveur CalDAV.
+Sign in with Google (OAuth 2.0) for events & calendars	Calendar		Connexion Google (OAuth 2.0) pour vos agendas et événements
+Connect via iCloud CalDAV with an app-specific password	Calendar		Connexion CalDAV iCloud avec un mot de passe d'application
+Nextcloud, Fastmail, Radicale, Baïkal, or any CalDAV URL	Calendar		Nextcloud, Fastmail, Radicale, Baïkal ou toute URL CalDAV
+Read-only webcal:// or https:// .ics feed URL	Calendar		Flux webcal:// ou https:// .ics en lecture seule
+Sync All Now	Calendar		Tout synchroniser
+Synced	Calendar		Synchronisé
+Syncing…	Calendar		Synchronisation…
+Local Only	Calendar		Local uniquement
+Import .ics File…	Calendar		Importer un fichier .ics…
+Export .ics File…	Calendar		Exporter un fichier .ics…
+Server URL	Calendar		URL du serveur
+Display Name	Calendar		Nom affiché
+Username / Email	Calendar		Identifiant / E-mail
+Password / Access Token	Calendar		Mot de passe / Jeton
+OAuth Client ID (optional)	Calendar		ID client OAuth (optionnel)
+Stored securely with 0600 permissions	Calendar		Stocké de façon sécurisée (droits 0600)
+Also sync Tasks (VTODO) with Tasks app	Calendar		Synchroniser aussi les tâches (VTODO) avec Tâches
+Connect Account	Calendar		Connecter le compte
+Remove Account	Calendar		Retirer le compte
+Date	Calendar		Date
+Time	Calendar		Heure
+Start	Calendar		Début
+End	Calendar		Fin
+Repeat	Calendar		Répétition
+Alert	Calendar		Alerte
+Location	Calendar		Lieu
+Account	Calendar		Compte
+Calendar Source	Calendar		Calendrier
+Notes	Calendar		Notes
+Linked Task	Calendar		Tâche associée
+Linked Calendar Event	Tasks		Événement associé
+No Repeat	Calendar		Aucune
+Daily	Calendar		Quotidienne
+Weekly	Calendar		Hebdomadaire
+Monthly	Calendar		Mensuelle
+Yearly	Calendar		Annuelle
+Weekly on {day}	Calendar		Chaque {day}
+{mins} min before	Calendar		{mins} min avant
+None	Calendar		Aucune
+Title	Calendar		Titre
+Title is required.	Calendar		Le titre est requis.
+Select an event to view details.	Calendar		Sélectionnez un événement pour voir ses détails.
+Select a task to view details.	Tasks		Sélectionnez une tâche pour voir ses détails.
+No events scheduled.	Calendar		Aucun événement planifié.
+No tasks in this list.	Tasks		Aucune tâche dans cette liste.
+Scheduled	Tasks		Planifiées
+All	Tasks		Toutes
+Flagged	Tasks		Avec drapeau
+Completed	Tasks		Terminées
+COMPLETED TODAY	Tasks		TERMINÉES AUJOURD'HUI
+LISTS	Tasks		LISTES
++ Add List	Tasks		+ Nouvelle liste
+New List	Tasks		Nouvelle liste
+List Name	Tasks		Nom de la liste
+Add List	Tasks		Ajouter la liste
++ Add a task…	Tasks		+ Ajouter une tâche…
+Sort: Due Date	Tasks		Tri : Échéance
+Sort: Priority	Tasks		Tri : Priorité
+Sort: Title	Tasks		Tri : Titre
+Due Date	Tasks		Échéance
+Priority	Tasks		Priorité
+Low	Tasks		Basse
+Med	Tasks		Moy.
+High	Tasks		Haute
+List	Tasks		Liste
+Subtasks	Tasks		Sous-tâches
++ Add subtask…	Tasks		+ Ajouter une sous-tâche…
+Mark Complete	Tasks		Marquer terminée
+Mark Incomplete	Tasks		Rouvrir la tâche
+Toggle Flag	Tasks		Basculer le drapeau
+{n} remaining	Tasks		{n} restantes
+1 remaining	Tasks		1 restante
+{n} subtasks	Tasks		{n} sous-tâches
+1 subtask	Tasks		1 sous-tâche
+Completed ({n})	Tasks		Terminées ({n})
+Copy Title	Calendar		Copier le titre
+Copy Details	Calendar		Copier les détails
+Saved.	Calendar		Enregistré.
+Copied!	Calendar		Copié !
+Synced {events} events, {tasks} tasks.	Calendar		{events} événements et {tasks} tâches synchronisés.
+Account connected.	Calendar		Compte connecté.
+January	Calendar		Janvier
+February	Calendar		Février
+March	Calendar		Mars
+April	Calendar		Avril
+May	Calendar		Mai
+June	Calendar		Juin
+July	Calendar		Juillet
+August	Calendar		Août
+September	Calendar		Septembre
+October	Calendar		Octobre
+November	Calendar		Novembre
+December	Calendar		Décembre
+Jan	Calendar		Janv.
+Feb	Calendar		Févr.
+Mar	Calendar		Mars
+Apr	Calendar		Avr.
+Jun	Calendar		Juin
+Jul	Calendar		Juil.
+Aug	Calendar		Août
+Sep	Calendar		Sept.
+Oct	Calendar		Oct.
+Nov	Calendar		Nov.
+Dec	Calendar		Déc.
+Monday	Calendar		Lundi
+Tuesday	Calendar		Mardi
+Wednesday	Calendar		Mercredi
+Thursday	Calendar		Jeudi
+Friday	Calendar		Vendredi
+Saturday	Calendar		Samedi
+Sunday	Calendar		Dimanche
+Mon	Calendar		Lun
+Tue	Calendar		Mar
+Wed	Calendar		Mer
+Thu	Calendar		Jeu
+Fri	Calendar		Ven
+Sat	Calendar		Sam
+Sun	Calendar		Dim
+M	Calendar		L
+T	Calendar		M
+W	Calendar		M
+Th	Calendar		J
+F	Calendar		V
+S	Calendar		S
+Su	Calendar		D

@@ -1,0 +1,169 @@
+1	japanese	application/x-vnd.RenkuOS-Calendar	0
+Calendar	Calendar		カレンダー
+Tasks	Tasks		タスク
+File	Calendar		ファイル
+Edit	Calendar		編集
+View	Calendar		表示
+Accounts	Calendar		アカウント
+Task	Tasks		タスク
+Help	Calendar		ヘルプ
+New Event	Calendar		新規予定
++ New Event	Calendar		+ 新規予定
+New Task	Tasks		新規タスク
++ New Task	Tasks		+ 新規タスク
+Edit Event	Calendar		編集
+Edit Task	Tasks		編集
+Delete	Calendar		削除
+Cancel	Calendar		キャンセル
+Save	Calendar		保存
+Close	Calendar		閉じる
+Quit	Calendar		終了
+Day	Calendar		日
+Week	Calendar		週
+Month	Calendar		月
+Year	Calendar		年
+Today	Calendar		今日
+Previous	Calendar		前へ
+Next	Calendar		次へ
+Search events…	Calendar		予定を検索…
+Search tasks…	Tasks		タスクを検索…
+All-day	Calendar		終日
+ON THIS COMPUTER	Calendar		このコンピュータ
+GOOGLE CALENDAR	Calendar		GOOGLE カレンダー
+ICLOUD	Calendar		ICLOUD
+CALDAV	Calendar		CALDAV
+SUBSCRIPTIONS	Calendar		照会カレンダー
+On This Computer	Calendar		このコンピュータ
+Google Calendar	Calendar		Google カレンダー
+Apple iCloud Calendar	Calendar		Apple iCloud カレンダー
+CalDAV Server	Calendar		CalDAV サーバー
+ICS Subscription	Calendar		ICS 照会
++ Add Account…	Calendar		+ アカウントを追加…
+Add Account…	Calendar		アカウントを追加…
+Add Calendar Account	Calendar		カレンダーアカウントを追加
+Connect Google Calendar, Apple iCloud, or any CalDAV server.	Calendar		Google カレンダー、Apple iCloud、または CalDAV サーバーに接続します。
+Sign in with Google (OAuth 2.0) for events & calendars	Calendar		Google (OAuth 2.0) でサインインして予定を同期
+Connect via iCloud CalDAV with an app-specific password	Calendar		App用パスワードで iCloud CalDAV に接続
+Nextcloud, Fastmail, Radicale, Baïkal, or any CalDAV URL	Calendar		Nextcloud・Fastmail・Radicale・Baïkal などの CalDAV URL
+Read-only webcal:// or https:// .ics feed URL	Calendar		読み取り専用の webcal:// または https:// .ics フィード
+Sync All Now	Calendar		今すぐ同期
+Synced	Calendar		同期済み
+Syncing…	Calendar		同期中…
+Local Only	Calendar		ローカルのみ
+Import .ics File…	Calendar		.ics ファイルを読み込む…
+Export .ics File…	Calendar		.ics ファイルに書き出す…
+Server URL	Calendar		サーバー URL
+Display Name	Calendar		表示名
+Username / Email	Calendar		ユーザー名 / メール
+Password / Access Token	Calendar		パスワード / トークン
+OAuth Client ID (optional)	Calendar		OAuth クライアント ID (任意)
+Stored securely with 0600 permissions	Calendar		0600 権限で安全に保存されます
+Also sync Tasks (VTODO) with Tasks app	Calendar		タスク (VTODO) もタスクアプリと同期する
+Connect Account	Calendar		アカウントを接続
+Remove Account	Calendar		アカウントを削除
+Date	Calendar		日付
+Time	Calendar		時間
+Start	Calendar		開始
+End	Calendar		終了
+Repeat	Calendar		繰り返し
+Alert	Calendar		通知
+Location	Calendar		場所
+Account	Calendar		アカウント
+Calendar Source	Calendar		カレンダー
+Notes	Calendar		メモ
+Linked Task	Calendar		関連タスク
+Linked Calendar Event	Tasks		関連する予定
+No Repeat	Calendar		なし
+Daily	Calendar		毎日
+Weekly	Calendar		毎週
+Monthly	Calendar		毎月
+Yearly	Calendar		毎年
+Weekly on {day}	Calendar		毎週 {day}
+{mins} min before	Calendar		{mins} 分前
+None	Calendar		なし
+Title	Calendar		タイトル
+Title is required.	Calendar		タイトルを入力してください。
+Select an event to view details.	Calendar		予定を選択すると詳細が表示されます。
+Select a task to view details.	Tasks		タスクを選択すると詳細が表示されます。
+No events scheduled.	Calendar		予定はありません。
+No tasks in this list.	Tasks		このリストにタスクはありません。
+Scheduled	Tasks		予定あり
+All	Tasks		すべて
+Flagged	Tasks		フラグ付き
+Completed	Tasks		完了済み
+COMPLETED TODAY	Tasks		今日完了
+LISTS	Tasks		リスト
++ Add List	Tasks		+ リストを追加
+New List	Tasks		新規リスト
+List Name	Tasks		リスト名
+Add List	Tasks		リストを追加
++ Add a task…	Tasks		+ タスクを追加…
+Sort: Due Date	Tasks		並び替え: 期限
+Sort: Priority	Tasks		並び替え: 優先度
+Sort: Title	Tasks		並び替え: タイトル
+Due Date	Tasks		期限
+Priority	Tasks		優先度
+Low	Tasks		低
+Med	Tasks		中
+High	Tasks		高
+List	Tasks		リスト
+Subtasks	Tasks		サブタスク
++ Add subtask…	Tasks		+ サブタスクを追加…
+Mark Complete	Tasks		完了にする
+Mark Incomplete	Tasks		未完了に戻す
+Toggle Flag	Tasks		フラグを切り替え
+{n} remaining	Tasks		残り {n} 件
+1 remaining	Tasks		残り 1 件
+{n} subtasks	Tasks		サブタスク {n} 件
+1 subtask	Tasks		サブタスク 1 件
+Completed ({n})	Tasks		完了済み ({n})
+Copy Title	Calendar		タイトルをコピー
+Copy Details	Calendar		詳細をコピー
+Saved.	Calendar		保存しました。
+Copied!	Calendar		コピーしました！
+Synced {events} events, {tasks} tasks.	Calendar		予定 {events} 件・タスク {tasks} 件を同期しました。
+Account connected.	Calendar		アカウントを接続しました。
+January	Calendar		1月
+February	Calendar		2月
+March	Calendar		3月
+April	Calendar		4月
+May	Calendar		5月
+June	Calendar		6月
+July	Calendar		7月
+August	Calendar		8月
+September	Calendar		9月
+October	Calendar		10月
+November	Calendar		11月
+December	Calendar		12月
+Jan	Calendar		1月
+Feb	Calendar		2月
+Mar	Calendar		3月
+Apr	Calendar		4月
+Jun	Calendar		6月
+Jul	Calendar		7月
+Aug	Calendar		8月
+Sep	Calendar		9月
+Oct	Calendar		10月
+Nov	Calendar		11月
+Dec	Calendar		12月
+Monday	Calendar		月曜日
+Tuesday	Calendar		火曜日
+Wednesday	Calendar		水曜日
+Thursday	Calendar		木曜日
+Friday	Calendar		金曜日
+Saturday	Calendar		土曜日
+Sunday	Calendar		日曜日
+Mon	Calendar		月
+Tue	Calendar		火
+Wed	Calendar		水
+Thu	Calendar		木
+Fri	Calendar		金
+Sat	Calendar		土
+Sun	Calendar		日
+M	Calendar		月
+T	Calendar		火
+W	Calendar		水
+Th	Calendar		木
+F	Calendar		金
+S	Calendar		土
+Su	Calendar		日
