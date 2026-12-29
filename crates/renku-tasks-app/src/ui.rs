@@ -1553,10 +1553,14 @@ impl TasksView {
                     .id(("task-row", idx))
                     .px(px(s(10.0)))
                     .py(px(s(9.0)))
-                    .rounded(px(7.0))
                     .when_else(
                         selected,
-                        |el| el.bg(rgb(sel_bg)).border_1().border_color(rgb(accent)),
+                        |el| {
+                            el.rounded(px(7.0))
+                                .bg(rgb(sel_bg))
+                                .border_1()
+                                .border_color(rgb(accent))
+                        },
                         |el| el.border_b_1().border_color(rgb(hairline)),
                     )
                     .flex()
@@ -1641,7 +1645,7 @@ impl TasksView {
                                                 .bg(rgb(high_bg))
                                                 .text_size(px((xs_sz * 0.9).round()))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xA66A00))
+                                                .text_color(rgb(if dark { 0xF5B942 } else { 0xA66A00 }))
                                                 .child(self.tr("High").to_string()),
                                         )
                                     }),
@@ -1894,7 +1898,7 @@ impl TasksView {
                 })
                 .text_size(px(xs_sz))
                 .text_color(rgb(if active && p == TaskPriority::High {
-                    0xA66A00
+                    if dark { 0xF5B942 } else { 0xA66A00 }
                 } else if active {
                     accent
                 } else {

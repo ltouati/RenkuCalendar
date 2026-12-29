@@ -2148,32 +2148,29 @@ impl CalendarView {
                 let uid_l = ev.uid.clone();
                 let uid_r = ev.uid.clone();
 
-                let sub_line = if !ev.location.is_empty() && dur_m >= 60 {
+                let sub_line = if !ev.location.is_empty() && dur_m >= 90 {
                     ev.location.clone()
                 } else {
-                    format!("{} - {}", ev.start_time, ev.end_time)
+                    format!("{} – {}", ev.start_time, ev.end_time)
                 };
 
                 col = col.child(
                     div()
                         .id(("wk-ev", (i as usize) * 100 + ev_idx))
                         .absolute()
-                        .left(px(3.0))
-                        .right(px(3.0))
+                        .left(px(2.0))
+                        .right(px(2.0))
                         .top(px(top_px))
                         .h(px(h_px))
-                        .px(px(s(6.0)))
-                        .py(px(s(3.0)))
                         .rounded(px(5.0))
                         .bg(rgb(fill))
                         .when_else(
                             selected,
                             |el| el.border_2().border_color(rgb(accent)),
-                            |el| el.border_l_2().border_color(rgb(color)),
+                            |el| el.border_1().border_color(rgb(lerp_rgb(color, bg_canvas, 0.55))),
                         )
                         .overflow_hidden()
                         .flex()
-                        .flex_col()
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -2202,18 +2199,33 @@ impl CalendarView {
                                 }
                             }),
                         )
+                        .child(div().w(px(3.0)).h_full().bg(rgb(color)))
                         .child(
                             div()
-                                .text_size(px(xs_sz))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(fg))
-                                .child(ev.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px((xs_sz * 0.92).round()))
-                                .text_color(rgb(muted))
-                                .child(sub_line),
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .px(px(s(5.0)))
+                                .py(px(2.0))
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_size(px(xs_sz))
+                                        .line_height(px((xs_sz * 1.15).round()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(fg))
+                                        .child(ev.title.clone()),
+                                )
+                                .when(h_px >= s(34.0), |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px((xs_sz * 0.90).round()))
+                                            .line_height(px((xs_sz * 1.08).round()))
+                                            .text_color(rgb(muted))
+                                            .child(sub_line),
+                                    )
+                                }),
                         ),
                 );
             }
@@ -2654,7 +2666,13 @@ impl CalendarView {
             .and_then(|c| self.workspace.account_by_id(&c.account_id))
             .map_or_else(
                 || self.tr("On This Computer").to_string(),
-                |a| a.display_name.clone(),
+                |a| {
+                    if a.provider == AccountProvider::Local {
+                        self.tr("On This Computer").to_string()
+                    } else {
+                        a.display_name.clone()
+                    }
+                },
             );
         let badge_bg = soft_tint_rgb(cal_color, bg_card, dark);
 
@@ -3137,7 +3155,8 @@ impl CalendarView {
                                     .text_size(px((xs_sz * 0.92).round()))
                                     .text_color(rgb(muted))
                                     .child(
-                                        self.tr("Stored securely with 0600 permissions").to_string(),
+                                        self.tr("Credentials are stored privately on this computer.")
+                                            .to_string(),
                                     ),
                             ),
                     )

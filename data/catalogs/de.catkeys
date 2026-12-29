@@ -57,7 +57,7 @@ Display Name	Calendar		Anzeigename
 Username / Email	Calendar		Benutzername / E-Mail
 Password / Access Token	Calendar		Passwort / Zugriffstoken
 OAuth Client ID (optional)	Calendar		OAuth-Client-ID (optional)
-Stored securely with 0600 permissions	Calendar		Sicher mit 0600-Rechten gespeichert
+Credentials are stored privately on this computer.	Calendar		Zugangsdaten werden privat auf diesem Computer gespeichert.
 Also sync Tasks (VTODO) with Tasks app	Calendar		Aufgaben (VTODO) auch mit Aufgaben synchronisieren
 Connect Account	Calendar		Konto verbinden
 Remove Account	Calendar		Konto entfernen
