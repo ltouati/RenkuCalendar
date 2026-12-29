@@ -567,12 +567,14 @@ EOF
 
   # Verify VTODO & custom list persistence on disk via renku-tasks CLI
   /boot/system/bin/renku-tasks lists --data-dir "$TASKS_DIR" --json | grep -q '"Release Prep"'
-  local ALL_JSON
-  ALL_JSON="$(/boot/system/bin/renku-tasks list --data-dir "$TASKS_DIR" --filter all --json)"
-  echo "$ALL_JSON" | grep -q '"Finalize Release Notes"'
-  echo "$ALL_JSON" | grep -q '"Verify VTODO round-trip"'
-  echo "$ALL_JSON" | grep -q '"completed": true'
-  ! echo "$ALL_JSON" | grep -q '"Disposable Task"'
+  local DONE_JSON OPEN_JSON
+  DONE_JSON="$(/boot/system/bin/renku-tasks list --data-dir "$TASKS_DIR" --filter completed --json)"
+  OPEN_JSON="$(/boot/system/bin/renku-tasks list --data-dir "$TASKS_DIR" --filter all --json)"
+  echo "$DONE_JSON" | grep -q '"Finalize Release Notes"'
+  echo "$DONE_JSON" | grep -q '"Verify VTODO round-trip"'
+  echo "$DONE_JSON" | grep -q '"completed": true'
+  ! echo "$DONE_JSON" | grep -q '"Disposable Task"'
+  ! echo "$OPEN_JSON" | grep -q '"Disposable Task"'
 }
 
 e2e_run "Binaries, CLI --help, raw-secret rejection & SpotLight plugin" case_binaries_cli_and_spotlight
