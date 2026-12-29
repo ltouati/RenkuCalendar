@@ -227,9 +227,17 @@ impl CalendarEvent {
         if self.end_date > self.start_date {
             24 * 60 - s
         } else {
-            e.saturating_sub(s).max(30)
+            e.saturating_sub(s).max(15)
         }
     }
+}
+
+/// Errors returned when programmatically modifying an event (e.g. via drag-and-drop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventEditError {
+    NotFound,
+    ReadOnlyCalendar,
+    InvalidRange,
 }
 
 /// Concrete occurrence of a `CalendarEvent` on a specific date (handles multi-day & RRULE).
@@ -473,6 +481,131 @@ impl CalendarWorkspace {
 
     pub fn event_by_uid_mut(&mut self, uid: &str) -> Option<&mut CalendarEvent> {
         self.events.iter_mut().find(|e| e.uid == uid)
+    }
+
+    /// Returns `true` when the event belongs to a read-only calendar (such as an ICS subscription).
+    pub fn is_event_read_only(&self, uid: &str) -> bool {
+        let Some(ev) = self.event_by_uid(uid) else {
+            return false;
+        };
+        let Some(cal) = self.calendar_by_id(&ev.calendar_id) else {
+            return false;
+        };
+        if cal.read_only {
+            return true;
+        }
+        self.account_by_id(&cal.account_id)
+            .is_some_and(|a| a.provider == AccountProvider::IcsSubscription)
+    }
+
+    /// Reschedules an event from `from_occurrence_date` to `target_date` and an optional new
+    /// `start_time` (for timed events), preserving duration, multi-day span, and updating a
+    /// single-weekday weekly `RRULE` when dragged onto a different weekday.
+    /// Returns `Ok(true)` if any field changed, `Ok(false)` if unchanged.
+    pub fn reschedule_event(
+        &mut self,
+        uid: &str,
+        from_occurrence_date: CivilDate,
+        target_date: CivilDate,
+        new_start_time: Option<CivilTime>,
+    ) -> Result<bool, EventEditError> {
+        if self.event_by_uid(uid).is_none() {
+            return Err(EventEditError::NotFound);
+        }
+        if self.is_event_read_only(uid) {
+            return Err(EventEditError::ReadOnlyCalendar);
+        }
+        let day_delta = target_date
+            .days_since_epoch()
+            .saturating_sub(from_occurrence_date.days_since_epoch());
+        let ev = self
+            .event_by_uid_mut(uid)
+            .ok_or(EventEditError::NotFound)?;
+
+        let new_start_date = ev.start_date.add_days(day_delta);
+        let new_end_date = ev.end_date.add_days(day_delta);
+
+        let (next_start_time, next_end_time) = if !ev.all_day {
+            if let Some(st) = new_start_time {
+                let dur = ev.duration_minutes().min(23 * 60 + 59);
+                if ev.end_date == ev.start_date {
+                    let max_start = (23u16 * 60 + 59).saturating_sub(dur);
+                    let clamped_start = st.minutes_since_midnight().min(max_start);
+                    (
+                        CivilTime::from_minutes(clamped_start),
+                        CivilTime::from_minutes(clamped_start.saturating_add(dur)),
+                    )
+                } else {
+                    (st, ev.end_time)
+                }
+            } else {
+                (ev.start_time, ev.end_time)
+            }
+        } else {
+            (ev.start_time, ev.end_time)
+        };
+
+        let mut rrule_changed = false;
+        let old_wd = from_occurrence_date.weekday_mon0();
+        let new_wd = target_date.weekday_mon0();
+        if day_delta != 0
+            && old_wd != new_wd
+            && let Some(ref mut rule) = ev.rrule
+            && rule.freq == crate::rrule::Frequency::Weekly
+            && rule.by_day.len() == 1
+            && rule.by_day[0] == old_wd
+        {
+            rule.by_day[0] = new_wd;
+            rrule_changed = true;
+        }
+
+        let changed = rrule_changed
+            || new_start_date != ev.start_date
+            || new_end_date != ev.end_date
+            || next_start_time != ev.start_time
+            || next_end_time != ev.end_time;
+
+        if !changed {
+            return Ok(false);
+        }
+
+        ev.start_date = new_start_date;
+        ev.end_date = new_end_date;
+        ev.start_time = next_start_time;
+        ev.end_time = next_end_time;
+        ev.modified_unix = now_unix_secs();
+        Ok(true)
+    }
+
+    /// Resizes the end time of a timed event on its start day (clamped to at least 15 minutes
+    /// after `start_time` and at most `23:59`). Returns `Ok(true)` if changed.
+    pub fn resize_event_end(
+        &mut self,
+        uid: &str,
+        new_end_time: CivilTime,
+    ) -> Result<bool, EventEditError> {
+        if self.event_by_uid(uid).is_none() {
+            return Err(EventEditError::NotFound);
+        }
+        if self.is_event_read_only(uid) {
+            return Err(EventEditError::ReadOnlyCalendar);
+        }
+        let ev = self
+            .event_by_uid_mut(uid)
+            .ok_or(EventEditError::NotFound)?;
+        if ev.all_day {
+            return Err(EventEditError::InvalidRange);
+        }
+        let start_min = ev.start_time.minutes_since_midnight();
+        let min_end = start_min.saturating_add(15).min(23 * 60 + 59);
+        let clamped_end = CivilTime::from_minutes(new_end_time.minutes_since_midnight().max(min_end));
+        if clamped_end == ev.end_time && ev.end_date == ev.start_date {
+            return Ok(false);
+        }
+        ev.end_date = ev.start_date;
+        ev.end_time = clamped_end;
+        ev.modified_unix = now_unix_secs();
+        Ok(true)
     }
 
     pub fn task_list_by_id(&self, id: &str) -> Option<&TaskList> {
@@ -1101,5 +1234,103 @@ mod tests {
         let occ = ws.occurrences_in_range(mon, sun, "");
         assert_eq!(occ.len(), 7);
         assert!(occ.iter().any(|o| o.event_uid == "demo-ev-kickoff"));
+    }
+
+    #[test]
+    fn reschedule_event_moves_timed_event_preserving_duration_and_updates_weekly_rrule() {
+        let today = CivilDate::new(2026, 12, 29).unwrap(); // Tuesday
+        let mut ws = CalendarWorkspace::build_demo_workspace(today);
+        let thu = today.add_days(2); // Thursday 2026-12-31
+
+        let changed = ws
+            .reschedule_event(
+                "demo-ev-kickoff",
+                today,
+                thu,
+                Some(CivilTime { hour: 10, minute: 30 }),
+            )
+            .expect("writable weekly event should reschedule");
+        assert!(changed);
+
+        let ev = ws.event_by_uid("demo-ev-kickoff").unwrap();
+        assert_eq!(ev.start_date, thu);
+        assert_eq!(ev.end_date, thu);
+        assert_eq!(ev.start_time, CivilTime { hour: 10, minute: 30 });
+        // Original duration was 14:00 -> 15:30 (90 min) -> 10:30 -> 12:00
+        assert_eq!(ev.end_time, CivilTime { hour: 12, minute: 0 });
+        assert_eq!(
+            ev.rrule.as_ref().map(|r| r.by_day.clone()),
+            Some(vec![thu.weekday_mon0()])
+        );
+    }
+
+    #[test]
+    fn reschedule_event_preserves_multiday_allday_span_and_rejects_readonly() {
+        let today = CivilDate::new(2026, 12, 29).unwrap();
+        let mut ws = CalendarWorkspace::build_demo_workspace(today);
+        // demo-ev-freeze spans Tue..Wed (2 days). Shift by +2 days -> Thu..Fri.
+        let thu = today.add_days(2);
+        let fri = today.add_days(3);
+        let changed = ws
+            .reschedule_event("demo-ev-freeze", today, thu, None)
+            .expect("all-day event should move");
+        assert!(changed);
+        let freeze = ws.event_by_uid("demo-ev-freeze").unwrap();
+        assert_eq!(freeze.start_date, thu);
+        assert_eq!(freeze.end_date, fri);
+        assert!(freeze.all_day);
+
+        // Add an event in the read-only Birthdays calendar and verify rejection.
+        let mut ro_ev = CalendarEvent::new(
+            "cal-icloud-birthdays",
+            "Ada Lovelace Birthday",
+            today,
+            CivilTime { hour: 10, minute: 0 },
+            today,
+            CivilTime { hour: 11, minute: 0 },
+        )
+        .unwrap();
+        ro_ev.uid = "ro-bday".to_string();
+        ws.events.push(ro_ev);
+
+        assert_eq!(
+            ws.reschedule_event("ro-bday", today, thu, None),
+            Err(EventEditError::ReadOnlyCalendar)
+        );
+        assert_eq!(
+            ws.resize_event_end("ro-bday", CivilTime { hour: 12, minute: 0 }),
+            Err(EventEditError::ReadOnlyCalendar)
+        );
+    }
+
+    #[test]
+    fn resize_event_end_updates_duration_and_enforces_15_min_floor() {
+        let today = CivilDate::new(2026, 12, 29).unwrap();
+        let mut ws = CalendarWorkspace::build_demo_workspace(today);
+
+        // demo-ev-triage is 09:00..10:00 -> extend to 11:15
+        let changed = ws
+            .resize_event_end("demo-ev-triage", CivilTime { hour: 11, minute: 15 })
+            .expect("resize should succeed");
+        assert!(changed);
+        let ev = ws.event_by_uid("demo-ev-triage").unwrap();
+        assert_eq!(ev.start_time, CivilTime { hour: 9, minute: 0 });
+        assert_eq!(ev.end_time, CivilTime { hour: 11, minute: 15 });
+        assert_eq!(ev.duration_minutes(), 135);
+
+        // Try resizing earlier than start -> clamps to start + 15 min (09:15)
+        let changed2 = ws
+            .resize_event_end("demo-ev-triage", CivilTime { hour: 8, minute: 30 })
+            .expect("resize below floor should clamp");
+        assert!(changed2);
+        let ev = ws.event_by_uid("demo-ev-triage").unwrap();
+        assert_eq!(ev.end_time, CivilTime { hour: 9, minute: 15 });
+        assert_eq!(ev.duration_minutes(), 15);
+
+        // All-day event cannot be vertically resized
+        assert_eq!(
+            ws.resize_event_end("demo-ev-freeze", CivilTime { hour: 14, minute: 0 }),
+            Err(EventEditError::InvalidRange)
+        );
     }
 }

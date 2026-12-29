@@ -123,6 +123,9 @@ Saved.	Calendar		Enregistré.
 Copied!	Calendar		Copié !
 Synced {events} events, {tasks} tasks.	Calendar		{events} événements et {tasks} tâches synchronisés.
 Account connected.	Calendar		Compte connecté.
+Event moved.	Calendar		Événement déplacé.
+Event resized.	Calendar		Durée modifiée.
+This calendar is read-only.	Calendar		Ce calendrier est en lecture seule.
 January	Calendar		Janvier
 February	Calendar		Février
 March	Calendar		Mars

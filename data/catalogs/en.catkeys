@@ -123,6 +123,9 @@ Saved.	Calendar		Saved.
 Copied!	Calendar		Copied!
 Synced {events} events, {tasks} tasks.	Calendar		Synced {events} events, {tasks} tasks.
 Account connected.	Calendar		Account connected.
+Event moved.	Calendar		Event moved.
+Event resized.	Calendar		Event resized.
+This calendar is read-only.	Calendar		This calendar is read-only.
 January	Calendar		January
 February	Calendar		February
 March	Calendar		March

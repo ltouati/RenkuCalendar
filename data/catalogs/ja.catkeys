@@ -123,6 +123,9 @@ Saved.	Calendar		保存しました。
 Copied!	Calendar		コピーしました！
 Synced {events} events, {tasks} tasks.	Calendar		予定 {events} 件・タスク {tasks} 件を同期しました。
 Account connected.	Calendar		アカウントを接続しました。
+Event moved.	Calendar		予定を移動しました。
+Event resized.	Calendar		予定の時間を変更しました。
+This calendar is read-only.	Calendar		このカレンダーは読み取り専用です。
 January	Calendar		1月
 February	Calendar		2月
 March	Calendar		3月

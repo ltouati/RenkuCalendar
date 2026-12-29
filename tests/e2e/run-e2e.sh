@@ -201,6 +201,48 @@ EOF
   /boot/system/bin/renku-calendar list --data-dir "$WORK/data" --from 2026-12-28 --to 2027-01-05 --json | grep -q '"Renku GUI E2E Event"'
 }
 
+case_calendar_drag_move_and_resize_persistence() {
+  local DRAG_DIR="$WORK/drag_data"
+  rm -rf "$DRAG_DIR" && mkdir -p "$DRAG_DIR"
+  chmod 0700 "$DRAG_DIR"
+
+  /boot/system/bin/renku-calendar add --data-dir "$DRAG_DIR" \
+    --title "Draggable Sprint Review" --date 2026-12-29 --start 14:00 --end 15:00
+
+  local ACTIONS="$WORK/markers/cal_drag.actions"
+  rm -f "$WORK/markers"/m_drag_*.txt
+  cat > "$ACTIONS" <<EOF
+sleep 1200
+cmd drag-move-selected 2026-12-31 10:30
+sleep 300
+marker $WORK/markers/m_drag_moved.txt
+cmd drag-resize-selected 12:15
+sleep 300
+marker $WORK/markers/m_drag_resized.txt
+sleep 400
+cmd quit
+EOF
+
+  /boot/system/apps/Calendar --data-dir "$DRAG_DIR" --date 2026-12-29 --view week --light --locale en \
+    --e2e-actions "$ACTIONS" < /dev/null > /tmp/cal_drag.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Calendar" 15
+
+  wait_marker "$WORK/markers/m_drag_moved.txt" 20
+  grep -q "selected=2026-12-31 10:30..11:30" "$WORK/markers/m_drag_moved.txt"
+
+  wait_marker "$WORK/markers/m_drag_resized.txt" 20
+  grep -q "selected=2026-12-31 10:30..12:15" "$WORK/markers/m_drag_resized.txt"
+  wait "$PID" 2>/dev/null || true
+
+  local LIST_JSON
+  LIST_JSON="$(/boot/system/bin/renku-calendar list --data-dir "$DRAG_DIR" --from 2026-12-28 --to 2027-01-05 --json)"
+  echo "$LIST_JSON" | grep -q '"Draggable Sprint Review"'
+  echo "$LIST_JSON" | grep -q '"2026-12-31"'
+  echo "$LIST_JSON" | grep -q '"10:30"'
+  echo "$LIST_JSON" | grep -q '"12:15"'
+}
+
 case_tasks_gui_light_dark_and_quick_add() {
   # 1. Tasks Demo Light EN (matching approved BeOS mockup)
   /boot/system/apps/Tasks --demo --date 2026-12-29 --light --locale en \
@@ -254,4 +296,5 @@ e2e_run "Tasks CLI CRUD, subtasks & completion round-trip" case_tasks_cli_subtas
 e2e_run "Headless GPUI software render (Calendar + Tasks)" case_headless_gpui_render
 e2e_run "Calendar GUI Week (Light EN & Dark FR) & Month screenshots" case_calendar_gui_light_dark_and_month
 e2e_run "Calendar interactive Add Account modal & New Event ICS persistence" case_calendar_interactive_accounts_and_new_event
+e2e_run "Calendar drag-and-drop move & resize ICS persistence" case_calendar_drag_move_and_resize_persistence
 e2e_run "Tasks GUI Today (Light EN & Dark FR) & interactive Quick-Add persistence" case_tasks_gui_light_dark_and_quick_add

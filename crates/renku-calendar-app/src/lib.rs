@@ -4,5 +4,6 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod drag;
 pub mod icons;
 pub mod ui;

@@ -1,0 +1,300 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Pure, unit-testable pointer-to-calendar-slot drag-and-drop geometry helpers
+//! for moving and resizing events across Week, Day, Month, and Mini-Calendar surfaces.
+
+use renku_calendar_core::datetime::{CivilDate, CivilTime};
+
+/// Minimum pointer travel in logical pixels before a click turns into a drag.
+pub const DRAG_THRESHOLD_PX: f32 = 5.0;
+
+/// Grid snapping increment in minutes for timed drags and vertical resizes.
+pub const SNAP_MINUTES: u16 = 15;
+
+/// Minimum event duration in minutes when resizing.
+pub const MIN_EVENT_DURATION_MINUTES: u16 = 15;
+
+/// First hour shown in the Day / Week timed grid (`08:00`).
+pub const GRID_START_HOUR: u16 = 8;
+
+/// Last labelled hour row in the Day / Week timed grid (`18:00`, bottom edge = `19:00`).
+pub const GRID_END_HOUR: u16 = 18;
+
+/// Window-relative logical rectangle captured during GPUI `canvas` prepaint.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LayoutRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl LayoutRect {
+    pub fn is_valid(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        self.is_valid()
+            && px.is_finite()
+            && py.is_finite()
+            && px >= self.x
+            && px <= self.x + self.width
+            && py >= self.y
+            && py <= self.y + self.height
+    }
+}
+
+/// Returns `true` when the pointer moved at least `DRAG_THRESHOLD_PX` away from the press point.
+pub fn drag_exceeds_threshold(start_x: f32, start_y: f32, cur_x: f32, cur_y: f32) -> bool {
+    if !(start_x.is_finite() && start_y.is_finite() && cur_x.is_finite() && cur_y.is_finite()) {
+        return false;
+    }
+    let dx = cur_x - start_x;
+    let dy = cur_y - start_y;
+    (dx * dx + dy * dy) >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX
+}
+
+/// Rounds `raw_minutes` to the nearest `step`-minute increment and clamps to `0..=1439`.
+pub fn snap_minutes(raw_minutes: f32, step: u16) -> u16 {
+    if !raw_minutes.is_finite() {
+        return 0;
+    }
+    let step_f = f32::from(step.max(1));
+    let rounded = (raw_minutes / step_f).round() * step_f;
+    let clamped = rounded.clamp(0.0, f32::from(23u16 * 60 + 59));
+    clamped as u16
+}
+
+/// Maps `mouse_x` onto a column index `0..num_cols`, clamping smoothly to edge columns.
+pub fn column_for_x(rect: LayoutRect, num_cols: usize, mouse_x: f32) -> Option<usize> {
+    if !rect.is_valid() || num_cols == 0 || !mouse_x.is_finite() {
+        return None;
+    }
+    let rel = ((mouse_x - rect.x) / rect.width).clamp(0.0, 0.999_999);
+    Some(((rel * (num_cols as f32)).floor() as usize).min(num_cols - 1))
+}
+
+/// Maps a point inside a 6×7 calendar grid (Month view or Mini-Calendar) to cell index `0..42`.
+pub fn grid_42_cell_for_point(rect: LayoutRect, mouse_x: f32, mouse_y: f32) -> Option<usize> {
+    if !rect.contains(mouse_x, mouse_y) {
+        return None;
+    }
+    let col = (((mouse_x - rect.x) / rect.width) * 7.0).floor().clamp(0.0, 6.0) as usize;
+    let row = (((mouse_y - rect.y) / rect.height) * 6.0).floor().clamp(0.0, 5.0) as usize;
+    Some(row * 7 + col)
+}
+
+/// Computes the snapped `(target_date, new_start_time, new_end_time)` while dragging a timed
+/// event card across a `num_cols`-day time grid (`num_cols = 7` in Week view, `1` in Day view).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_timed_move_target(
+    grid: LayoutRect,
+    num_cols: usize,
+    first_date: CivilDate,
+    start_hour: u16,
+    end_hour: u16,
+    grab_offset_y: f32,
+    duration_minutes: u16,
+    mouse_x: f32,
+    mouse_y: f32,
+) -> Option<(CivilDate, CivilTime, CivilTime)> {
+    if !grid.is_valid()
+        || end_hour < start_hour
+        || !grab_offset_y.is_finite()
+        || !mouse_y.is_finite()
+    {
+        return None;
+    }
+    let col = column_for_x(grid, num_cols, mouse_x)?;
+    let target_date = first_date.add_days(col as i64);
+
+    let total_hours = u32::from(end_hour - start_hour + 1);
+    let hour_h = grid.height / (total_hours as f32);
+    if !hour_h.is_finite() || hour_h <= 0.0 {
+        return None;
+    }
+
+    let grid_min_start = start_hour * 60;
+    let grid_max_end = ((end_hour + 1) * 60).min(23 * 60 + 59);
+    let dur = duration_minutes.max(MIN_EVENT_DURATION_MINUTES);
+    let visible_span = grid_max_end.saturating_sub(grid_min_start);
+    let clamped_dur = dur.min(visible_span);
+    let max_start = grid_max_end.saturating_sub(clamped_dur).max(grid_min_start);
+
+    let rel_y = (mouse_y - grab_offset_y) - grid.y;
+    let raw_min = f32::from(grid_min_start) + (rel_y / hour_h) * 60.0;
+    let snapped_start = snap_minutes(raw_min, SNAP_MINUTES).clamp(grid_min_start, max_start);
+    let end_min = snapped_start.saturating_add(dur).min(23 * 60 + 59);
+
+    Some((
+        target_date,
+        CivilTime::from_minutes(snapped_start),
+        CivilTime::from_minutes(end_min),
+    ))
+}
+
+/// Computes the snapped `new_end_time` while dragging the bottom resize edge of a timed event.
+pub fn compute_timed_resize_target(
+    grid: LayoutRect,
+    start_hour: u16,
+    end_hour: u16,
+    event_start: CivilTime,
+    mouse_y: f32,
+) -> Option<CivilTime> {
+    if !grid.is_valid() || end_hour < start_hour || !mouse_y.is_finite() {
+        return None;
+    }
+    let total_hours = u32::from(end_hour - start_hour + 1);
+    let hour_h = grid.height / (total_hours as f32);
+    if !hour_h.is_finite() || hour_h <= 0.0 {
+        return None;
+    }
+
+    let grid_min_start = start_hour * 60;
+    let grid_max_end = ((end_hour + 1) * 60).min(23 * 60 + 59);
+    let min_end = event_start
+        .minutes_since_midnight()
+        .saturating_add(MIN_EVENT_DURATION_MINUTES)
+        .min(23 * 60 + 59);
+    let max_end = grid_max_end.max(min_end);
+
+    let rel_y = mouse_y - grid.y;
+    let raw_end = f32::from(grid_min_start) + (rel_y / hour_h) * 60.0;
+    let snapped_end = snap_minutes(raw_end, SNAP_MINUTES).clamp(min_end, max_end);
+    Some(CivilTime::from_minutes(snapped_end))
+}
+
+/// Computes the target start date while dragging an all-day event horizontally across the Week strip.
+pub fn compute_allday_move_target(
+    strip: LayoutRect,
+    num_cols: usize,
+    first_date: CivilDate,
+    grab_col_offset: i64,
+    mouse_x: f32,
+) -> Option<CivilDate> {
+    let col = column_for_x(strip, num_cols, mouse_x)?;
+    Some(first_date.add_days((col as i64).saturating_sub(grab_col_offset)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_minutes_rounds_to_15_min_increments_and_handles_nan() {
+        assert_eq!(snap_minutes(9.0 * 60.0 + 7.0, 15), 9 * 60);
+        assert_eq!(snap_minutes(9.0 * 60.0 + 8.0, 15), 9 * 60 + 15);
+        assert_eq!(snap_minutes(-30.0, 15), 0);
+        assert_eq!(snap_minutes(25.0 * 60.0, 15), 23 * 60 + 59);
+        assert_eq!(snap_minutes(f32::NAN, 15), 0);
+    }
+
+    #[test]
+    fn drag_threshold_distinguishes_click_from_drag() {
+        assert!(!drag_exceeds_threshold(100.0, 100.0, 103.0, 103.0));
+        assert!(drag_exceeds_threshold(100.0, 100.0, 105.0, 100.0));
+        assert!(!drag_exceeds_threshold(f32::NAN, 0.0, 20.0, 20.0));
+    }
+
+    #[test]
+    fn compute_timed_move_target_maps_week_columns_and_preserves_grab_offset() {
+        // 7 columns x 11 hours (08:00..19:00), 40px/hour -> height = 440px
+        let grid = LayoutRect {
+            x: 100.0,
+            y: 200.0,
+            width: 700.0,
+            height: 440.0,
+        };
+        let mon = CivilDate::new(2026, 12, 28).unwrap();
+        // Dragging a 90-min event grabbed 20px below its top edge into column 3 (Thu) at 10:30:
+        // 10:30 is 2.5 hours after 08:00 -> top = 200 + 2.5 * 40 = 300; mouse_y = 300 + 20 = 320.
+        let (date, st, et) = compute_timed_move_target(
+            grid,
+            7,
+            mon,
+            GRID_START_HOUR,
+            GRID_END_HOUR,
+            20.0,
+            90,
+            450.0, // col 3 (x in 400..500)
+            320.0,
+        )
+        .expect("valid move target");
+        assert_eq!(date, CivilDate::new(2026, 12, 31).unwrap());
+        assert_eq!(st, CivilTime { hour: 10, minute: 30 });
+        assert_eq!(et, CivilTime { hour: 12, minute: 0 });
+    }
+
+    #[test]
+    fn compute_timed_move_target_clamps_to_grid_bounds() {
+        let grid = LayoutRect {
+            x: 0.0,
+            y: 100.0,
+            width: 700.0,
+            height: 440.0,
+        };
+        let mon = CivilDate::new(2026, 12, 28).unwrap();
+        // Dragging far above top clamps to 08:00
+        let (d_top, st_top, et_top) =
+            compute_timed_move_target(grid, 7, mon, 8, 18, 0.0, 60, -50.0, 0.0).unwrap();
+        assert_eq!(d_top, mon);
+        assert_eq!(st_top, CivilTime { hour: 8, minute: 0 });
+        assert_eq!(et_top, CivilTime { hour: 9, minute: 0 });
+
+        // Dragging far below bottom clamps so 60-min event ends at 19:00 (18:00..19:00)
+        let (d_bot, st_bot, et_bot) =
+            compute_timed_move_target(grid, 7, mon, 8, 18, 0.0, 60, 900.0, 900.0).unwrap();
+        assert_eq!(d_bot, mon.add_days(6));
+        assert_eq!(st_bot, CivilTime { hour: 18, minute: 0 });
+        assert_eq!(et_bot, CivilTime { hour: 19, minute: 0 });
+    }
+
+    #[test]
+    fn compute_timed_resize_target_snaps_and_enforces_15_min_minimum() {
+        let grid = LayoutRect {
+            x: 100.0,
+            y: 200.0,
+            width: 700.0,
+            height: 440.0, // 40px per hour from 08:00 to 19:00
+        };
+        let start = CivilTime { hour: 10, minute: 0 };
+        // 11:45 = 3.75h after 08:00 -> y = 200 + 150 = 350
+        let resized = compute_timed_resize_target(grid, 8, 18, start, 350.0).unwrap();
+        assert_eq!(resized, CivilTime { hour: 11, minute: 45 });
+
+        // Dragging above start clamps to 10:15
+        let floor = compute_timed_resize_target(grid, 8, 18, start, 210.0).unwrap();
+        assert_eq!(floor, CivilTime { hour: 10, minute: 15 });
+    }
+
+    #[test]
+    fn compute_allday_and_month_grid_targets_work_accurately() {
+        let strip = LayoutRect {
+            x: 50.0,
+            y: 80.0,
+            width: 700.0,
+            height: 26.0,
+        };
+        let mon = CivilDate::new(2026, 12, 28).unwrap();
+        // Grabbed column 2 of a banner starting on col 1 (grab_col_offset = 1), dragged to col 5 -> starts on col 4 (Fri)
+        let target = compute_allday_move_target(strip, 7, mon, 1, 50.0 + 550.0).unwrap();
+        assert_eq!(target, mon.add_days(4));
+
+        let month_rect = LayoutRect {
+            x: 200.0,
+            y: 100.0,
+            width: 700.0,
+            height: 600.0,
+        };
+        assert_eq!(grid_42_cell_for_point(month_rect, 250.0, 150.0), Some(0));
+        assert_eq!(grid_42_cell_for_point(month_rect, 850.0, 650.0), Some(41));
+        assert_eq!(grid_42_cell_for_point(month_rect, 199.0, 150.0), None);
+    }
+}
