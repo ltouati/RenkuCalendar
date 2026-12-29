@@ -8,9 +8,9 @@
 //! and New/Edit Event modal.
 
 use crate::drag::{
-    GRID_END_HOUR, GRID_START_HOUR, LayoutRect, compute_allday_move_target,
+    EventSlot, GRID_START_HOUR, GRID_VISIBLE_HOURS, LayoutRect, compute_allday_move_target,
     compute_timed_move_target, compute_timed_resize_target, drag_exceeds_threshold,
-    grid_42_cell_for_point,
+    grid_42_cell_for_point, layout_overlapping_events, scroll_hour_for_time,
 };
 use crate::icons::{CalIcon, cal_icon_image};
 use crate::picker::{
@@ -21,7 +21,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    Styled, Window, canvas, deferred, div, img, px, rgb, rgba,
+    ScrollDelta, ScrollEvent, Styled, Window, canvas, deferred, div, img, px, relative, rgb, rgba,
 };
 use renku_calendar_core::datetime::{CivilDate, CivilTime, now_civil_utc, now_unix_secs, today_utc};
 use renku_calendar_core::fs_util::{read_regular_text_bounded, sanitize_display_text};
@@ -222,6 +222,8 @@ pub struct CalendarView {
     mini_month: u8,
     view_mode: CalendarViewMode,
     search_query: String,
+    search_dropdown_open: bool,
+    grid_scroll_hour: u16,
     selected_event_uid: Option<String>,
     active_field: ActiveField,
     modal: ActiveModal,
@@ -285,6 +287,8 @@ impl CalendarView {
             mini_month: today.month,
             view_mode: config.initial_view,
             search_query: String::new(),
+            search_dropdown_open: false,
+            grid_scroll_hour: GRID_START_HOUR,
             selected_event_uid,
             active_field: ActiveField::None,
             modal: ActiveModal::None,
@@ -499,18 +503,30 @@ impl CalendarView {
     }
 
     fn open_new_event_modal(&mut self, cx: &mut Context<Self>) {
+        self.open_new_event_modal_at(self.focus_date, 14, cx);
+    }
+
+    fn open_new_event_modal_at(
+        &mut self,
+        date: CivilDate,
+        start_hour: u8,
+        cx: &mut Context<Self>,
+    ) {
         let cal_id = self
             .workspace
             .calendars
             .iter()
-            .find(|c| !c.read_only)
+            .find(|c| !c.read_only && c.visible)
+            .or_else(|| self.workspace.calendars.iter().find(|c| !c.read_only))
             .map(|c| c.id.clone())
             .unwrap_or_else(|| "cal-personal".to_string());
+        let sh = start_hour.min(22);
+        let eh = (sh + 1).min(23);
         self.event_draft = EventDraft {
             title: String::new(),
-            date_str: self.focus_date.to_iso(),
-            start_str: "14:00".to_string(),
-            end_str: "15:00".to_string(),
+            date_str: date.to_iso(),
+            start_str: format!("{sh:02}:00"),
+            end_str: format!("{eh:02}:00"),
             all_day: false,
             calendar_id: cal_id,
             location: String::new(),
@@ -518,13 +534,79 @@ impl CalendarView {
             repeat: None,
             alert_minutes: Some(15),
         };
-        self.picker_year = self.focus_date.year;
-        self.picker_month = self.focus_date.month;
+        self.picker_year = date.year;
+        self.picker_month = date.month;
         self.event_picker = EventPicker::None;
+        self.search_dropdown_open = false;
         self.modal = ActiveModal::EditEvent { editing_uid: None };
         self.active_field = ActiveField::EvTitle;
         self.context_menu = None;
         cx.notify();
+    }
+
+    fn grid_start_hour(&self) -> u16 {
+        self.grid_scroll_hour.min(24 - GRID_VISIBLE_HOURS)
+    }
+
+    fn grid_end_hour(&self) -> u16 {
+        self.grid_start_hour() + GRID_VISIBLE_HOURS - 1
+    }
+
+    fn scroll_grid_by(&mut self, delta_hours: i32, cx: &mut Context<Self>) {
+        let max_h = i32::from(24 - GRID_VISIBLE_HOURS);
+        let next = (i32::from(self.grid_scroll_hour) + delta_hours).clamp(0, max_h) as u16;
+        if next != self.grid_scroll_hour {
+            self.grid_scroll_hour = next;
+            cx.notify();
+        }
+    }
+
+    fn jump_to_event(&mut self, uid: &str, cx: &mut Context<Self>) {
+        let Some(ev) = self.workspace.event_by_uid(uid).cloned() else {
+            return;
+        };
+        self.focus_date = ev.start_date;
+        self.mini_month_year = ev.start_date.year;
+        self.mini_month = ev.start_date.month;
+        if !ev.all_day {
+            self.grid_scroll_hour = scroll_hour_for_time(
+                self.grid_scroll_hour,
+                u16::from(ev.start_time.hour),
+                GRID_VISIBLE_HOURS,
+            );
+        }
+        self.selected_event_uid = Some(ev.uid);
+        self.search_dropdown_open = false;
+        self.active_field = ActiveField::None;
+        self.context_menu = None;
+        self.rebuild_menus();
+        cx.notify();
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search_query.clear();
+        self.search_dropdown_open = false;
+        if self.active_field == ActiveField::Search {
+            self.active_field = ActiveField::None;
+        }
+        cx.notify();
+    }
+
+    fn sync_search_selection(&mut self) {
+        if self.search_query.trim().is_empty() {
+            self.search_dropdown_open = false;
+            return;
+        }
+        self.search_dropdown_open = true;
+        let hits = self.workspace.search_events(&self.search_query);
+        let current_matches = self
+            .selected_event_uid
+            .as_deref()
+            .is_some_and(|uid| hits.iter().any(|e| e.uid == uid));
+        if !current_matches {
+            self.selected_event_uid = hits.first().map(|e| e.uid.clone());
+            self.rebuild_menus();
+        }
     }
 
     fn open_context_menu_for_event(
@@ -811,6 +893,13 @@ impl CalendarView {
         self.focus_date = date;
         self.mini_month_year = date.year;
         self.mini_month = date.month;
+        if !self.event_draft.all_day {
+            self.grid_scroll_hour = scroll_hour_for_time(
+                self.grid_scroll_hour,
+                u16::from(start_t.hour),
+                GRID_VISIBLE_HOURS,
+            );
+        }
         self.close_modal();
         self.persist_if_writable();
         let saved = self.tr("Saved.").to_string();
@@ -882,6 +971,9 @@ impl CalendarView {
             .map(|a| a.id.clone())
             .collect();
         if remote_ids.is_empty() {
+            let msg = self.tr("No remote accounts configured.").to_string();
+            self.show_toast(msg);
+            cx.notify();
             return;
         }
         self.syncing = true;
@@ -1079,6 +1171,9 @@ impl CalendarView {
             }
             CalCmd::FocusSearch => {
                 self.active_field = ActiveField::Search;
+                if !self.search_query.trim().is_empty() {
+                    self.search_dropdown_open = true;
+                }
                 cx.notify();
             }
             CalCmd::OpenAddAccount => self.open_add_account_modal(cx),
@@ -1205,6 +1300,9 @@ impl CalendarView {
         let day_grid = self.day_grid_rect.get();
         let month_grid = self.month_grid_rect.get();
 
+        let grid_start = self.grid_start_hour();
+        let grid_end = self.grid_end_hour();
+
         let Some(drag) = self.event_drag.as_mut() else {
             return;
         };
@@ -1238,8 +1336,8 @@ impl CalendarView {
                         grid,
                         cols,
                         first_d,
-                        GRID_START_HOUR,
-                        GRID_END_HOUR,
+                        grid_start,
+                        grid_end,
                         drag.grab_offset_y,
                         drag.duration_minutes,
                         mx,
@@ -1258,8 +1356,8 @@ impl CalendarView {
                     };
                     if let Some(et) = compute_timed_resize_target(
                         grid,
-                        GRID_START_HOUR,
-                        GRID_END_HOUR,
+                        grid_start,
+                        grid_end,
                         drag.orig_start_time,
                         my,
                     ) {
@@ -1458,6 +1556,55 @@ impl CalendarView {
                         && let Some(t) = CivilTime::parse(rest.trim())
                     {
                         self.pick_event_time(true, t, cx);
+                    } else if let Some(rest) = other.strip_prefix("search ") {
+                        self.active_field = ActiveField::Search;
+                        self.search_query = rest.trim().to_string();
+                        self.sync_search_selection();
+                        cx.notify();
+                    } else if other == "search-jump" {
+                        if let Some(first_uid) = self
+                            .workspace
+                            .search_events(&self.search_query)
+                            .first()
+                            .map(|e| e.uid.clone())
+                        {
+                            self.jump_to_event(&first_uid, cx);
+                        }
+                    } else if other == "clear-search" {
+                        self.clear_search(cx);
+                    } else if let Some(rest) = other.strip_prefix("set-repeat ") {
+                        self.event_draft.repeat = match rest.trim() {
+                            "daily" => Some(Frequency::Daily),
+                            "weekly" => Some(Frequency::Weekly),
+                            "monthly" => Some(Frequency::Monthly),
+                            "yearly" => Some(Frequency::Yearly),
+                            _ => None,
+                        };
+                        cx.notify();
+                    } else if let Some(rest) = other.strip_prefix("set-alert ") {
+                        self.event_draft.alert_minutes = rest.trim().parse::<u32>().ok();
+                        cx.notify();
+                    } else if let Some(rest) = other.strip_prefix("toggle-calendar ") {
+                        let cid = rest.trim();
+                        if let Some(c) = self.workspace.calendars.iter_mut().find(|c| c.id == cid) {
+                            c.visible = !c.visible;
+                        }
+                        if let Some(sel) = self.selected_event()
+                            && self
+                                .workspace
+                                .calendar_by_id(&sel.calendar_id)
+                                .is_some_and(|c| !c.visible)
+                        {
+                            self.selected_event_uid = self.workspace.first_visible_event_uid();
+                        }
+                        self.persist_if_writable();
+                        self.rebuild_menus();
+                        cx.notify();
+                    } else if let Some(rest) = other.strip_prefix("scroll-grid ")
+                        && let Ok(h) = rest.trim().parse::<u16>()
+                    {
+                        self.grid_scroll_hour = h.min(24 - GRID_VISIBLE_HOURS);
+                        cx.notify();
                     }
                 }
             },
@@ -1484,13 +1631,16 @@ impl CalendarView {
                     .selected_event()
                     .map(|e| format!("{} {}..{}", e.start_date, e.start_time, e.end_time))
                     .unwrap_or_else(|| "none".to_string());
+                let search_hits = self.workspace.search_events(&self.search_query).len();
                 let content = format!(
-                    "events={} accounts={} view={} modal={} picker={} draft={} {}..{} selected={}\n",
+                    "events={} accounts={} view={} focus={} modal={} picker={} search_hits={} draft={} {}..{} selected={}\n",
                     self.workspace.events.len(),
                     self.workspace.accounts.len(),
                     view,
+                    self.focus_date,
                     modal,
                     picker,
+                    search_hits,
                     self.event_draft.date_str,
                     self.event_draft.start_str,
                     self.event_draft.end_str,
@@ -1514,8 +1664,12 @@ impl CalendarView {
                     self.context_menu = None;
                 } else if self.modal != ActiveModal::None {
                     self.close_modal();
-                } else if !self.search_query.is_empty() {
+                } else if self.search_dropdown_open || !self.search_query.is_empty() {
                     self.search_query.clear();
+                    self.search_dropdown_open = false;
+                    if self.active_field == ActiveField::Search {
+                        self.active_field = ActiveField::None;
+                    }
                 } else if self.active_field != ActiveField::None {
                     self.active_field = ActiveField::None;
                 }
@@ -1571,6 +1725,16 @@ impl CalendarView {
                 ActiveModal::EditEvent { .. } => self.commit_event_draft(cx),
                 ActiveModal::ConfirmDelete { .. } => self.confirm_delete_event(cx),
                 ActiveModal::AddAccount => self.commit_add_account(cx),
+                ActiveModal::None if self.active_field == ActiveField::Search => {
+                    if let Some(first_uid) = self
+                        .workspace
+                        .search_events(&self.search_query)
+                        .first()
+                        .map(|e| e.uid.clone())
+                    {
+                        self.jump_to_event(&first_uid, cx);
+                    }
+                }
                 ActiveModal::None => {}
             },
             "delete" if self.modal == ActiveModal::None && self.active_field == ActiveField::None => {
@@ -1604,11 +1768,12 @@ impl CalendarView {
         }
         if cmd_mod {
             let in_modal = self.modal != ActiveModal::None;
+            let typing = self.active_field != ActiveField::None;
             match key {
                 "q" => self.dispatch_cmd(CalCmd::Quit, cx),
-                "n" if !in_modal => self.dispatch_cmd(CalCmd::NewEvent, cx),
-                "e" if !in_modal => self.dispatch_cmd(CalCmd::EditSelected, cx),
-                "c" if !in_modal && self.active_field == ActiveField::None => {
+                "n" if !in_modal && !typing => self.dispatch_cmd(CalCmd::NewEvent, cx),
+                "e" if !in_modal && !typing => self.dispatch_cmd(CalCmd::EditSelected, cx),
+                "c" if !in_modal && !typing => {
                     self.dispatch_cmd(CalCmd::CopyTitle, cx);
                 }
                 "v" => {
@@ -1620,14 +1785,14 @@ impl CalendarView {
                         cx.notify();
                     }
                 }
-                "a" if !in_modal => self.dispatch_cmd(CalCmd::OpenAddAccount, cx),
-                "r" if !in_modal => self.dispatch_cmd(CalCmd::SyncAll, cx),
-                "t" if !in_modal => self.dispatch_cmd(CalCmd::GoToday, cx),
+                "a" if !in_modal && !typing => self.dispatch_cmd(CalCmd::OpenAddAccount, cx),
+                "r" if !in_modal && !typing => self.dispatch_cmd(CalCmd::SyncAll, cx),
+                "t" if !in_modal && !typing => self.dispatch_cmd(CalCmd::GoToday, cx),
                 "f" if !in_modal => self.dispatch_cmd(CalCmd::FocusSearch, cx),
-                "1" if !in_modal => self.dispatch_cmd(CalCmd::ViewDay, cx),
-                "2" if !in_modal => self.dispatch_cmd(CalCmd::ViewWeek, cx),
-                "3" if !in_modal => self.dispatch_cmd(CalCmd::ViewMonth, cx),
-                "4" if !in_modal => self.dispatch_cmd(CalCmd::ViewYear, cx),
+                "1" if !in_modal && !typing => self.dispatch_cmd(CalCmd::ViewDay, cx),
+                "2" if !in_modal && !typing => self.dispatch_cmd(CalCmd::ViewWeek, cx),
+                "3" if !in_modal && !typing => self.dispatch_cmd(CalCmd::ViewMonth, cx),
+                "4" if !in_modal && !typing => self.dispatch_cmd(CalCmd::ViewYear, cx),
                 _ => {}
             }
             return;
@@ -1653,7 +1818,10 @@ impl CalendarView {
     fn clear_active_field(&mut self) {
         match self.active_field {
             ActiveField::None => {}
-            ActiveField::Search => self.search_query.clear(),
+            ActiveField::Search => {
+                self.search_query.clear();
+                self.search_dropdown_open = false;
+            }
             ActiveField::EvTitle => self.event_draft.title.clear(),
             ActiveField::EvDate => self.event_draft.date_str.clear(),
             ActiveField::EvStart => self.event_draft.start_str.clear(),
@@ -1676,7 +1844,10 @@ impl CalendarView {
         );
         match self.active_field {
             ActiveField::None => {}
-            ActiveField::Search => self.search_query.push_str(&clean),
+            ActiveField::Search => {
+                self.search_query.push_str(&clean);
+                self.sync_search_selection();
+            }
             ActiveField::EvTitle => self.event_draft.title.push_str(&clean),
             ActiveField::EvDate => self.event_draft.date_str.push_str(&clean),
             ActiveField::EvStart => self.event_draft.start_str.push_str(&clean),
@@ -1695,6 +1866,7 @@ impl CalendarView {
             ActiveField::None => {}
             ActiveField::Search => {
                 self.search_query.pop();
+                self.sync_search_selection();
             }
             ActiveField::EvTitle => {
                 self.event_draft.title.pop();
@@ -1938,43 +2110,185 @@ impl Render for CalendarView {
         };
 
         let search_focused = self.active_field == ActiveField::Search;
-        let search_box = div()
-            .id("cal-search")
-            .w(px(s(168.0)))
-            .h(px(s(28.0)))
-            .px(px(s(8.0)))
-            .rounded(px(6.0))
-            .bg(rgb(bg_card))
-            .border_1()
-            .border_color(rgb(if search_focused { accent } else { border }))
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .cursor_text()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.active_field = ActiveField::Search;
-                    cx.notify();
-                }),
-            )
-            .child(
-                img(cal_icon_image(CalIcon::Search, s(13.0) as u32, muted))
-                    .w(px(s(13.0)))
-                    .h(px(s(13.0))),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .text_size(px(small_sz))
-                    .text_color(rgb(if self.search_query.is_empty() { muted } else { fg }))
-                    .child(if self.search_query.is_empty() {
-                        self.tr("Search events…").to_string()
-                    } else {
-                        self.search_query.clone()
+        let has_query = !self.search_query.is_empty();
+        let search_text = if !has_query {
+            if search_focused {
+                "|".to_string()
+            } else {
+                self.tr("Search events…").to_string()
+            }
+        } else if search_focused {
+            format!("{}|", self.search_query)
+        } else {
+            self.search_query.clone()
+        };
+        let mut search_wrap = div().relative().child(
+            div()
+                .id("cal-search")
+                .w(px(s(192.0)))
+                .h(px(s(28.0)))
+                .px(px(s(8.0)))
+                .rounded(px(6.0))
+                .bg(rgb(bg_card))
+                .border_1()
+                .border_color(rgb(if search_focused { accent } else { border }))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _w, cx| {
+                        this.active_field = ActiveField::Search;
+                        if !this.search_query.trim().is_empty() {
+                            this.search_dropdown_open = true;
+                        }
+                        cx.notify();
                     }),
+                )
+                .child(
+                    img(cal_icon_image(CalIcon::Search, s(13.0) as u32, muted))
+                        .w(px(s(13.0)))
+                        .h(px(s(13.0))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(small_sz))
+                        .text_color(rgb(if !has_query && !search_focused {
+                            muted
+                        } else {
+                            fg
+                        }))
+                        .child(search_text),
+                )
+                .when(has_query, |el| {
+                    el.child(
+                        div()
+                            .id("cal-search-clear")
+                            .w(px(s(16.0)))
+                            .h(px(s(16.0)))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(xs_sz))
+                            .text_color(rgb(muted))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.clear_search(cx);
+                                }),
+                            )
+                            .child("×"),
+                    )
+                }),
+        );
+
+        if self.search_dropdown_open
+            && !self.search_query.trim().is_empty()
+            && self.modal == ActiveModal::None
+        {
+            let hits = self.workspace.search_events(&self.search_query);
+            let mut list = div()
+                .w(px(s(280.0)))
+                .p(px(s(6.0)))
+                .rounded(px(7.0))
+                .bg(rgb(bg_card))
+                .border_1()
+                .border_color(rgb(border))
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            if hits.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(s(8.0)))
+                        .py(px(s(8.0)))
+                        .text_size(px(xs_sz))
+                        .text_color(rgb(muted))
+                        .child(self.tr("No matching events.").to_string()),
+                );
+            } else {
+                for (idx, ev) in hits.iter().take(8).enumerate() {
+                    let uid = ev.uid.clone();
+                    let col_rgb = self
+                        .workspace
+                        .calendar_by_id(&ev.calendar_id)
+                        .map_or(accent, |c| c.color_rgb);
+                    let when = if ev.all_day {
+                        format!("{} · {}", ev.start_date, self.tr("All-day"))
+                    } else {
+                        format!("{} · {}–{}", ev.start_date, ev.start_time, ev.end_time)
+                    };
+                    list = list.child(
+                        div()
+                            .id(("cal-search-hit", idx))
+                            .px(px(s(8.0)))
+                            .py(px(s(5.0)))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(s(7.0)))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.jump_to_event(&uid, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(s(8.0)))
+                                    .h(px(s(8.0)))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.0))
+                                    .bg(rgb(col_rgb)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_size(px(small_sz))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(fg))
+                                            .child(ev.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px((xs_sz * 0.92).round()))
+                                            .text_color(rgb(muted))
+                                            .child(when),
+                                    ),
+                            ),
+                    );
+                }
+            }
+            search_wrap = search_wrap.child(
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(s(32.0)))
+                        .right_0()
+                        .occlude()
+                        .child(list),
+                )
+                .with_priority(24),
             );
+        }
+        let search_box = search_wrap;
 
         let toolbar = div()
             .h(px(s(44.0)))
@@ -2473,7 +2787,17 @@ impl CalendarView {
                                 {
                                     c.visible = !c.visible;
                                 }
+                                if let Some(sel) = this.selected_event()
+                                    && this
+                                        .workspace
+                                        .calendar_by_id(&sel.calendar_id)
+                                        .is_some_and(|c| !c.visible)
+                                {
+                                    this.selected_event_uid =
+                                        this.workspace.first_visible_event_uid();
+                                }
                                 this.persist_if_writable();
+                                this.rebuild_menus();
                                 cx.notify();
                             }),
                         )
@@ -2591,7 +2915,10 @@ impl CalendarView {
         id_num: usize,
         ev: &CalendarEvent,
         occ_date: CivilDate,
+        slot: EventSlot,
         grid_slot: Rc<Cell<LayoutRect>>,
+        start_hour: u16,
+        end_hour: u16,
         hour_h: f32,
         bg_canvas: u32,
         fg: u32,
@@ -2605,9 +2932,9 @@ impl CalendarView {
         let start_m = ev
             .start_time
             .minutes_since_midnight()
-            .clamp(GRID_START_HOUR * 60, GRID_END_HOUR * 60);
-        let dur_m = ev.duration_minutes().clamp(15, 11 * 60);
-        let top_px = (f32::from(start_m - GRID_START_HOUR * 60) / 60.0) * hour_h + 1.0;
+            .clamp(start_hour * 60, end_hour * 60);
+        let dur_m = ev.duration_minutes().clamp(15, GRID_VISIBLE_HOURS * 60);
+        let top_px = (f32::from(start_m - start_hour * 60) / 60.0) * hour_h + 1.0;
         let h_px = ((f32::from(dur_m) / 60.0) * hour_h - 3.0).max(s(22.0));
         let color = self
             .workspace
@@ -2634,14 +2961,20 @@ impl CalendarView {
             format!("{} – {}", ev.start_time, ev.end_time)
         };
 
-        div()
+        let mut card = div()
             .id((id_prefix, id_num))
             .absolute()
-            .left(px(2.0))
-            .right(px(2.0))
             .top(px(top_px))
-            .h(px(h_px))
-            .rounded(px(5.0))
+            .h(px(h_px));
+        if slot.total_cols > 1 {
+            let frac_l = (slot.col as f32) / (slot.total_cols as f32);
+            let frac_w = 1.0 / (slot.total_cols as f32);
+            card = card.left(relative(frac_l)).w(relative(frac_w)).px(px(1.5));
+        } else {
+            card = card.left(px(2.0)).right(px(2.0));
+        }
+
+        card.rounded(px(5.0))
             .bg(rgb(fill))
             .when_else(
                 selected && !is_dragging,
@@ -2658,6 +2991,7 @@ impl CalendarView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev_mouse: &gpui::MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
                     let mx: f32 = ev_mouse.position.x.into();
                     let my: f32 = ev_mouse.position.y.into();
                     let grid = grid_slot.get();
@@ -2770,6 +3104,8 @@ impl CalendarView {
     fn render_timed_drag_ghost(
         &self,
         drag: &EventDragState,
+        start_hour: u16,
+        end_hour: u16,
         hour_h: f32,
         bg_canvas: u32,
         fg: u32,
@@ -2786,10 +3122,10 @@ impl CalendarView {
         let start_m = drag
             .target_start_time
             .minutes_since_midnight()
-            .clamp(GRID_START_HOUR * 60, GRID_END_HOUR * 60);
+            .clamp(start_hour * 60, end_hour * 60);
         let end_m = drag.target_end_time.minutes_since_midnight();
-        let dur_m = end_m.saturating_sub(start_m).clamp(15, 11 * 60);
-        let top_px = (f32::from(start_m - GRID_START_HOUR * 60) / 60.0) * hour_h + 1.0;
+        let dur_m = end_m.saturating_sub(start_m).clamp(15, GRID_VISIBLE_HOURS * 60);
+        let top_px = (f32::from(start_m - start_hour * 60) / 60.0) * hour_h + 1.0;
         let h_px = ((f32::from(dur_m) / 60.0) * hour_h - 3.0).max(s(22.0));
         let fill = lerp_rgb(bg_canvas, color, if dark { 0.36 } else { 0.24 });
 
@@ -2867,8 +3203,8 @@ impl CalendarView {
 
         let axis_w = s(46.0);
         let hour_h = s(40.0);
-        let start_hour: u16 = GRID_START_HOUR;
-        let end_hour: u16 = GRID_END_HOUR;
+        let start_hour: u16 = self.grid_start_hour();
+        let end_hour: u16 = self.grid_end_hour();
         let total_hours = (end_hour - start_hour + 1) as usize;
 
         // Day headers row
@@ -3123,20 +3459,36 @@ impl CalendarView {
                 .when(is_drop_col, |el| el.bg(rgb(drop_wash)))
                 .when(!is_drop_col && is_today, |el| el.bg(rgb(today_wash)));
 
-            // Hour lines
+            // Hour lines & double-click empty slot to create event
             for h_idx in 0..total_hours {
+                let slot_hour = (start_hour as usize + h_idx) as u8;
                 col = col.child(
                     div()
+                        .id(("wk-slot", (i as usize) * 24 + h_idx))
                         .absolute()
                         .left_0()
                         .right_0()
                         .top(px((h_idx as f32) * hour_h))
-                        .h(px(1.0))
-                        .bg(rgb(hairline)),
+                        .h(px(hour_h))
+                        .border_t_1()
+                        .border_color(rgb(hairline))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev_mouse: &gpui::MouseDownEvent, _w, cx| {
+                                this.active_field = ActiveField::None;
+                                this.search_dropdown_open = false;
+                                this.context_menu = None;
+                                if ev_mouse.click_count >= 2 {
+                                    this.open_new_event_modal_at(d, slot_hour, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }),
+                        ),
                 );
             }
 
-            // Events on day `d`
+            // Events on day `d` with side-by-side overlap packing
             let day_events: Vec<_> = occs
                 .iter()
                 .filter(|o| o.occurrence_date == d)
@@ -3145,6 +3497,14 @@ impl CalendarView {
                     (!ev.all_day).then_some(ev)
                 })
                 .collect();
+            let intervals: Vec<(u16, u16)> = day_events
+                .iter()
+                .map(|ev| {
+                    let sm = ev.start_time.minutes_since_midnight();
+                    (sm, sm.saturating_add(ev.duration_minutes()))
+                })
+                .collect();
+            let slots = layout_overlapping_events(&intervals);
 
             for (ev_idx, ev) in day_events.iter().enumerate() {
                 col = col.child(self.render_timed_event_card(
@@ -3152,7 +3512,10 @@ impl CalendarView {
                     (i as usize) * 100 + ev_idx,
                     ev,
                     d,
+                    slots[ev_idx],
                     self.week_grid_rect.clone(),
+                    start_hour,
+                    end_hour,
                     hour_h,
                     bg_canvas,
                     fg,
@@ -3170,8 +3533,9 @@ impl CalendarView {
                 && matches!(dr.kind, DragKind::MoveTimed | DragKind::ResizeEnd)
                 && !dr.over_mini_cal
                 && dr.target_date == d
-                && let Some(ghost) =
-                    self.render_timed_drag_ghost(dr, hour_h, bg_canvas, fg, accent, dark, xs_sz, &s)
+                && let Some(ghost) = self.render_timed_drag_ghost(
+                    dr, start_hour, end_hour, hour_h, bg_canvas, fg, accent, dark, xs_sz, &s,
+                )
             {
                 col = col.child(ghost);
             }
@@ -3214,10 +3578,22 @@ impl CalendarView {
             .child(all_day_row)
             .child(
                 div()
+                    .id("wk-grid-scroll")
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_hidden()
                     .flex()
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
+                        let dy = match ev.delta {
+                            ScrollDelta::Lines(p) => p.y,
+                            ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
+                        };
+                        if dy > 0.05 {
+                            this.scroll_grid_by(-1, cx);
+                        } else if dy < -0.05 {
+                            this.scroll_grid_by(1, cx);
+                        }
+                    }))
                     .child(time_axis)
                     .child(cols),
             )
@@ -3246,8 +3622,8 @@ impl CalendarView {
 
         let axis_w = s(52.0);
         let hour_h = s(40.0);
-        let start_hour: u16 = GRID_START_HOUR;
-        let end_hour: u16 = GRID_END_HOUR;
+        let start_hour: u16 = self.grid_start_hour();
+        let end_hour: u16 = self.grid_end_hour();
         let total_hours = (end_hour - start_hour + 1) as usize;
         let grid_h = hour_h * (total_hours as f32);
 
@@ -3388,14 +3764,30 @@ impl CalendarView {
             .child(bounds_tracker(self.day_grid_rect.clone()));
 
         for h_idx in 0..total_hours {
+            let slot_hour = (start_hour as usize + h_idx) as u8;
             col = col.child(
                 div()
+                    .id(("day-slot", h_idx))
                     .absolute()
                     .left_0()
                     .right_0()
                     .top(px((h_idx as f32) * hour_h))
-                    .h(px(1.0))
-                    .bg(rgb(hairline)),
+                    .h(px(hour_h))
+                    .border_t_1()
+                    .border_color(rgb(hairline))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev_mouse: &gpui::MouseDownEvent, _w, cx| {
+                            this.active_field = ActiveField::None;
+                            this.search_dropdown_open = false;
+                            this.context_menu = None;
+                            if ev_mouse.click_count >= 2 {
+                                this.open_new_event_modal_at(d, slot_hour, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }),
+                    ),
             );
         }
 
@@ -3406,13 +3798,24 @@ impl CalendarView {
                 (!ev.all_day).then_some(ev)
             })
             .collect();
+        let intervals: Vec<(u16, u16)> = day_events
+            .iter()
+            .map(|ev| {
+                let sm = ev.start_time.minutes_since_midnight();
+                (sm, sm.saturating_add(ev.duration_minutes()))
+            })
+            .collect();
+        let slots = layout_overlapping_events(&intervals);
         for (idx, ev) in day_events.iter().enumerate() {
             col = col.child(self.render_timed_event_card(
                 "day-ev",
                 idx,
                 ev,
                 d,
+                slots[idx],
                 self.day_grid_rect.clone(),
+                start_hour,
+                end_hour,
                 hour_h,
                 bg_canvas,
                 fg,
@@ -3429,8 +3832,9 @@ impl CalendarView {
             && matches!(dr.kind, DragKind::MoveTimed | DragKind::ResizeEnd)
             && !dr.over_mini_cal
             && dr.target_date == d
-            && let Some(ghost) =
-                self.render_timed_drag_ghost(dr, hour_h, bg_canvas, fg, accent, dark, xs_sz, &s)
+            && let Some(ghost) = self.render_timed_drag_ghost(
+                dr, start_hour, end_hour, hour_h, bg_canvas, fg, accent, dark, xs_sz, &s,
+            )
         {
             col = col.child(ghost);
         }
@@ -3479,10 +3883,22 @@ impl CalendarView {
             .child(all_day_row)
             .child(
                 div()
+                    .id("day-grid-scroll")
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_hidden()
                     .flex()
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
+                        let dy = match ev.delta {
+                            ScrollDelta::Lines(p) => p.y,
+                            ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
+                        };
+                        if dy > 0.05 {
+                            this.scroll_grid_by(-1, cx);
+                        } else if dy < -0.05 {
+                            this.scroll_grid_by(1, cx);
+                        }
+                    }))
                     .child(time_axis)
                     .child(col),
             )
@@ -3567,9 +3983,15 @@ impl CalendarView {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, _w, cx| {
+                        cx.listener(move |this, ev_mouse: &gpui::MouseDownEvent, _w, cx| {
                             this.focus_date = d;
-                            cx.notify();
+                            this.active_field = ActiveField::None;
+                            this.search_dropdown_open = false;
+                            if ev_mouse.click_count >= 2 {
+                                this.open_new_event_modal_at(d, 14, cx);
+                            } else {
+                                cx.notify();
+                            }
                         }),
                     )
                     .child(
@@ -4736,7 +5158,176 @@ impl CalendarView {
                     _ => {}
                 }
 
+                // Calendar Source, Repeat, and Alert chip selectors
+                let writable_cals: Vec<(String, String, u32)> = self
+                    .workspace
+                    .calendars
+                    .iter()
+                    .filter(|c| !c.read_only)
+                    .map(|c| (c.id.clone(), c.name.clone(), c.color_rgb))
+                    .collect();
+                let mut cal_row = div().flex().flex_wrap().gap(px(4.0));
+                for (idx, (cid, cname, ccol)) in writable_cals.into_iter().enumerate() {
+                    let active = self.event_draft.calendar_id == cid;
+                    let pill_bg = if active {
+                        soft_tint_rgb(ccol, bg_card, dark)
+                    } else {
+                        bg_card
+                    };
+                    cal_row = cal_row.child(
+                        div()
+                            .id(("ev-cal-pick", idx))
+                            .h(px(s(24.0)))
+                            .px(px(s(8.0)))
+                            .rounded(px(5.0))
+                            .bg(rgb(pill_bg))
+                            .border_1()
+                            .border_color(rgb(if active { ccol } else { border }))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    this.event_draft.calendar_id = cid.clone();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(rgb(ccol)))
+                            .child(
+                                div()
+                                    .text_size(px(xs_sz))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(fg))
+                                    .child(cname),
+                            ),
+                    );
+                }
+
+                let repeat_opts: [(Option<Frequency>, &str); 5] = [
+                    (None, "No Repeat"),
+                    (Some(Frequency::Daily), "Daily"),
+                    (Some(Frequency::Weekly), "Weekly"),
+                    (Some(Frequency::Monthly), "Monthly"),
+                    (Some(Frequency::Yearly), "Yearly"),
+                ];
+                let mut rep_row = div().flex().flex_wrap().gap(px(4.0));
+                for (idx, (freq, key)) in repeat_opts.into_iter().enumerate() {
+                    let active = self.event_draft.repeat == freq;
+                    rep_row = rep_row.child(
+                        div()
+                            .id(("ev-rep-pick", idx))
+                            .h(px(s(22.0)))
+                            .px(px(s(7.0)))
+                            .rounded(px(4.0))
+                            .bg(rgb(if active { accent } else { bg_card }))
+                            .border_1()
+                            .border_color(rgb(if active { accent } else { border }))
+                            .flex()
+                            .items_center()
+                            .text_size(px((xs_sz * 0.94).round()))
+                            .text_color(rgb(if active { 0xFFFFFF } else { fg }))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    this.event_draft.repeat = freq;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(self.tr(key).to_string()),
+                    );
+                }
+
+                let alert_opts: [(Option<u32>, String); 5] = [
+                    (None, self.tr("None").to_string()),
+                    (Some(5), "5m".to_string()),
+                    (Some(15), "15m".to_string()),
+                    (Some(30), "30m".to_string()),
+                    (Some(60), "1h".to_string()),
+                ];
+                let mut alert_row = div().flex().flex_wrap().gap(px(4.0));
+                for (idx, (mins, lbl)) in alert_opts.into_iter().enumerate() {
+                    let active = self.event_draft.alert_minutes == mins;
+                    alert_row = alert_row.child(
+                        div()
+                            .id(("ev-alert-pick", idx))
+                            .h(px(s(22.0)))
+                            .px(px(s(7.0)))
+                            .rounded(px(4.0))
+                            .bg(rgb(if active { accent } else { bg_card }))
+                            .border_1()
+                            .border_color(rgb(if active { accent } else { border }))
+                            .flex()
+                            .items_center()
+                            .text_size(px((xs_sz * 0.94).round()))
+                            .text_color(rgb(if active { 0xFFFFFF } else { fg }))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    this.event_draft.alert_minutes = mins;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lbl),
+                    );
+                }
+
                 modal_box
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(xs_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(muted))
+                                    .child(self.tr("Calendar Source").to_string()),
+                            )
+                            .child(cal_row),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(s(10.0)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(xs_sz))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(muted))
+                                            .child(self.tr("Repeat").to_string()),
+                                    )
+                                    .child(rep_row),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(xs_sz))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(muted))
+                                            .child(self.tr("Alert").to_string()),
+                                    )
+                                    .child(alert_row),
+                            ),
+                    )
                     .child(input_row(
                         "ev-in-loc",
                         self.tr("Location").to_string(),
@@ -5621,6 +6212,229 @@ mod tests {
         let reloaded = store.load_workspace().unwrap();
         assert!(reloaded.event_by_uid("ev-late-test").is_none());
         assert!(reloaded.event_by_uid("ev-readonly").is_some());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn full_feature_matrix_search_navigation_repeat_alert_visibility_and_scroll() {
+        let tmp =
+            std::env::temp_dir().join(format!("renku_cal_full_matrix_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = CalendarStore::new(tmp.clone());
+        let mut ws = CalendarWorkspace::new_default();
+        let today = CivilDate::new(2026, 12, 29).unwrap();
+        let future = CivilDate::new(2027, 2, 14).unwrap();
+
+        let mut ev1 = CalendarEvent::new(
+            "cal-personal",
+            "Morning Standup",
+            today,
+            CivilTime { hour: 9, minute: 0 },
+            today,
+            CivilTime { hour: 10, minute: 0 },
+        )
+        .unwrap();
+        ev1.uid = "ev-standup".to_string();
+        ws.events.push(ev1);
+
+        // Overlapping event on same day
+        let mut ev2 = CalendarEvent::new(
+            "cal-renkuos",
+            "Kernel Sync",
+            today,
+            CivilTime { hour: 9, minute: 30 },
+            today,
+            CivilTime { hour: 10, minute: 30 },
+        )
+        .unwrap();
+        ev2.uid = "ev-overlap".to_string();
+        ws.events.push(ev2);
+
+        // Future-month late-evening event to test cross-date search + auto grid scroll
+        let mut ev3 = CalendarEvent::new(
+            "cal-renkuos",
+            "Valentine Evening Gala",
+            future,
+            CivilTime { hour: 21, minute: 0 },
+            future,
+            CivilTime { hour: 22, minute: 30 },
+        )
+        .unwrap();
+        ev3.uid = "ev-gala".to_string();
+        ws.events.push(ev3);
+        store.save_workspace(&ws).unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let data_dir = tmp.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1080.0), px(660.0)), cx);
+            let cfg = CalendarLaunchConfig {
+                data_dir: Some(data_dir),
+                e2e_actions_path: None,
+                initial_date: Some(today),
+                initial_view: CalendarViewMode::Week,
+                demo_mode: false,
+            };
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| CalendarView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                draw(cx);
+
+                // 1. Search across future months + Enter jump + auto-scroll to 21:00
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.dispatch_cmd(CalCmd::FocusSearch, cx);
+                    view.insert_into_active_field("Valentine");
+                    assert!(view.search_dropdown_open);
+                    assert_eq!(view.workspace.search_events(&view.search_query).len(), 1);
+                });
+                draw(cx);
+                // Pressing Alt+A while typing in Search must NOT open AddAccount modal
+                dispatch(
+                    cx,
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers {
+                                alt: true,
+                                ..Default::default()
+                            },
+                            key: "a".to_string(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                );
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.modal, ActiveModal::None);
+                });
+                // Pressing Enter jumps focus_date to 2027-02-14, selects ev-gala, and scrolls grid
+                dispatch(cx, key_down("enter"));
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(view.focus_date, future);
+                    assert_eq!(view.selected_event_uid.as_deref(), Some("ev-gala"));
+                    assert!(view.grid_start_hour() >= 11);
+                    assert!(!view.search_dropdown_open);
+                    view.clear_search(cx);
+                    assert!(view.search_query.is_empty());
+                });
+                draw(cx);
+
+                // 2. Views (Day / Week / Month / Year) + Prev / Next / Today
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.dispatch_cmd(CalCmd::GoToday, cx);
+                    assert_eq!(view.focus_date, today);
+                    view.dispatch_cmd(CalCmd::ViewDay, cx);
+                    assert_eq!(view.view_mode, CalendarViewMode::Day);
+                    view.dispatch_cmd(CalCmd::GoNext, cx);
+                    assert_eq!(view.focus_date, today.add_days(1));
+                    view.dispatch_cmd(CalCmd::GoPrev, cx);
+                    assert_eq!(view.focus_date, today);
+                    view.dispatch_cmd(CalCmd::ViewMonth, cx);
+                    assert_eq!(view.view_mode, CalendarViewMode::Month);
+                    view.dispatch_cmd(CalCmd::ViewYear, cx);
+                    assert_eq!(view.view_mode, CalendarViewMode::Year);
+                    view.dispatch_cmd(CalCmd::ViewWeek, cx);
+                });
+                draw(cx);
+
+                // 3. Copy Title & Copy Details + Sync feedback when local-only
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.selected_event_uid = Some("ev-standup".to_string());
+                    view.dispatch_cmd(CalCmd::CopyTitle, cx);
+                    assert_eq!(
+                        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                        Some("Morning Standup")
+                    );
+                    view.dispatch_cmd(CalCmd::CopyDetails, cx);
+                    assert!(
+                        cx.read_from_clipboard()
+                            .and_then(|c| c.text())
+                            .unwrap_or_default()
+                            .contains("Morning Standup")
+                    );
+                    view.dispatch_cmd(CalCmd::SyncAll, cx);
+                    assert!(view.toast_msg.is_some());
+                });
+
+                // 4. Create event with custom Calendar Source, Repeat=Weekly, Alert=30m
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.open_new_event_modal_at(today, 11, cx);
+                    assert_eq!(view.event_draft.start_str, "11:00");
+                    assert_eq!(view.event_draft.end_str, "12:00");
+                    view.event_draft.title = "Weekly Architecture".to_string();
+                    view.event_draft.calendar_id = "cal-renkuos".to_string();
+                    view.event_draft.repeat = Some(Frequency::Weekly);
+                    view.event_draft.alert_minutes = Some(30);
+                    view.commit_event_draft(cx);
+                    let created = view
+                        .workspace
+                        .events
+                        .iter()
+                        .find(|e| e.title == "Weekly Architecture")
+                        .expect("created recurring event");
+                    assert_eq!(created.calendar_id, "cal-renkuos");
+                    assert_eq!(created.rrule.as_ref().map(|r| r.freq), Some(Frequency::Weekly));
+                    assert_eq!(created.alert_minutes, Some(30));
+                });
+
+                // 5. Hiding cal-renkuos clears Inspector selection off hidden calendar
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.run_e2e_action(
+                        E2eAction::Cmd("toggle-calendar cal-renkuos".to_string()),
+                        cx,
+                    );
+                    let sel = view.selected_event().expect("should fall back to visible event");
+                    assert_eq!(sel.calendar_id, "cal-personal");
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "full feature matrix test must finish");
+        let reloaded = store.load_workspace().unwrap();
+        let persisted = reloaded
+            .events
+            .iter()
+            .find(|e| e.title == "Weekly Architecture")
+            .expect("recurring event persisted to ICS");
+        assert_eq!(persisted.alert_minutes, Some(30));
+        assert_eq!(
+            persisted.rrule.as_ref().map(|r| r.freq),
+            Some(Frequency::Weekly)
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

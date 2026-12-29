@@ -131,6 +131,8 @@ This calendar is read-only.	Calendar		Ce calendrier est en lecture seule.
 Delete Event?	Calendar		Supprimer l'événement ?
 Are you sure you want to delete "{title}"? This action cannot be undone.	Calendar		Voulez-vous vraiment supprimer « {title} » ? Cette action est irréversible.
 Event deleted.	Calendar		Événement supprimé.
+No matching events.	Calendar		Aucun événement correspondant.
+No remote accounts configured.	Calendar		Aucun compte distant configuré.
 January	Calendar		Janvier
 February	Calendar		Février
 March	Calendar		Mars

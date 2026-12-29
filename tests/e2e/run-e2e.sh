@@ -334,6 +334,75 @@ EOF
   ! echo "$AFTER_JSON" | grep -q '"Updated Review Title"'
 }
 
+case_calendar_search_views_repeat_and_visibility() {
+  local FULL_DIR="$WORK/full_features_data"
+  rm -rf "$FULL_DIR" && mkdir -p "$FULL_DIR"
+  chmod 0700 "$FULL_DIR"
+
+  /boot/system/bin/renku-calendar add --data-dir "$FULL_DIR" \
+    --title "December Kickoff" --date 2026-12-29 --start 09:00 --end 10:00
+  /boot/system/bin/renku-calendar add --data-dir "$FULL_DIR" \
+    --title "Valentine Evening Gala" --date 2027-02-14 --start 21:00 --end 22:00
+
+  local ACTIONS="$WORK/markers/cal_full.actions"
+  rm -f "$WORK/markers"/m_full_*.txt
+  cat > "$ACTIONS" <<EOF
+sleep 1200
+cmd search Valentine
+sleep 400
+marker $WORK/markers/m_full_search.txt
+sleep 900
+cmd search-jump
+sleep 300
+marker $WORK/markers/m_full_jumped.txt
+cmd clear-search
+cmd today
+cmd day
+sleep 200
+marker $WORK/markers/m_full_day.txt
+cmd month
+sleep 200
+cmd year
+sleep 200
+cmd week
+cmd new
+sleep 300
+type Weekly Standup
+cmd set-repeat weekly
+cmd set-alert 30
+sleep 200
+key enter
+sleep 400
+marker $WORK/markers/m_full_created.txt
+sleep 300
+cmd quit
+EOF
+
+  /boot/system/apps/Calendar --data-dir "$FULL_DIR" --date 2026-12-29 --view week --light --locale en \
+    --e2e-actions "$ACTIONS" < /dev/null > /tmp/cal_full.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Calendar" 15
+
+  wait_marker "$WORK/markers/m_full_search.txt" 20
+  grep -q "search_hits=1" "$WORK/markers/m_full_search.txt"
+  e2e_screenshot calendar_search_results
+
+  wait_marker "$WORK/markers/m_full_jumped.txt" 20
+  grep -q "focus=2027-02-14" "$WORK/markers/m_full_jumped.txt"
+  grep -q "selected=2027-02-14 21:00..22:00" "$WORK/markers/m_full_jumped.txt"
+
+  wait_marker "$WORK/markers/m_full_day.txt" 20
+  grep -q "view=day" "$WORK/markers/m_full_day.txt"
+
+  wait_marker "$WORK/markers/m_full_created.txt" 20
+  grep -q "events=3" "$WORK/markers/m_full_created.txt"
+  wait "$PID" 2>/dev/null || true
+
+  # Verify recurring event + 30m VALARM persisted to RFC 5545 .ics
+  grep -q "RRULE:FREQ=WEEKLY" "$FULL_DIR"/calendars/*.ics
+  grep -q "TRIGGER:-PT30M" "$FULL_DIR"/calendars/*.ics
+}
+
 case_tasks_gui_light_dark_and_quick_add() {
   # 1. Tasks Demo Light EN (matching approved BeOS mockup)
   /boot/system/apps/Tasks --demo --date 2026-12-29 --light --locale en \
@@ -389,4 +458,5 @@ e2e_run "Calendar GUI Week (Light EN & Dark FR) & Month screenshots" case_calend
 e2e_run "Calendar interactive Add Account modal & New Event ICS persistence" case_calendar_interactive_accounts_and_new_event
 e2e_run "Calendar drag-and-drop move & resize ICS persistence" case_calendar_drag_move_and_resize_persistence
 e2e_run "Calendar Edit Event & Delete Event confirmation warning + ICS persistence" case_calendar_edit_and_delete_with_confirmation
+e2e_run "Calendar global Search jump, Day/Month/Year views, Repeat & Alert persistence" case_calendar_search_views_repeat_and_visibility
 e2e_run "Tasks GUI Today (Light EN & Dark FR) & interactive Quick-Add persistence" case_tasks_gui_light_dark_and_quick_add

@@ -15,11 +15,95 @@ pub const SNAP_MINUTES: u16 = 15;
 /// Minimum event duration in minutes when resizing.
 pub const MIN_EVENT_DURATION_MINUTES: u16 = 15;
 
-/// First hour shown in the Day / Week timed grid (`08:00`).
+/// Default first hour shown in the Day / Week timed grid (`08:00`).
 pub const GRID_START_HOUR: u16 = 8;
 
-/// Last labelled hour row in the Day / Week timed grid (`18:00`, bottom edge = `19:00`).
+/// Default last labelled hour row in the Day / Week timed grid (`18:00`, bottom edge = `19:00`).
 pub const GRID_END_HOUR: u16 = 18;
+
+/// Number of hourly rows displayed in the Day / Week timed grid (`08:00..18:59` = 11 hours).
+pub const GRID_VISIBLE_HOURS: u16 = 11;
+
+/// Column assignment for side-by-side layout of overlapping timed events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventSlot {
+    pub col: usize,
+    pub total_cols: usize,
+}
+
+/// Assigns non-overlapping side-by-side columns to timed events on the same day.
+/// Each `(start_min, end_min)` interval receives `(col, total_cols)` for its connected overlap cluster.
+pub fn layout_overlapping_events(intervals: &[(u16, u16)]) -> Vec<EventSlot> {
+    let n = intervals.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (intervals[i].0, intervals[i].1));
+
+    let mut cols = vec![0usize; n];
+    let mut total_cols = vec![1usize; n];
+
+    let mut cluster: Vec<usize> = Vec::new();
+    let mut col_ends: Vec<u16> = Vec::new();
+    let mut cluster_max_end: u16 = 0;
+
+    let flush_cluster = |cluster: &mut Vec<usize>,
+                         col_ends: &mut Vec<u16>,
+                         total_cols: &mut [usize]| {
+        let width = col_ends.len().max(1);
+        for &idx in cluster.iter() {
+            total_cols[idx] = width;
+        }
+        cluster.clear();
+        col_ends.clear();
+    };
+
+    for &idx in &order {
+        let (s, raw_e) = intervals[idx];
+        let e = raw_e.max(s.saturating_add(MIN_EVENT_DURATION_MINUTES));
+        if !cluster.is_empty() && s >= cluster_max_end {
+            flush_cluster(&mut cluster, &mut col_ends, &mut total_cols);
+        }
+        let assigned = if let Some(c) = col_ends.iter().position(|&end_m| end_m <= s) {
+            col_ends[c] = e;
+            c
+        } else {
+            col_ends.push(e);
+            col_ends.len() - 1
+        };
+        cols[idx] = assigned;
+        cluster.push(idx);
+        cluster_max_end = cluster_max_end.max(e);
+    }
+    if !cluster.is_empty() {
+        flush_cluster(&mut cluster, &mut col_ends, &mut total_cols);
+    }
+
+    (0..n)
+        .map(|i| EventSlot {
+            col: cols[i],
+            total_cols: total_cols[i],
+        })
+        .collect()
+}
+
+/// Computes the top visible hour (`0..=24-visible_hours`) so `event_start_hour` is visible
+/// without jarring jumps when it is already inside the viewport.
+pub fn scroll_hour_for_time(cur_scroll_hour: u16, event_start_hour: u16, visible_hours: u16) -> u16 {
+    let vis = visible_hours.clamp(1, 24);
+    let max_scroll = 24u16.saturating_sub(vis);
+    let cur = cur_scroll_hour.min(max_scroll);
+    if event_start_hour < cur {
+        event_start_hour.min(max_scroll)
+    } else if event_start_hour >= cur.saturating_add(vis) {
+        event_start_hour
+            .saturating_sub(vis.saturating_sub(1))
+            .min(max_scroll)
+    } else {
+        cur
+    }
+}
 
 /// Window-relative logical rectangle captured during GPUI `canvas` prepaint.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -296,5 +380,28 @@ mod tests {
         assert_eq!(grid_42_cell_for_point(month_rect, 250.0, 150.0), Some(0));
         assert_eq!(grid_42_cell_for_point(month_rect, 850.0, 650.0), Some(41));
         assert_eq!(grid_42_cell_for_point(month_rect, 199.0, 150.0), None);
+    }
+
+    #[test]
+    fn layout_overlapping_events_assigns_side_by_side_columns() {
+        // Event 0: 09:00..10:30, Event 1: 10:00..11:00 (overlaps 0), Event 2: 14:00..15:00 (solo)
+        let slots = layout_overlapping_events(&[
+            (9 * 60, 10 * 60 + 30),
+            (10 * 60, 11 * 60),
+            (14 * 60, 15 * 60),
+        ]);
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[0], EventSlot { col: 0, total_cols: 2 });
+        assert_eq!(slots[1], EventSlot { col: 1, total_cols: 2 });
+        assert_eq!(slots[2], EventSlot { col: 0, total_cols: 1 });
+    }
+
+    #[test]
+    fn scroll_hour_for_time_keeps_visible_hours_and_scrolls_for_early_or_late_events() {
+        // Visible 08:00..18:59 (11 hours)
+        assert_eq!(scroll_hour_for_time(8, 10, 11), 8);
+        assert_eq!(scroll_hour_for_time(8, 6, 11), 6);
+        assert_eq!(scroll_hour_for_time(8, 21, 11), 11);
+        assert_eq!(scroll_hour_for_time(8, 23, 11), 13);
     }
 }

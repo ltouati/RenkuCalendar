@@ -131,6 +131,8 @@ This calendar is read-only.	Calendar		This calendar is read-only.
 Delete Event?	Calendar		Delete Event?
 Are you sure you want to delete "{title}"? This action cannot be undone.	Calendar		Are you sure you want to delete "{title}"? This action cannot be undone.
 Event deleted.	Calendar		Event deleted.
+No matching events.	Calendar		No matching events.
+No remote accounts configured.	Calendar		No remote accounts configured.
 January	Calendar		January
 February	Calendar		February
 March	Calendar		March

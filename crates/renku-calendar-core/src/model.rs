@@ -620,6 +620,50 @@ impl CalendarWorkspace {
         self.tasks.iter_mut().find(|t| t.uid == uid)
     }
 
+    /// Returns the UID of the first event belonging to a currently visible calendar.
+    pub fn first_visible_event_uid(&self) -> Option<String> {
+        self.events
+            .iter()
+            .find(|ev| {
+                self.calendar_by_id(&ev.calendar_id)
+                    .is_none_or(|c| c.visible)
+            })
+            .map(|ev| ev.uid.clone())
+    }
+
+    /// Searches all events across all dates on currently visible calendars
+    /// (case-insensitive substring match against title, location, and notes),
+    /// ordered chronologically by `(start_date, !all_day, start_time, title)`.
+    pub fn search_events(&self, query: &str) -> Vec<&CalendarEvent> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut matches: Vec<&CalendarEvent> = self
+            .events
+            .iter()
+            .filter(|ev| {
+                let visible = self
+                    .calendar_by_id(&ev.calendar_id)
+                    .is_none_or(|c| c.visible);
+                if !visible {
+                    return false;
+                }
+                ev.title.to_ascii_lowercase().contains(&q)
+                    || ev.location.to_ascii_lowercase().contains(&q)
+                    || ev.notes.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+        matches.sort_by(|a, b| {
+            a.start_date
+                .cmp(&b.start_date)
+                .then_with(|| (!a.all_day).cmp(&(!b.all_day)))
+                .then_with(|| a.start_time.cmp(&b.start_time))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        matches
+    }
+
     /// Expands all visible events (including recurring `RRULE` occurrences) into `[start, end]`.
     pub fn occurrences_in_range(
         &self,
@@ -1332,5 +1376,39 @@ mod tests {
             ws.resize_event_end("demo-ev-freeze", CivilTime { hour: 14, minute: 0 }),
             Err(EventEditError::InvalidRange)
         );
+    }
+
+    #[test]
+    fn search_events_finds_across_all_dates_respects_visibility_and_sorts_chronologically() {
+        let today = CivilDate::new(2026, 12, 29).unwrap();
+        let mut ws = CalendarWorkspace::build_demo_workspace(today);
+        // Add an event in a different month (Feb 2027)
+        let feb = CivilDate::new(2027, 2, 14).unwrap();
+        let mut future = CalendarEvent::new(
+            "cal-renkuos",
+            "RenkuOS Valentine Release",
+            feb,
+            CivilTime { hour: 10, minute: 0 },
+            feb,
+            CivilTime { hour: 11, minute: 0 },
+        )
+        .unwrap();
+        future.uid = "ev-feb".to_string();
+        ws.events.push(future);
+
+        // Search finds events across both Dec 2026 and Feb 2027 in chronological order
+        let hits = ws.search_events("renkuos");
+        assert!(hits.len() >= 2);
+        assert_eq!(hits.last().unwrap().uid, "ev-feb");
+
+        // Hiding cal-renkuos excludes those events from search & first_visible_event_uid
+        ws.calendars
+            .iter_mut()
+            .find(|c| c.id == "cal-renkuos")
+            .unwrap()
+            .visible = false;
+        assert!(ws.search_events("Valentine").is_empty());
+        let first_vis = ws.first_visible_event_uid().unwrap();
+        assert_ne!(ws.event_by_uid(&first_vis).unwrap().calendar_id, "cal-renkuos");
     }
 }
