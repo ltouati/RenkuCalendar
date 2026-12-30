@@ -61,6 +61,11 @@ OAuth Client Secret (optional)	Calendar		Secreto de cliente OAuth (opcional)
 Sign in with Google	Calendar		Iniciar sesión con Google
 Signing in with Google…	Calendar		Iniciando sesión con Google…
 Google Client ID is required for browser sign-in.	Calendar		Se requiere un ID de cliente de Google para iniciar sesión en el navegador.
+OAuth Client ID	Calendar		ID de cliente OAuth
+OAuth Client Secret	Calendar		Secreto de cliente OAuth
+Opens your browser to sign in securely with Google (OAuth 2.0).	Calendar		Abre tu navegador para iniciar sesión de forma segura con Google (OAuth 2.0).
+App-Specific Password	Calendar		Contraseña específica de app
+Generate an app-specific password at account.apple.com.	Calendar		Genera una contraseña específica de app en account.apple.com.
 Credentials are stored privately on this computer.	Calendar		Las credenciales se guardan de forma privada en este equipo.
 Also sync Tasks (VTODO) with Tasks app	Calendar		Sincronizar también tareas (VTODO) con Tareas
 Connect Account	Calendar		Conectar cuenta

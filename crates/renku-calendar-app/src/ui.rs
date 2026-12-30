@@ -824,7 +824,11 @@ impl CalendarView {
                 self.account_draft.oauth_client_id = cfg.client_id;
                 self.account_draft.oauth_client_secret = cfg.client_secret;
             }
-            self.active_field = ActiveField::AccClientId;
+            self.active_field = if self.account_draft.oauth_client_id.is_empty() {
+                ActiveField::AccClientId
+            } else {
+                ActiveField::AccName
+            };
         } else if provider == AccountProvider::AppleIcloud {
             if let Ok(Some(ic)) = load_icloud_credentials(&icloud_config_path_in_dir(self.store.root())) {
                 self.account_draft.username = ic.apple_id;
@@ -844,35 +848,24 @@ impl CalendarView {
         if self.demo_mode || self.google_auth_in_progress {
             return;
         }
-        let mut cfg = GoogleOAuthConfig::load_from_env_or_dir(self.store.root())
-            .unwrap_or_else(|| GoogleOAuthConfig::new("", ""));
-        if !self.account_draft.oauth_client_id.trim().is_empty() {
-            cfg.client_id = self.account_draft.oauth_client_id.trim().to_string();
-        }
-        if !self.account_draft.oauth_client_secret.is_empty() {
-            cfg.client_secret = self.account_draft.oauth_client_secret.clone();
-        }
-        if cfg.client_id.trim().is_empty() {
+        let client_id = self.account_draft.oauth_client_id.trim().to_string();
+        if client_id.is_empty() {
             let msg = self
                 .tr("Google Client ID is required for browser sign-in.")
                 .to_string();
             self.show_toast(msg);
+            self.active_field = ActiveField::AccClientId;
             cx.notify();
             return;
         }
-        let server_url = if self.account_draft.server_url.trim().is_empty() {
-            AccountProvider::GoogleCalendar
-                .default_server_url()
-                .to_string()
-        } else {
-            self.account_draft.server_url.trim().to_string()
-        };
-        if let Err(err) = ParsedUrl::parse(&server_url) {
-            self.show_toast(err);
-            cx.notify();
-            return;
-        }
-        cfg = cfg.with_api_base(server_url.clone());
+        let server_url = AccountProvider::GoogleCalendar
+            .default_server_url()
+            .to_string();
+        let cfg = GoogleOAuthConfig::new(
+            client_id.clone(),
+            self.account_draft.oauth_client_secret.expose(),
+        )
+        .with_api_base(server_url.clone());
 
         self.google_auth_in_progress = true;
         let waiting_msg = self.tr("Signing in with Google…").to_string();
@@ -885,18 +878,35 @@ impl CalendarView {
         } else {
             self.account_draft.display_name.trim().to_string()
         };
-        let username = self.account_draft.username.trim().to_string();
-        let sync_tasks = self.account_draft.sync_tasks;
         let client_id = cfg.client_id.clone();
 
         cx.spawn(async move |this, cx| {
             let tok_path = tokens_path_in_dir(&root);
+            let root_for_cfg = root.clone();
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let _ = cfg.save_to_dir(&root_for_cfg);
                     run_async(async move {
                         let http = google_calendar::build_http_client()?;
-                        google_calendar::authenticate_loopback(&http, &cfg, &tok_path).await
+                        let tokens =
+                            google_calendar::authenticate_loopback(&http, &cfg, &tok_path).await?;
+                        // Auto-detect primary Gmail address from calendarList when available.
+                        let detected_email =
+                            if let Ok(mut client) = google_calendar::GoogleCalendarClient::new(
+                                cfg.clone(),
+                                tokens.clone(),
+                                Some(tok_path),
+                            ) && let Ok(cals) = client.list_calendars().await
+                            {
+                                cals.into_iter()
+                                    .find(|c| c.primary && c.id.contains('@'))
+                                    .map(|c| c.id)
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                        Ok((tokens, detected_email))
                     })
                 })
                 .await;
@@ -904,7 +914,7 @@ impl CalendarView {
             let _ = this.update(cx, |v, cx| {
                 v.google_auth_in_progress = false;
                 match res {
-                    Ok(tokens) => {
+                    Ok((tokens, detected_email)) => {
                         let Ok(uuid) = random_uuid_v4() else {
                             return;
                         };
@@ -913,10 +923,10 @@ impl CalendarView {
                             id: acc_id.clone(),
                             provider: AccountProvider::GoogleCalendar,
                             display_name,
-                            username,
+                            username: detected_email,
                             server_url,
                             oauth_client_id: client_id,
-                            sync_tasks,
+                            sync_tasks: false,
                             last_sync_unix: 0,
                             last_sync_error: None,
                         };
@@ -1969,24 +1979,25 @@ impl CalendarView {
                 cx.notify();
             }
             "tab" if self.modal == ActiveModal::AddAccount => {
-                let fields: &[ActiveField] =
-                    if self.account_draft.provider == AccountProvider::GoogleCalendar {
-                        &[
-                            ActiveField::AccClientId,
-                            ActiveField::AccClientSecret,
-                            ActiveField::AccUrl,
-                            ActiveField::AccName,
-                            ActiveField::AccUser,
-                            ActiveField::AccSecret,
-                        ]
-                    } else {
-                        &[
-                            ActiveField::AccUrl,
-                            ActiveField::AccName,
-                            ActiveField::AccUser,
-                            ActiveField::AccSecret,
-                        ]
-                    };
+                let fields: &[ActiveField] = match self.account_draft.provider {
+                    AccountProvider::GoogleCalendar => &[
+                        ActiveField::AccName,
+                        ActiveField::AccClientId,
+                        ActiveField::AccClientSecret,
+                    ],
+                    AccountProvider::AppleIcloud => &[
+                        ActiveField::AccName,
+                        ActiveField::AccUser,
+                        ActiveField::AccSecret,
+                    ],
+                    AccountProvider::IcsSubscription => &[ActiveField::AccUrl, ActiveField::AccName],
+                    _ => &[
+                        ActiveField::AccUrl,
+                        ActiveField::AccName,
+                        ActiveField::AccUser,
+                        ActiveField::AccSecret,
+                    ],
+                };
                 let cur = fields.iter().position(|&f| f == self.active_field).unwrap_or(0);
                 let next = if shift {
                     (cur + fields.len() - 1) % fields.len()
@@ -1999,7 +2010,13 @@ impl CalendarView {
             "enter" | "return" => match self.modal {
                 ActiveModal::EditEvent { .. } => self.commit_event_draft(cx),
                 ActiveModal::ConfirmDelete { .. } => self.confirm_delete_event(cx),
-                ActiveModal::AddAccount => self.commit_add_account(cx),
+                ActiveModal::AddAccount => {
+                    if self.account_draft.provider == AccountProvider::GoogleCalendar {
+                        self.start_google_oauth_sign_in(cx);
+                    } else {
+                        self.commit_add_account(cx);
+                    }
+                }
                 ActiveModal::None if self.active_field == ActiveField::Search => {
                     if let Some(first_uid) = self
                         .workspace
@@ -4939,9 +4956,30 @@ impl CalendarView {
                 let masked_secret = "•".repeat(self.account_draft.secret.len().min(20));
                 let masked_client_secret =
                     "•".repeat(self.account_draft.oauth_client_secret.len().min(20));
-                let is_google = self.account_draft.provider == AccountProvider::GoogleCalendar;
+                let prov = self.account_draft.provider;
+                let is_google = prov == AccountProvider::GoogleCalendar;
+                let is_icloud = prov == AccountProvider::AppleIcloud;
+                let is_ics = prov == AccountProvider::IcsSubscription;
                 let google_busy = self.google_auth_in_progress;
                 let sync_checked = self.account_draft.sync_tasks;
+                let show_url = !is_google && !is_icloud;
+                let show_user_pass = !is_google && !is_ics;
+                let show_sync_tasks = !is_google && !is_ics;
+                let secret_label = if is_icloud {
+                    self.tr("App-Specific Password").to_string()
+                } else {
+                    self.tr("Password / Access Token").to_string()
+                };
+                let footer_hint = if is_google {
+                    self.tr("Opens your browser to sign in securely with Google (OAuth 2.0).")
+                        .to_string()
+                } else if is_icloud {
+                    self.tr("Generate an app-specific password at account.apple.com.")
+                        .to_string()
+                } else {
+                    self.tr("Credentials are stored privately on this computer.")
+                        .to_string()
+                };
 
                 div()
                     .w(px(s(490.0)))
@@ -4986,116 +5024,135 @@ impl CalendarView {
                             .flex()
                             .flex_col()
                             .gap(px(s(8.0)))
+                            .when(show_url, |el| {
+                                el.child(input_row(
+                                    "acc-in-url",
+                                    self.tr("Server URL").to_string(),
+                                    self.account_draft.server_url.clone(),
+                                    ActiveField::AccUrl,
+                                    cx,
+                                ))
+                            })
                             .when(is_google, |el| {
-                                el.child(
+                                el.child(input_row(
+                                    "acc-in-name",
+                                    self.tr("Display Name").to_string(),
+                                    self.account_draft.display_name.clone(),
+                                    ActiveField::AccName,
+                                    cx,
+                                ))
+                                .child(
                                     div()
                                         .flex()
                                         .gap(px(s(8.0)))
                                         .child(div().flex_1().child(input_row(
                                             "acc-in-client-id",
-                                            self.tr("OAuth Client ID (optional)").to_string(),
+                                            self.tr("OAuth Client ID").to_string(),
                                             self.account_draft.oauth_client_id.clone(),
                                             ActiveField::AccClientId,
                                             cx,
                                         )))
                                         .child(div().flex_1().child(input_row(
                                             "acc-in-client-secret",
-                                            self.tr("OAuth Client Secret (optional)").to_string(),
+                                            self.tr("OAuth Client Secret").to_string(),
                                             masked_client_secret,
                                             ActiveField::AccClientSecret,
                                             cx,
                                         ))),
                                 )
                             })
-                            .child(input_row(
-                                "acc-in-url",
-                                self.tr("Server URL").to_string(),
-                                self.account_draft.server_url.clone(),
-                                ActiveField::AccUrl,
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(s(8.0)))
-                                    .child(div().flex_1().child(input_row(
-                                        "acc-in-name",
-                                        self.tr("Display Name").to_string(),
-                                        self.account_draft.display_name.clone(),
-                                        ActiveField::AccName,
-                                        cx,
-                                    )))
-                                    .child(div().flex_1().child(input_row(
-                                        "acc-in-user",
-                                        self.tr("Username / Email").to_string(),
-                                        self.account_draft.username.clone(),
-                                        ActiveField::AccUser,
-                                        cx,
-                                    ))),
-                            )
-                            .child(input_row(
-                                "acc-in-secret",
-                                self.tr("Password / Access Token").to_string(),
-                                masked_secret,
-                                ActiveField::AccSecret,
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .id("acc-sync-tasks")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(s(7.0)))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.account_draft.sync_tasks =
-                                                !this.account_draft.sync_tasks;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(s(14.0)))
-                                            .h(px(s(14.0)))
-                                            .rounded(px(3.5))
-                                            .bg(rgb(if sync_checked { accent } else { bg_card }))
-                                            .border_1()
-                                            .border_color(rgb(accent))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(sync_checked, |el| {
-                                                el.child(
-                                                    img(cal_icon_image(
-                                                        CalIcon::Check,
-                                                        s(10.0) as u32,
-                                                        0xFFFFFF,
-                                                    ))
-                                                    .w(px(s(10.0)))
-                                                    .h(px(s(10.0))),
-                                                )
+                            .when(is_ics, |el| {
+                                el.child(input_row(
+                                    "acc-in-name",
+                                    self.tr("Display Name").to_string(),
+                                    self.account_draft.display_name.clone(),
+                                    ActiveField::AccName,
+                                    cx,
+                                ))
+                            })
+                            .when(show_user_pass, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .gap(px(s(8.0)))
+                                        .child(div().flex_1().child(input_row(
+                                            "acc-in-name",
+                                            self.tr("Display Name").to_string(),
+                                            self.account_draft.display_name.clone(),
+                                            ActiveField::AccName,
+                                            cx,
+                                        )))
+                                        .child(div().flex_1().child(input_row(
+                                            "acc-in-user",
+                                            self.tr("Username / Email").to_string(),
+                                            self.account_draft.username.clone(),
+                                            ActiveField::AccUser,
+                                            cx,
+                                        ))),
+                                )
+                                .child(input_row(
+                                    "acc-in-secret",
+                                    secret_label,
+                                    masked_secret,
+                                    ActiveField::AccSecret,
+                                    cx,
+                                ))
+                            })
+                            .when(show_sync_tasks, |el| {
+                                el.child(
+                                    div()
+                                        .id("acc-sync-tasks")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(s(7.0)))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                this.account_draft.sync_tasks =
+                                                    !this.account_draft.sync_tasks;
+                                                cx.notify();
                                             }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(xs_sz))
-                                            .text_color(rgb(fg))
-                                            .child(
-                                                self.tr("Also sync Tasks (VTODO) with Tasks app")
-                                                    .to_string(),
-                                            ),
-                                    ),
-                            )
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(s(14.0)))
+                                                .h(px(s(14.0)))
+                                                .rounded(px(3.5))
+                                                .bg(rgb(if sync_checked { accent } else { bg_card }))
+                                                .border_1()
+                                                .border_color(rgb(accent))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(sync_checked, |el| {
+                                                    el.child(
+                                                        img(cal_icon_image(
+                                                            CalIcon::Check,
+                                                            s(10.0) as u32,
+                                                            0xFFFFFF,
+                                                        ))
+                                                        .w(px(s(10.0)))
+                                                        .h(px(s(10.0))),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(xs_sz))
+                                                .text_color(rgb(fg))
+                                                .child(
+                                                    self.tr("Also sync Tasks (VTODO) with Tasks app")
+                                                        .to_string(),
+                                                ),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_size(px((xs_sz * 0.92).round()))
                                     .text_color(rgb(muted))
-                                    .child(
-                                        self.tr("Credentials are stored privately on this computer.")
-                                            .to_string(),
-                                    ),
+                                    .child(footer_hint),
                             ),
                     )
                     .child(
@@ -5131,16 +5188,14 @@ impl CalendarView {
                                     div()
                                         .id("acc-google-oauth")
                                         .h(px(s(28.0)))
-                                        .px(px(s(12.0)))
+                                        .px(px(s(14.0)))
                                         .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(rgb(accent))
-                                        .bg(rgb(soft_tint_rgb(accent, bg_card, dark)))
+                                        .bg(rgb(accent))
                                         .flex()
                                         .items_center()
                                         .text_size(px(small_sz))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(accent))
+                                        .text_color(rgb(0xFFFFFF))
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -5158,27 +5213,29 @@ impl CalendarView {
                                         ),
                                 )
                             })
-                            .child(
-                                div()
-                                    .id("acc-connect")
-                                    .h(px(s(28.0)))
-                                    .px(px(s(14.0)))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(accent))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(small_sz))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.commit_add_account(cx);
-                                        }),
-                                    )
-                                    .child(self.tr("Connect Account").to_string()),
-                            ),
+                            .when(!is_google, |el| {
+                                el.child(
+                                    div()
+                                        .id("acc-connect")
+                                        .h(px(s(28.0)))
+                                        .px(px(s(14.0)))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(accent))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(small_sz))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                this.commit_add_account(cx);
+                                            }),
+                                        )
+                                        .child(self.tr("Connect Account").to_string()),
+                                )
+                            }),
                     )
             }
             ActiveModal::EditEvent { editing_uid } => {
@@ -7033,10 +7090,18 @@ mod tests {
 
                 draw(cx);
 
-                // 1. AddAccount provider selection + invalid URL validation toast + valid submit
+                // 1. AddAccount provider selection + Google OAuth-only validation + invalid URL + valid submit
                 let _ = handle.update(cx, |view, _, cx| {
                     view.dispatch_cmd(CalCmd::OpenAddAccount, cx);
                     assert_eq!(view.modal, ActiveModal::AddAccount);
+                    view.select_account_provider(AccountProvider::GoogleCalendar, cx);
+                    assert_eq!(view.account_draft.provider, AccountProvider::GoogleCalendar);
+                    // Pressing Enter on Google runs OAuth flow (validating Client ID, keeping modal open)
+                    view.account_draft.oauth_client_id.clear();
+                    view.handle_named_key("enter", false, cx);
+                    assert_eq!(view.modal, ActiveModal::AddAccount);
+                    assert!(view.toast_msg.is_some());
+
                     view.select_account_provider(AccountProvider::AppleIcloud, cx);
                     assert_eq!(view.account_draft.provider, AccountProvider::AppleIcloud);
                     view.select_account_provider(AccountProvider::CalDav, cx);

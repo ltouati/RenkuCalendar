@@ -182,6 +182,23 @@ impl GoogleOAuthConfig {
         }
         Some(cfg)
     }
+
+    /// Persists `client_id` / `client_secret` to `<settings_dir>/google_oauth.json` (`0o600`).
+    pub fn save_to_dir(&self, settings_dir: &Path) -> Result<(), String> {
+        if self.client_id.trim().is_empty() {
+            return Ok(());
+        }
+        let file = GoogleClientCredentialsFile {
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            scope: Some(self.scope.clone()),
+        };
+        let json = Zeroizing::new(
+            serde_json::to_string_pretty(&file)
+                .map_err(|e| format!("failed to serialize google_oauth.json: {e}"))?,
+        );
+        atomic_write_file(&settings_dir.join("google_oauth.json"), json.as_bytes(), 0o600, true)
+    }
 }
 
 /// Persisted OAuth 2.0 tokens stored in `/boot/home/config/settings/<app_name>/tokens.json`.
