@@ -79,7 +79,7 @@ case_calendar_crud_rrule_and_ics() {
 }
 
 case_live_mock_google_icloud_caldav_sync() {
-  /boot/system/bin/renku-calendar mock-sync-server --port 18443 --duration-secs 25 > /tmp/cal_mock_srv.log 2>&1 &
+  /boot/system/bin/renku-calendar mock-sync-server --port 18443 --duration-secs 45 > /tmp/cal_mock_srv.log 2>&1 &
   SRV_PID=$!
   sleep 0.5
 
@@ -104,6 +104,32 @@ case_live_mock_google_icloud_caldav_sync() {
   echo "$EV_JSON" | grep -q '"Google Agenda Standup"'
   echo "$EV_JSON" | grep -q '"Release Sync (CalDAV)"'
   echo "$EV_JSON" | grep -q "New Year's Day"
+
+  # Verify unified shared-model edit, move (time + cross-provider Google -> iCloud/CalDAV), and delete
+  DAV_CAL_ID="$(echo "$EV_JSON" | grep -B6 -A2 '"Release Sync (CalDAV)"' | sed -n 's/.*"calendar_id": "\([^"]*\)".*/\1/p' | head -n 1)"
+  test -n "$DAV_CAL_ID"
+
+  # 1. Edit Google event title + time and verify re-sync persists the change from Google mock API v3
+  /boot/system/bin/renku-calendar edit --data-dir "$WORK/data" \
+    --uid "gcal-ev-1" --title "Google Standup Edited" --date 2026-12-31 --start 15:00 --end 16:00
+  /boot/system/bin/renku-calendar sync --data-dir "$WORK/data" --json > /dev/null
+  EV_EDITED="$(/boot/system/bin/renku-calendar list --data-dir "$WORK/data" --from 2026-12-28 --to 2027-01-05 --json)"
+  echo "$EV_EDITED" | grep -q '"Google Standup Edited"'
+  echo "$EV_EDITED" | grep -q '"15:00"'
+
+  # 2. Move the edited event from Google Calendar -> Apple iCloud/CalDAV and verify re-sync
+  /boot/system/bin/renku-calendar move --data-dir "$WORK/data" \
+    --uid "gcal-ev-1" --calendar "$DAV_CAL_ID"
+  /boot/system/bin/renku-calendar sync --data-dir "$WORK/data" --json > /dev/null
+  EV_MOVED="$(/boot/system/bin/renku-calendar list --data-dir "$WORK/data" --from 2026-12-28 --to 2027-01-05 --json)"
+  echo "$EV_MOVED" | grep -q '"Google Standup Edited"'
+  echo "$EV_MOVED" | grep -B6 -A2 '"Google Standup Edited"' | grep -q "\"calendar_id\": \"$DAV_CAL_ID\""
+
+  # 3. Delete the moved event on iCloud/CalDAV and confirm re-sync does not resurrect it
+  /boot/system/bin/renku-calendar delete --data-dir "$WORK/data" --uid "gcal-ev-1"
+  /boot/system/bin/renku-calendar sync --data-dir "$WORK/data" --json > /dev/null
+  EV_AFTER_DEL="$(/boot/system/bin/renku-calendar list --data-dir "$WORK/data" --from 2026-12-28 --to 2027-01-05 --json)"
+  ! echo "$EV_AFTER_DEL" | grep -q '"Google Standup Edited"'
 
   TASK_JSON="$(/boot/system/bin/renku-tasks list --data-dir "$WORK/data" --filter all --json)"
   echo "$TASK_JSON" | grep -q 'Verify iCloud & CalDAV VTODO sync'

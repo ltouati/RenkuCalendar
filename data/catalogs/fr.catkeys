@@ -57,6 +57,10 @@ Display Name	Calendar		Nom affiché
 Username / Email	Calendar		Identifiant / E-mail
 Password / Access Token	Calendar		Mot de passe / Jeton
 OAuth Client ID (optional)	Calendar		ID client OAuth (optionnel)
+OAuth Client Secret (optional)	Calendar		Secret client OAuth (optionnel)
+Sign in with Google	Calendar		Se connecter avec Google
+Signing in with Google…	Calendar		Connexion à Google…
+Google Client ID is required for browser sign-in.	Calendar		L’ID client Google est requis pour la connexion par navigateur.
 Credentials are stored privately on this computer.	Calendar		Les identifiants sont stockés en privé sur cet ordinateur.
 Also sync Tasks (VTODO) with Tasks app	Calendar		Synchroniser aussi les tâches (VTODO) avec Tâches
 Connect Account	Calendar		Connecter le compte

@@ -4,15 +4,21 @@
 //! CLI subcommands for `renku-calendar` (local CRUD, RFC 5545 `.ics` import/export,
 //! Google Calendar / Apple iCloud / CalDAV account management & sync, and loopback mock sync server).
 
-use renku_calendar_core::datetime::{CivilDate, CivilTime, today_utc};
+use renku_calendar_core::datetime::{CivilDate, CivilTime, now_unix_secs, today_utc};
 use renku_calendar_core::fs_util::{sanitize_display_text, validate_abs_path};
+use renku_calendar_core::google_calendar::{
+    self, DEFAULT_APP_NAME, GoogleOAuthConfig, default_tokens_path, run_async, tokens_path_in_dir,
+};
 use renku_calendar_core::model::{
     AccountCredential, AccountProvider, CalendarAccount, CalendarEvent, default_data_dir,
 };
 use renku_calendar_core::rrule::RecurrenceRule;
 use renku_calendar_core::secret::{SecretString, random_uuid_v4};
 use renku_calendar_core::store::CalendarStore;
-use renku_calendar_core::sync::{MockSyncServer, ParsedUrl, sync_account};
+use renku_calendar_core::sync::{
+    MockSyncServer, ParsedUrl, apply_remote_outcome, sync_account_with_store, sync_event_delete,
+    sync_event_move, sync_event_upsert,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -22,11 +28,14 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
         arg,
         "list"
             | "add"
+            | "edit"
+            | "move"
             | "delete"
             | "import-ics"
             | "export-ics"
             | "account-add"
             | "account-list"
+            | "google-auth"
             | "sync"
             | "mock-sync-server"
     )
@@ -51,12 +60,18 @@ CLI Commands:
   list         [--data-dir <DIR>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--json]
   add          [--data-dir <DIR>] --title <T> --date YYYY-MM-DD [--start HH:MM] [--end HH:MM]
                [--all-day] [--calendar <ID>] [--location <L>] [--notes <N>] [--rrule <RULE>]
+  edit         [--data-dir <DIR>] --uid <UID> [--title <T>] [--date YYYY-MM-DD]
+               [--start HH:MM] [--end HH:MM] [--location <L>] [--notes <N>] [--calendar <ID>]
+  move         [--data-dir <DIR>] --uid <UID> [--date YYYY-MM-DD] [--start HH:MM] [--end HH:MM]
+               [--calendar <ID>]
   delete       [--data-dir <DIR>] --uid <UID>
   import-ics   [--data-dir <DIR>] --file <PATH> [--calendar <ID>]
   export-ics   [--data-dir <DIR>] --file <PATH> [--calendar <ID>]
   account-add  [--data-dir <DIR>] --provider <google|icloud|caldav|ics> --name <N>
-               [--user <U>] [--url <URL>] [--password-env <VAR>] [--no-sync-tasks]
+               [--user <U>] [--url <URL>] [--password-env <VAR>] [--client-id <ID>] [--no-sync-tasks]
   account-list [--data-dir <DIR>] [--json]
+  google-auth  [--data-dir <DIR>] [--client-id <ID>] [--client-secret-env <VAR>]
+               [--name <N>] [--readonly]
   sync         [--data-dir <DIR>] [--account <ID>] [--json]
   mock-sync-server --port <PORT> [--duration-secs <N>]
   -h, --help                Show this help message"
@@ -120,11 +135,14 @@ pub fn run_cli(cmd: &str, args: &[String]) -> Result<(), String> {
     match cmd {
         "list" => cmd_list(args),
         "add" => cmd_add(args),
+        "edit" => cmd_edit(args),
+        "move" => cmd_move(args),
         "delete" => cmd_delete(args),
         "import-ics" => cmd_import_ics(args),
         "export-ics" => cmd_export_ics(args),
         "account-add" => cmd_account_add(args),
         "account-list" => cmd_account_list(args),
+        "google-auth" => cmd_google_auth(args),
         "sync" => cmd_sync(args),
         "mock-sync-server" => cmd_mock_sync_server(args),
         other => Err(format!("unknown command '{other}'")),
@@ -222,6 +240,10 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|| "cal-personal".to_string())
     };
 
+    if ws.is_calendar_read_only(&cal_id) {
+        return Err(format!("calendar '{cal_id}' is read-only"));
+    }
+
     let mut ev = CalendarEvent::new(&cal_id, title, date, start_time, date, end_time)?;
     ev.all_day = p.has("--all-day");
     if let Some(loc) = p.val("--location") {
@@ -233,10 +255,139 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     if let Some(rr) = p.val("--rrule") {
         ev.rrule = Some(RecurrenceRule::parse(rr).ok_or("invalid --rrule syntax")?);
     }
+    let outcome = sync_event_upsert(&ws, &store, &ev)?;
+    if let Some(ref out) = outcome {
+        if !out.remote_href.is_empty() {
+            ev.remote_href = out.remote_href.clone();
+        }
+        if !out.etag.is_empty() {
+            ev.etag = out.etag.clone();
+        }
+    }
     let uid = ev.uid.clone();
     ws.events.push(ev);
     store.save_calendar_domain(&ws)?;
     println!("[OK] Added event '{title}' (uid={uid})");
+    Ok(())
+}
+
+fn cmd_edit(args: &[String]) -> Result<(), String> {
+    let p = ParsedArgs::parse(
+        args,
+        &[
+            "--data-dir",
+            "--uid",
+            "--title",
+            "--date",
+            "--start",
+            "--end",
+            "--location",
+            "--notes",
+            "--calendar",
+        ],
+        &[],
+    )?;
+    let uid = p.val("--uid").ok_or("--uid is required")?;
+    let store = CalendarStore::new(p.data_dir()?);
+    let mut ws = store.load_workspace()?;
+    let prev = ws
+        .event_by_uid(uid)
+        .cloned()
+        .ok_or_else(|| format!("event '{uid}' not found"))?;
+    if ws.is_event_read_only(uid) {
+        return Err("cannot edit event on a read-only calendar".to_string());
+    }
+    if let Some(target_cal) = p.val("--calendar") {
+        ws.move_event_to_calendar(uid, target_cal)
+            .map_err(|e| format!("cannot move event to '{target_cal}': {e:?}"))?;
+    }
+    if let Some(date_s) = p.val("--date") {
+        let new_date = CivilDate::parse(date_s).ok_or("invalid --date (use YYYY-MM-DD)")?;
+        let new_start = p.val("--start").and_then(CivilTime::parse);
+        ws.reschedule_event(uid, prev.start_date, new_date, new_start)
+            .map_err(|e| format!("reschedule failed: {e:?}"))?;
+    } else if let Some(start_s) = p.val("--start") {
+        let new_start = CivilTime::parse(start_s).ok_or("invalid --start (use HH:MM)")?;
+        ws.reschedule_event(uid, prev.start_date, prev.start_date, Some(new_start))
+            .map_err(|e| format!("reschedule failed: {e:?}"))?;
+    }
+    if let Some(end_s) = p.val("--end") {
+        let new_end = CivilTime::parse(end_s).ok_or("invalid --end (use HH:MM)")?;
+        ws.resize_event_end(uid, new_end)
+            .map_err(|e| format!("resize failed: {e:?}"))?;
+    }
+    if let Some(ev) = ws.event_by_uid_mut(uid) {
+        if let Some(t) = p.val("--title") {
+            let clean = sanitize_display_text(t.trim(), false);
+            if clean.is_empty() {
+                return Err("--title must not be empty".to_string());
+            }
+            ev.title = clean;
+        }
+        if let Some(loc) = p.val("--location") {
+            ev.location = sanitize_display_text(loc, false);
+        }
+        if let Some(notes) = p.val("--notes") {
+            ev.notes = sanitize_display_text(notes, true);
+        }
+        ev.modified_unix = now_unix_secs();
+    }
+    let updated = ws
+        .event_by_uid(uid)
+        .cloned()
+        .ok_or_else(|| format!("event '{uid}' not found"))?;
+    if let Some(out) = sync_event_move(&ws, &store, &prev, &updated)? {
+        apply_remote_outcome(&mut ws, uid, &out);
+    }
+    store.save_calendar_domain(&ws)?;
+    println!("[OK] Updated event '{uid}'");
+    Ok(())
+}
+
+fn cmd_move(args: &[String]) -> Result<(), String> {
+    let p = ParsedArgs::parse(
+        args,
+        &["--data-dir", "--uid", "--date", "--start", "--end", "--calendar"],
+        &[],
+    )?;
+    let uid = p.val("--uid").ok_or("--uid is required")?;
+    let store = CalendarStore::new(p.data_dir()?);
+    let mut ws = store.load_workspace()?;
+    let prev = ws
+        .event_by_uid(uid)
+        .cloned()
+        .ok_or_else(|| format!("event '{uid}' not found"))?;
+    if ws.is_event_read_only(uid) {
+        return Err("cannot move event on a read-only calendar".to_string());
+    }
+    if let Some(target_cal) = p.val("--calendar") {
+        ws.move_event_to_calendar(uid, target_cal)
+            .map_err(|e| format!("cannot move event to '{target_cal}': {e:?}"))?;
+    }
+    if let Some(date_s) = p.val("--date") {
+        let new_date = CivilDate::parse(date_s).ok_or("invalid --date (use YYYY-MM-DD)")?;
+        let new_start = p.val("--start").and_then(CivilTime::parse);
+        ws.reschedule_event(uid, prev.start_date, new_date, new_start)
+            .map_err(|e| format!("reschedule failed: {e:?}"))?;
+    } else if let Some(start_s) = p.val("--start") {
+        let new_start = CivilTime::parse(start_s).ok_or("invalid --start (use HH:MM)")?;
+        ws.reschedule_event(uid, prev.start_date, prev.start_date, Some(new_start))
+            .map_err(|e| format!("reschedule failed: {e:?}"))?;
+    }
+    if let Some(end_s) = p.val("--end") {
+        let new_end = CivilTime::parse(end_s).ok_or("invalid --end (use HH:MM)")?;
+        ws.resize_event_end(uid, new_end)
+            .map_err(|e| format!("resize failed: {e:?}"))?;
+    }
+    let updated = ws
+        .event_by_uid(uid)
+        .cloned()
+        .ok_or_else(|| format!("event '{uid}' not found"))?;
+    if let Some(out) = sync_event_move(&ws, &store, &prev, &updated)? {
+        apply_remote_outcome(&mut ws, uid, &out);
+    }
+    store.save_calendar_domain(&ws)?;
+    println!("[OK] Moved event '{uid}'");
     Ok(())
 }
 
@@ -245,13 +396,96 @@ fn cmd_delete(args: &[String]) -> Result<(), String> {
     let uid = p.val("--uid").ok_or("--uid is required")?;
     let store = CalendarStore::new(p.data_dir()?);
     let mut ws = store.load_workspace()?;
-    let before = ws.events.len();
-    ws.events.retain(|e| e.uid != uid);
-    if ws.events.len() == before {
-        return Err(format!("event '{uid}' not found"));
+    let ev = ws
+        .event_by_uid(uid)
+        .cloned()
+        .ok_or_else(|| format!("event '{uid}' not found"))?;
+    if ws.is_event_read_only(uid) {
+        return Err("cannot delete event on a read-only calendar".to_string());
     }
+    sync_event_delete(&ws, &store, &ev)?;
+    ws.events.retain(|e| e.uid != uid);
     store.save_calendar_domain(&ws)?;
     println!("[OK] Deleted event '{uid}'");
+    Ok(())
+}
+
+fn cmd_google_auth(args: &[String]) -> Result<(), String> {
+    let p = ParsedArgs::parse(
+        args,
+        &["--data-dir", "--client-id", "--client-secret-env", "--name"],
+        &["--readonly"],
+    )?;
+    let data_dir = p.data_dir()?;
+    let store = CalendarStore::new(data_dir.clone());
+    let mut cfg = GoogleOAuthConfig::load_from_env_or_dir(&data_dir).unwrap_or_else(|| {
+        GoogleOAuthConfig::new(p.val("--client-id").unwrap_or(""), "")
+    });
+    if let Some(cid) = p.val("--client-id") {
+        cfg.client_id = cid.trim().to_string();
+    }
+    if let Some(sec_env) = p.val("--client-secret-env") {
+        let secret = std::env::var(sec_env)
+            .map_err(|_| format!("environment variable '{sec_env}' is not set"))?;
+        cfg.client_secret = SecretString::new(secret);
+    }
+    if p.has("--readonly") {
+        cfg = cfg.with_scope(google_calendar::SCOPE_CALENDAR_READONLY);
+    }
+    if cfg.client_id.trim().is_empty() {
+        return Err(
+            "Google OAuth client_id required (pass --client-id, set GOOGLE_CLIENT_ID, or create google_oauth.json)"
+                .to_string(),
+        );
+    }
+
+    let tok_path = if p.val("--data-dir").is_some() {
+        tokens_path_in_dir(&data_dir)
+    } else {
+        default_tokens_path(DEFAULT_APP_NAME)
+    };
+    let tok_path_bg = tok_path.clone();
+    let cfg_bg = cfg.clone();
+    let tokens = run_async(async move {
+        let http = google_calendar::build_http_client()?;
+        google_calendar::authenticate_loopback(&http, &cfg_bg, &tok_path_bg).await
+    })?;
+
+    let mut ws = store.load_workspace()?;
+    let acc_id = if let Some(existing) = ws
+        .accounts
+        .iter()
+        .find(|a| a.provider == AccountProvider::GoogleCalendar)
+    {
+        existing.id.clone()
+    } else {
+        let id = format!("acc-{}", &random_uuid_v4()?[..8]);
+        ws.accounts.push(CalendarAccount {
+            id: id.clone(),
+            provider: AccountProvider::GoogleCalendar,
+            display_name: sanitize_display_text(p.val("--name").unwrap_or("Google Calendar"), false),
+            username: String::new(),
+            server_url: AccountProvider::GoogleCalendar
+                .default_server_url()
+                .to_string(),
+            oauth_client_id: cfg.client_id.clone(),
+            sync_tasks: false,
+            last_sync_unix: 0,
+            last_sync_error: None,
+        });
+        id
+    };
+    store.save_credential(AccountCredential {
+        account_id: acc_id.clone(),
+        secret: tokens.access_token,
+        refresh_token: tokens.refresh_token,
+        token_expires_at: tokens.expires_at_unix,
+    })?;
+    store.save_calendar_domain(&ws)?;
+    println!(
+        "[OK] Authenticated Google Calendar account '{acc_id}' (tokens saved to {})",
+        tok_path.display()
+    );
     Ok(())
 }
 
@@ -389,8 +623,7 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
 
     let mut reports = Vec::new();
     for aid in target_ids {
-        let cred = store.get_credential(&aid)?;
-        let rep = sync_account(&mut ws, &aid, cred.as_ref())?;
+        let rep = sync_account_with_store(&mut ws, &store, &aid)?;
         reports.push(rep);
     }
     store.save_workspace(&ws)?;
@@ -437,6 +670,7 @@ fn cmd_mock_sync_server(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use renku_calendar_core::model::CalendarWorkspace;
 
     #[test]
     fn cli_rejects_raw_password_and_runs_crud_and_mock_sync() {
@@ -487,6 +721,129 @@ mod tests {
         .unwrap();
         assert!(std::fs::read_to_string(&exp).unwrap().contains("Kernel Review"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_edits_moves_and_deletes_events_across_google_caldav_and_local() {
+        let server = MockSyncServer::start(0).unwrap();
+        let base = server.base_url();
+        let dir = std::env::temp_dir().join(format!(
+            "renku_cal_cli_cross_provider_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let store = CalendarStore::new(dir.clone());
+
+        let mut ws = CalendarWorkspace::new_default();
+        ws.accounts.push(CalendarAccount {
+            id: "acc-g".to_string(),
+            provider: AccountProvider::GoogleCalendar,
+            display_name: "Google Work".to_string(),
+            username: "alex@gmail.com".to_string(),
+            server_url: base.clone(),
+            oauth_client_id: "cid".to_string(),
+            sync_tasks: false,
+            last_sync_unix: 0,
+            last_sync_error: None,
+        });
+        ws.accounts.push(CalendarAccount {
+            id: "acc-dav".to_string(),
+            provider: AccountProvider::AppleIcloud,
+            display_name: "iCloud".to_string(),
+            username: "alex@icloud.com".to_string(),
+            server_url: format!("{base}/icloud/"),
+            oauth_client_id: String::new(),
+            sync_tasks: true,
+            last_sync_unix: 0,
+            last_sync_error: None,
+        });
+        store.save_calendar_domain(&ws).unwrap();
+        store
+            .save_credential(AccountCredential {
+                account_id: "acc-g".to_string(),
+                secret: SecretString::new("ya29.mock-tok"),
+                refresh_token: SecretString::new("1//mock-ref"),
+                token_expires_at: now_unix_secs() + 3600,
+            })
+            .unwrap();
+        store
+            .save_credential(AccountCredential {
+                account_id: "acc-dav".to_string(),
+                secret: SecretString::new("app-pass"),
+                refresh_token: SecretString::default(),
+                token_expires_at: 0,
+            })
+            .unwrap();
+
+        run_cli("sync", &["--data-dir".into(), dir_s.clone()]).unwrap();
+        let synced = store.load_workspace().unwrap();
+        let dav_cal_id = synced
+            .calendars
+            .iter()
+            .find(|c| c.account_id == "acc-dav")
+            .unwrap()
+            .id
+            .clone();
+
+        // Edit Google event title + time
+        run_cli(
+            "edit",
+            &[
+                "--data-dir".into(),
+                dir_s.clone(),
+                "--uid".into(),
+                "gcal-ev-1".into(),
+                "--title".into(),
+                "CLI Edited Google Event".into(),
+                "--date".into(),
+                "2026-12-31".into(),
+                "--start".into(),
+                "16:00".into(),
+                "--end".into(),
+                "17:00".into(),
+            ],
+        )
+        .unwrap();
+
+        // Move it from Google -> iCloud/CalDAV
+        run_cli(
+            "move",
+            &[
+                "--data-dir".into(),
+                dir_s.clone(),
+                "--uid".into(),
+                "gcal-ev-1".into(),
+                "--calendar".into(),
+                dav_cal_id.clone(),
+            ],
+        )
+        .unwrap();
+
+        // Re-sync and verify persistence on iCloud/CalDAV
+        run_cli("sync", &["--data-dir".into(), dir_s.clone()]).unwrap();
+        let after_move = store.load_workspace().unwrap();
+        let moved_ev = after_move.event_by_uid("gcal-ev-1").unwrap();
+        assert_eq!(moved_ev.calendar_id, dav_cal_id);
+        assert_eq!(moved_ev.title, "CLI Edited Google Event");
+
+        // Delete it and verify re-sync does not resurrect it
+        run_cli(
+            "delete",
+            &[
+                "--data-dir".into(),
+                dir_s.clone(),
+                "--uid".into(),
+                "gcal-ev-1".into(),
+            ],
+        )
+        .unwrap();
+        run_cli("sync", &["--data-dir".into(), dir_s.clone()]).unwrap();
+        let after_del = store.load_workspace().unwrap();
+        assert!(after_del.event_by_uid("gcal-ev-1").is_none());
+
+        server.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

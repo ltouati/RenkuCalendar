@@ -57,6 +57,10 @@ Display Name	Calendar		Anzeigename
 Username / Email	Calendar		Benutzername / E-Mail
 Password / Access Token	Calendar		Passwort / Zugriffstoken
 OAuth Client ID (optional)	Calendar		OAuth-Client-ID (optional)
+OAuth Client Secret (optional)	Calendar		OAuth-Client-Geheimnis (optional)
+Sign in with Google	Calendar		Mit Google anmelden
+Signing in with Google…	Calendar		Anmeldung bei Google…
+Google Client ID is required for browser sign-in.	Calendar		Für die Browser-Anmeldung ist eine Google-Client-ID erforderlich.
 Credentials are stored privately on this computer.	Calendar		Zugangsdaten werden privat auf diesem Computer gespeichert.
 Also sync Tasks (VTODO) with Tasks app	Calendar		Aufgaben (VTODO) auch mit Aufgaben synchronisieren
 Connect Account	Calendar		Konto verbinden

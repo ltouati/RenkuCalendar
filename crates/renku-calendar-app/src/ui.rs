@@ -26,6 +26,9 @@ use gpui::{
 };
 use renku_calendar_core::datetime::{CivilDate, CivilTime, now_civil_utc, now_unix_secs, today_utc};
 use renku_calendar_core::fs_util::{read_regular_text_bounded, sanitize_display_text};
+use renku_calendar_core::google_calendar::{
+    self, GoogleOAuthConfig, run_async, tokens_path_in_dir,
+};
 use renku_calendar_core::i18n::Catalog;
 use renku_calendar_core::model::{
     AccountCredential, AccountProvider, COLOR_BLUE, CalendarAccount, CalendarEvent,
@@ -34,7 +37,10 @@ use renku_calendar_core::model::{
 use renku_calendar_core::rrule::{Frequency, RecurrenceRule};
 use renku_calendar_core::secret::{SecretString, random_uuid_v4};
 use renku_calendar_core::store::CalendarStore;
-use renku_calendar_core::sync::{ParsedUrl, sync_account};
+use renku_calendar_core::sync::{
+    ParsedUrl, apply_remote_outcome, sync_account_with_store, sync_event_delete, sync_event_move,
+    sync_event_upsert,
+};
 use renku_calendar_core::ui_common::{
     E2eAction, lerp_rgb, parse_e2e_actions, soft_tint_rgb, write_e2e_marker,
 };
@@ -99,6 +105,8 @@ enum ActiveField {
     AccUrl,
     AccUser,
     AccSecret,
+    AccClientId,
+    AccClientSecret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +146,8 @@ struct AccountDraft {
     server_url: String,
     username: String,
     secret: SecretString,
+    oauth_client_id: String,
+    oauth_client_secret: SecretString,
     sync_tasks: bool,
 }
 
@@ -149,6 +159,8 @@ impl Default for AccountDraft {
             server_url: "https://".to_string(),
             username: String::new(),
             secret: SecretString::default(),
+            oauth_client_id: String::new(),
+            oauth_client_secret: SecretString::default(),
             sync_tasks: true,
         }
     }
@@ -243,6 +255,7 @@ pub struct CalendarView {
     sidebar_cal_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
     syncing: bool,
+    google_auth_in_progress: bool,
     toast_msg: Option<(String, Instant)>,
     toast_expiry_scheduled: Option<Instant>,
 }
@@ -310,6 +323,7 @@ impl CalendarView {
             sidebar_cal_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             syncing: false,
+            google_auth_in_progress: false,
             toast_msg: None,
             toast_expiry_scheduled: None,
         };
@@ -701,6 +715,7 @@ impl CalendarView {
             cx.notify();
             return;
         }
+        let deleted_ev = self.workspace.event_by_uid(&uid).cloned();
         let before = self.workspace.events.len();
         self.workspace.events.retain(|e| e.uid != uid);
         self.close_modal();
@@ -709,6 +724,9 @@ impl CalendarView {
                 self.selected_event_uid = self.workspace.events.first().map(|e| e.uid.clone());
             }
             self.persist_if_writable();
+            if let Some(ev) = deleted_ev {
+                self.spawn_remote_event_delete(ev, cx);
+            }
             let msg = self.tr("Event deleted.").to_string();
             self.show_toast(msg);
             self.rebuild_menus();
@@ -777,6 +795,8 @@ impl CalendarView {
             server_url: "https://cloud.example.org/remote.php/dav/".to_string(),
             username: String::new(),
             secret: SecretString::default(),
+            oauth_client_id: String::new(),
+            oauth_client_secret: SecretString::default(),
             sync_tasks: true,
         };
         self.modal = ActiveModal::AddAccount;
@@ -796,11 +816,208 @@ impl CalendarView {
             AccountProvider::IcsSubscription => "Subscribed Calendar".to_string(),
             AccountProvider::Local => "On This Computer".to_string(),
         };
-        self.active_field = match provider {
-            AccountProvider::GoogleCalendar | AccountProvider::AppleIcloud => ActiveField::AccUser,
-            _ => ActiveField::AccUrl,
-        };
+        if provider == AccountProvider::GoogleCalendar {
+            if let Some(cfg) = GoogleOAuthConfig::load_from_env_or_dir(self.store.root()) {
+                self.account_draft.oauth_client_id = cfg.client_id;
+                self.account_draft.oauth_client_secret = cfg.client_secret;
+            }
+            self.active_field = ActiveField::AccClientId;
+        } else {
+            self.active_field = match provider {
+                AccountProvider::AppleIcloud => ActiveField::AccUser,
+                _ => ActiveField::AccUrl,
+            };
+        }
         cx.notify();
+    }
+
+    fn start_google_oauth_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode || self.google_auth_in_progress {
+            return;
+        }
+        let mut cfg = GoogleOAuthConfig::load_from_env_or_dir(self.store.root())
+            .unwrap_or_else(|| GoogleOAuthConfig::new("", ""));
+        if !self.account_draft.oauth_client_id.trim().is_empty() {
+            cfg.client_id = self.account_draft.oauth_client_id.trim().to_string();
+        }
+        if !self.account_draft.oauth_client_secret.is_empty() {
+            cfg.client_secret = self.account_draft.oauth_client_secret.clone();
+        }
+        if cfg.client_id.trim().is_empty() {
+            let msg = self
+                .tr("Google Client ID is required for browser sign-in.")
+                .to_string();
+            self.show_toast(msg);
+            cx.notify();
+            return;
+        }
+        let server_url = if self.account_draft.server_url.trim().is_empty() {
+            AccountProvider::GoogleCalendar
+                .default_server_url()
+                .to_string()
+        } else {
+            self.account_draft.server_url.trim().to_string()
+        };
+        if let Err(err) = ParsedUrl::parse(&server_url) {
+            self.show_toast(err);
+            cx.notify();
+            return;
+        }
+        cfg = cfg.with_api_base(server_url.clone());
+
+        self.google_auth_in_progress = true;
+        let waiting_msg = self.tr("Signing in with Google…").to_string();
+        self.show_toast(waiting_msg);
+        cx.notify();
+
+        let root = self.store.root().to_path_buf();
+        let display_name = if self.account_draft.display_name.trim().is_empty() {
+            "Google Calendar".to_string()
+        } else {
+            self.account_draft.display_name.trim().to_string()
+        };
+        let username = self.account_draft.username.trim().to_string();
+        let sync_tasks = self.account_draft.sync_tasks;
+        let client_id = cfg.client_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let tok_path = tokens_path_in_dir(&root);
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    run_async(async move {
+                        let http = google_calendar::build_http_client()?;
+                        google_calendar::authenticate_loopback(&http, &cfg, &tok_path).await
+                    })
+                })
+                .await;
+
+            let _ = this.update(cx, |v, cx| {
+                v.google_auth_in_progress = false;
+                match res {
+                    Ok(tokens) => {
+                        let Ok(uuid) = random_uuid_v4() else {
+                            return;
+                        };
+                        let acc_id = format!("acc-{}", &uuid[..8]);
+                        let acc = CalendarAccount {
+                            id: acc_id.clone(),
+                            provider: AccountProvider::GoogleCalendar,
+                            display_name,
+                            username,
+                            server_url,
+                            oauth_client_id: client_id,
+                            sync_tasks,
+                            last_sync_unix: 0,
+                            last_sync_error: None,
+                        };
+                        let cred = AccountCredential {
+                            account_id: acc_id,
+                            secret: tokens.access_token,
+                            refresh_token: tokens.refresh_token,
+                            token_expires_at: tokens.expires_at_unix,
+                        };
+                        if let Err(err) = v.store.save_credential(cred) {
+                            v.show_toast(err);
+                            cx.notify();
+                            return;
+                        }
+                        v.workspace.accounts.push(acc);
+                        v.persist_if_writable();
+                        v.close_modal();
+                        let msg = v.tr("Account connected.").to_string();
+                        v.show_toast(msg);
+                        v.trigger_sync_all(cx);
+                    }
+                    Err(err) => {
+                        v.show_toast(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn calendar_is_remote(&self, calendar_id: &str) -> bool {
+        self.workspace
+            .calendar_by_id(calendar_id)
+            .and_then(|c| self.workspace.account_by_id(&c.account_id))
+            .is_some_and(|a| a.provider != AccountProvider::Local)
+    }
+
+    fn spawn_remote_event_sync(
+        &mut self,
+        previous: Option<CalendarEvent>,
+        updated: CalendarEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            return;
+        }
+        let needs_remote = self.calendar_is_remote(&updated.calendar_id)
+            || previous
+                .as_ref()
+                .is_some_and(|p| self.calendar_is_remote(&p.calendar_id));
+        if !needs_remote {
+            return;
+        }
+        let root = self.store.root().to_path_buf();
+        let ws_clone = self.workspace.clone();
+        let uid = updated.uid.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let st = CalendarStore::new(root);
+                    if let Some(prev) = previous {
+                        sync_event_move(&ws_clone, &st, &prev, &updated)
+                    } else {
+                        sync_event_upsert(&ws_clone, &st, &updated)
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |v, cx| {
+                match res {
+                    Ok(Some(outcome)) => {
+                        apply_remote_outcome(&mut v.workspace, &uid, &outcome);
+                        v.persist_if_writable();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        v.show_toast(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_remote_event_delete(&mut self, deleted: CalendarEvent, cx: &mut Context<Self>) {
+        if self.demo_mode || !self.calendar_is_remote(&deleted.calendar_id) {
+            return;
+        }
+        let root = self.store.root().to_path_buf();
+        let ws_clone = self.workspace.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let st = CalendarStore::new(root);
+                    sync_event_delete(&ws_clone, &st, &deleted)
+                })
+                .await;
+
+            let _ = this.update(cx, |v, cx| {
+                if let Err(err) = res {
+                    v.show_toast(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn commit_event_draft(&mut self, cx: &mut Context<Self>) {
@@ -834,6 +1051,12 @@ impl CalendarView {
             cx.notify();
             return;
         }
+        if self.workspace.is_calendar_read_only(&self.event_draft.calendar_id) {
+            let msg = self.tr("This calendar is read-only.").to_string();
+            self.show_toast(msg);
+            cx.notify();
+            return;
+        }
         let clean_title = sanitize_display_text(&title, false);
         let clean_loc = sanitize_display_text(self.event_draft.location.trim(), false);
         let clean_notes = sanitize_display_text(&self.event_draft.notes, true);
@@ -844,7 +1067,9 @@ impl CalendarView {
             Frequency::Yearly => RecurrenceRule::yearly(),
         });
 
+        let mut remote_sync_pair: Option<(Option<CalendarEvent>, CalendarEvent)> = None;
         if let Some(uid) = editing_uid {
+            let prev_ev = self.workspace.event_by_uid(&uid).cloned();
             if let Some(ev) = self.workspace.event_by_uid_mut(&uid) {
                 let prev_span = ev
                     .end_date
@@ -876,6 +1101,7 @@ impl CalendarView {
                 ev.rrule = preserved_rrule;
                 ev.alert_minutes = self.event_draft.alert_minutes;
                 ev.modified_unix = now_unix_secs();
+                remote_sync_pair = Some((prev_ev, ev.clone()));
             }
             self.selected_event_uid = Some(uid);
         } else if let Ok(mut ev) = CalendarEvent::new(
@@ -892,6 +1118,7 @@ impl CalendarView {
             ev.rrule = rrule;
             ev.alert_minutes = self.event_draft.alert_minutes;
             let uid = ev.uid.clone();
+            remote_sync_pair = Some((None, ev.clone()));
             self.workspace.events.push(ev);
             self.selected_event_uid = Some(uid);
         }
@@ -907,6 +1134,9 @@ impl CalendarView {
         }
         self.close_modal();
         self.persist_if_writable();
+        if let Some((prev, upd)) = remote_sync_pair {
+            self.spawn_remote_event_sync(prev, upd, cx);
+        }
         let saved = self.tr("Saved.").to_string();
         self.show_toast(saved);
         self.rebuild_menus();
@@ -935,7 +1165,7 @@ impl CalendarView {
             display_name,
             username: self.account_draft.username.trim().to_string(),
             server_url: url_raw,
-            oauth_client_id: String::new(),
+            oauth_client_id: self.account_draft.oauth_client_id.trim().to_string(),
             sync_tasks: self.account_draft.sync_tasks,
             last_sync_unix: 0,
             last_sync_error: None,
@@ -994,8 +1224,7 @@ impl CalendarView {
                     let mut total_tasks = 0usize;
                     let mut last_err: Option<String> = None;
                     for aid in &remote_ids {
-                        let cred = st.get_credential(aid).ok().flatten();
-                        match sync_account(&mut ws_clone, aid, cred.as_ref()) {
+                        match sync_account_with_store(&mut ws_clone, &st, aid) {
                             Ok(rep) => {
                                 total_ev += rep.events_synced;
                                 total_tasks += rep.tasks_synced;
@@ -1445,6 +1674,7 @@ impl CalendarView {
         new_start_time: Option<CivilTime>,
         cx: &mut Context<Self>,
     ) {
+        let prev_ev = self.workspace.event_by_uid(uid).cloned();
         match self
             .workspace
             .reschedule_event(uid, from_date, target_date, new_start_time)
@@ -1452,6 +1682,9 @@ impl CalendarView {
             Ok(true) => {
                 self.selected_event_uid = Some(uid.to_string());
                 self.persist_if_writable();
+                if let Some(upd) = self.workspace.event_by_uid(uid).cloned() {
+                    self.spawn_remote_event_sync(prev_ev, upd, cx);
+                }
                 let msg = self.tr("Event moved.").to_string();
                 self.show_toast(msg);
                 self.rebuild_menus();
@@ -1467,10 +1700,14 @@ impl CalendarView {
     }
 
     fn apply_drag_resize(&mut self, uid: &str, new_end_time: CivilTime, cx: &mut Context<Self>) {
+        let prev_ev = self.workspace.event_by_uid(uid).cloned();
         match self.workspace.resize_event_end(uid, new_end_time) {
             Ok(true) => {
                 self.selected_event_uid = Some(uid.to_string());
                 self.persist_if_writable();
+                if let Some(upd) = self.workspace.event_by_uid(uid).cloned() {
+                    self.spawn_remote_event_sync(prev_ev, upd, cx);
+                }
                 let msg = self.tr("Event resized.").to_string();
                 self.show_toast(msg);
                 self.rebuild_menus();
@@ -1714,19 +1951,31 @@ impl CalendarView {
                 cx.notify();
             }
             "tab" if self.modal == ActiveModal::AddAccount => {
-                const FIELDS: [ActiveField; 4] = [
-                    ActiveField::AccUrl,
-                    ActiveField::AccName,
-                    ActiveField::AccUser,
-                    ActiveField::AccSecret,
-                ];
-                let cur = FIELDS.iter().position(|&f| f == self.active_field).unwrap_or(0);
+                let fields: &[ActiveField] =
+                    if self.account_draft.provider == AccountProvider::GoogleCalendar {
+                        &[
+                            ActiveField::AccClientId,
+                            ActiveField::AccClientSecret,
+                            ActiveField::AccUrl,
+                            ActiveField::AccName,
+                            ActiveField::AccUser,
+                            ActiveField::AccSecret,
+                        ]
+                    } else {
+                        &[
+                            ActiveField::AccUrl,
+                            ActiveField::AccName,
+                            ActiveField::AccUser,
+                            ActiveField::AccSecret,
+                        ]
+                    };
+                let cur = fields.iter().position(|&f| f == self.active_field).unwrap_or(0);
                 let next = if shift {
-                    (cur + FIELDS.len() - 1) % FIELDS.len()
+                    (cur + fields.len() - 1) % fields.len()
                 } else {
-                    (cur + 1) % FIELDS.len()
+                    (cur + 1) % fields.len()
                 };
-                self.active_field = FIELDS[next];
+                self.active_field = fields[next];
                 cx.notify();
             }
             "enter" | "return" => match self.modal {
@@ -1840,6 +2089,8 @@ impl CalendarView {
             ActiveField::AccUrl => self.account_draft.server_url.clear(),
             ActiveField::AccUser => self.account_draft.username.clear(),
             ActiveField::AccSecret => self.account_draft.secret.clear(),
+            ActiveField::AccClientId => self.account_draft.oauth_client_id.clear(),
+            ActiveField::AccClientSecret => self.account_draft.oauth_client_secret.clear(),
         }
     }
 
@@ -1866,6 +2117,10 @@ impl CalendarView {
             ActiveField::AccUrl => self.account_draft.server_url.push_str(&clean),
             ActiveField::AccUser => self.account_draft.username.push_str(&clean),
             ActiveField::AccSecret => self.account_draft.secret.push_str(&clean),
+            ActiveField::AccClientId => self.account_draft.oauth_client_id.push_str(&clean),
+            ActiveField::AccClientSecret => {
+                self.account_draft.oauth_client_secret.push_str(&clean);
+            }
         }
     }
 
@@ -1905,6 +2160,12 @@ impl CalendarView {
             }
             ActiveField::AccSecret => {
                 self.account_draft.secret.pop();
+            }
+            ActiveField::AccClientId => {
+                self.account_draft.oauth_client_id.pop();
+            }
+            ActiveField::AccClientSecret => {
+                self.account_draft.oauth_client_secret.pop();
             }
         }
     }
@@ -4658,6 +4919,10 @@ impl CalendarView {
                 }
 
                 let masked_secret = "•".repeat(self.account_draft.secret.len().min(20));
+                let masked_client_secret =
+                    "•".repeat(self.account_draft.oauth_client_secret.len().min(20));
+                let is_google = self.account_draft.provider == AccountProvider::GoogleCalendar;
+                let google_busy = self.google_auth_in_progress;
                 let sync_checked = self.account_draft.sync_tasks;
 
                 div()
@@ -4703,6 +4968,27 @@ impl CalendarView {
                             .flex()
                             .flex_col()
                             .gap(px(s(8.0)))
+                            .when(is_google, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .gap(px(s(8.0)))
+                                        .child(div().flex_1().child(input_row(
+                                            "acc-in-client-id",
+                                            self.tr("OAuth Client ID (optional)").to_string(),
+                                            self.account_draft.oauth_client_id.clone(),
+                                            ActiveField::AccClientId,
+                                            cx,
+                                        )))
+                                        .child(div().flex_1().child(input_row(
+                                            "acc-in-client-secret",
+                                            self.tr("OAuth Client Secret (optional)").to_string(),
+                                            masked_client_secret,
+                                            ActiveField::AccClientSecret,
+                                            cx,
+                                        ))),
+                                )
+                            })
                             .child(input_row(
                                 "acc-in-url",
                                 self.tr("Server URL").to_string(),
@@ -4822,6 +5108,38 @@ impl CalendarView {
                                     )
                                     .child(self.tr("Cancel").to_string()),
                             )
+                            .when(is_google, |el| {
+                                el.child(
+                                    div()
+                                        .id("acc-google-oauth")
+                                        .h(px(s(28.0)))
+                                        .px(px(s(12.0)))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(rgb(accent))
+                                        .bg(rgb(soft_tint_rgb(accent, bg_card, dark)))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(small_sz))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(accent))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                this.start_google_oauth_sign_in(cx);
+                                            }),
+                                        )
+                                        .child(
+                                            self.tr(if google_busy {
+                                                "Signing in with Google…"
+                                            } else {
+                                                "Sign in with Google"
+                                            })
+                                            .to_string(),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("acc-connect")

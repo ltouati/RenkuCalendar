@@ -57,6 +57,10 @@ Display Name	Calendar		表示名
 Username / Email	Calendar		ユーザー名 / メール
 Password / Access Token	Calendar		パスワード / トークン
 OAuth Client ID (optional)	Calendar		OAuth クライアント ID (任意)
+OAuth Client Secret (optional)	Calendar		OAuth クライアントシークレット (任意)
+Sign in with Google	Calendar		Google でサインイン
+Signing in with Google…	Calendar		Google にサインイン中…
+Google Client ID is required for browser sign-in.	Calendar		ブラウザサインインには Google クライアント ID が必要です。
 Credentials are stored privately on this computer.	Calendar		認証情報はこのコンピュータ上にプライベート保存されます。
 Also sync Tasks (VTODO) with Tasks app	Calendar		タスク (VTODO) もタスクアプリと同期する
 Connect Account	Calendar		アカウントを接続

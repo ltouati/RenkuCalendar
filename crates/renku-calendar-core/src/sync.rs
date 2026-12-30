@@ -18,15 +18,20 @@
 //!   are rejected; calendar/list IDs use SHA-256 hashes to prevent Nextcloud prefix collisions;
 //!   event/task upserts are strictly scoped to `(calendar_id, uid)` / `(list_id, uid)`.
 
-use crate::datetime::{CivilDateTime, CivilTime, now_unix_secs};
+use crate::datetime::now_unix_secs;
 use crate::fs_util::{sanitize_display_text, stable_hash_hex};
+use crate::google_calendar::{
+    self, DEFAULT_API_BASE, DEFAULT_APP_NAME, DEFAULT_TOKEN_ENDPOINT, GoogleCalendarClient,
+    GoogleOAuthConfig, StoredTokens, default_tokens_path, google_event_to_shared, load_tokens,
+    run_async, tokens_path_in_dir,
+};
 use crate::ics::{parse_ics, serialize_ics};
 use crate::model::{
     AccountCredential, AccountProvider, COLOR_BLUE, COLOR_GREEN, COLOR_TEAL, CalendarAccount,
     CalendarEvent, CalendarSource, CalendarWorkspace, PALETTE_COLORS, TaskItem, TaskList,
 };
-use crate::rrule::RecurrenceRule;
 use crate::secret::PkcePair;
+use crate::store::CalendarStore;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use quick_xml::Reader;
@@ -36,6 +41,7 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -484,23 +490,17 @@ fn basic_auth_header(username: &str, password: &str) -> Result<Zeroizing<String>
     Ok(Zeroizing::new(format!("Basic {}", B64.encode(raw.as_bytes()))))
 }
 
-/// Builds the Google Calendar OAuth 2.0 PKCE authorization URL for browser sign-in.
+/// Builds the Google Calendar OAuth 2.0 PKCE authorization URL via `crate::google_calendar`.
 pub fn build_google_oauth_url(
     client_id: &str,
     redirect_uri: &str,
     pkce: &PkcePair,
     state: &str,
 ) -> String {
-    format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&access_type=offline&prompt=consent&state={}",
-        percent_encode(client_id),
-        percent_encode(redirect_uri),
-        percent_encode(
-            "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/tasks"
-        ),
-        percent_encode(&pkce.challenge),
-        percent_encode(state),
-    )
+    let cfg = GoogleOAuthConfig::new(client_id, "");
+    google_calendar::build_authorization_url(&cfg, redirect_uri, pkce, state)
+        .map(|u| u.to_string())
+        .unwrap_or_default()
 }
 
 /// Exchanges a Google OAuth 2.0 PKCE authorization code for access + refresh tokens.
@@ -520,24 +520,21 @@ pub fn exchange_google_oauth_code(
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<OAuthTokenResponse, String> {
-    let url = ParsedUrl::parse(token_endpoint)?;
-    let form = Zeroizing::new(format!(
-        "grant_type=authorization_code&client_id={}&code={}&redirect_uri={}&code_verifier={}",
-        percent_encode(client_id),
-        percent_encode(code),
-        percent_encode(redirect_uri),
-        percent_encode(code_verifier),
-    ));
-    let resp = http_request(
-        "POST",
-        &url,
-        &[("Content-Type", "application/x-www-form-urlencoded")],
-        form.as_bytes(),
-    )?;
-    if !(200..300).contains(&resp.status) {
-        return Err(format!("OAuth token exchange failed (HTTP {})", resp.status));
-    }
-    serde_json::from_slice(&resp.body).map_err(|e| format!("invalid OAuth token JSON: {e}"))
+    ParsedUrl::parse(token_endpoint)?;
+    let cfg = GoogleOAuthConfig::new(client_id, "").with_token_endpoint(token_endpoint);
+    let code_s = code.to_string();
+    let redir_s = redirect_uri.to_string();
+    let ver_s = code_verifier.to_string();
+    let stored = run_async(async move {
+        let http = google_calendar::build_http_client()?;
+        google_calendar::exchange_code_for_tokens(&http, &cfg, &code_s, &redir_s, &ver_s).await
+    })?;
+    Ok(OAuthTokenResponse {
+        access_token: stored.access_token.expose().to_string(),
+        refresh_token: (!stored.refresh_token.is_empty())
+            .then(|| stored.refresh_token.expose().to_string()),
+        expires_in: stored.expires_at_unix.saturating_sub(now_unix_secs()),
+    })
 }
 
 pub fn percent_encode(input: &str) -> String {
@@ -563,12 +560,33 @@ pub struct SyncReport {
     pub tasks_synced: usize,
 }
 
+/// Synchronizes a single account using `CalendarStore` (resolving `tokens.json` and saving
+/// refreshed Google OAuth tokens automatically).
+pub fn sync_account_with_store(
+    ws: &mut CalendarWorkspace,
+    store: &CalendarStore,
+    account_id: &str,
+) -> Result<SyncReport, String> {
+    let cred = store.get_credential(account_id)?;
+    let report = sync_account_inner(ws, account_id, cred.as_ref(), Some(store))?;
+    Ok(report)
+}
+
 /// Synchronizes a single account (`GoogleCalendar`, `AppleIcloud`, `CalDav`, or `IcsSubscription`)
 /// into `ws` and returns a `SyncReport`.
 pub fn sync_account(
     ws: &mut CalendarWorkspace,
     account_id: &str,
     credential: Option<&AccountCredential>,
+) -> Result<SyncReport, String> {
+    sync_account_inner(ws, account_id, credential, None)
+}
+
+fn sync_account_inner(
+    ws: &mut CalendarWorkspace,
+    account_id: &str,
+    credential: Option<&AccountCredential>,
+    store: Option<&CalendarStore>,
 ) -> Result<SyncReport, String> {
     let account = ws
         .account_by_id(account_id)
@@ -587,7 +605,9 @@ pub fn sync_account(
             events_synced: 0,
             tasks_synced: 0,
         },
-        AccountProvider::GoogleCalendar => sync_google_calendar(ws, &account, credential)?,
+        AccountProvider::GoogleCalendar => {
+            sync_google_calendar(ws, &account, credential, store)?
+        }
         AccountProvider::AppleIcloud | AccountProvider::CalDav => {
             sync_caldav_account(ws, &account, credential)?
         }
@@ -601,95 +621,125 @@ pub fn sync_account(
     Ok(report)
 }
 
-#[derive(Debug, Deserialize)]
-struct GCalListResp {
-    #[serde(default)]
-    items: Vec<GCalCalendarEntry>,
+fn resolve_google_config_and_tokens(
+    account: &CalendarAccount,
+    credential: Option<&AccountCredential>,
+    tokens_dir: Option<&Path>,
+) -> Result<(GoogleOAuthConfig, StoredTokens, Option<PathBuf>), String> {
+    let api_base = if account.server_url.trim().is_empty() {
+        DEFAULT_API_BASE.to_string()
+    } else {
+        account.server_url.trim_end_matches('/').to_string()
+    };
+    let parsed_api = ParsedUrl::parse(&api_base)?;
+    let token_endpoint = if !parsed_api.https {
+        format!("{api_base}/oauth2/token")
+    } else {
+        DEFAULT_TOKEN_ENDPOINT.to_string()
+    };
+
+    let mut cfg = tokens_dir
+        .and_then(GoogleOAuthConfig::load_from_env_or_dir)
+        .unwrap_or_else(|| GoogleOAuthConfig::new(&account.oauth_client_id, ""));
+    if !account.oauth_client_id.trim().is_empty() {
+        cfg.client_id = account.oauth_client_id.trim().to_string();
+    }
+    cfg.api_base = api_base;
+    cfg.token_endpoint = token_endpoint;
+
+    let tok_path = tokens_dir
+        .map(tokens_path_in_dir)
+        .or_else(|| Some(default_tokens_path(DEFAULT_APP_NAME)));
+    let disk_tokens = tok_path
+        .as_deref()
+        .and_then(|p| load_tokens(p).ok().flatten());
+
+    let tokens = if let Some(cred) = credential
+        && (!cred.secret.is_empty() || !cred.refresh_token.is_empty())
+    {
+        StoredTokens {
+            access_token: cred.secret.clone(),
+            refresh_token: if !cred.refresh_token.is_empty() {
+                cred.refresh_token.clone()
+            } else {
+                disk_tokens
+                    .as_ref()
+                    .map(|t| t.refresh_token.clone())
+                    .unwrap_or_default()
+            },
+            expires_at_unix: cred.token_expires_at,
+            token_type: "Bearer".to_string(),
+            scope: cfg.scope.clone(),
+            client_id: if !cfg.client_id.is_empty() {
+                cfg.client_id.clone()
+            } else {
+                disk_tokens
+                    .as_ref()
+                    .map(|t| t.client_id.clone())
+                    .unwrap_or_default()
+            },
+            client_secret: if !cfg.client_secret.is_empty() {
+                cfg.client_secret.clone()
+            } else {
+                disk_tokens
+                    .as_ref()
+                    .map(|t| t.client_secret.clone())
+                    .unwrap_or_default()
+            },
+        }
+    } else if let Some(disk) = disk_tokens {
+        disk
+    } else {
+        return Err(
+            "Google Calendar requires OAuth sign-in (tokens.json or access token missing)"
+                .to_string(),
+        );
+    };
+
+    if cfg.client_id.is_empty() && !tokens.client_id.is_empty() {
+        cfg.client_id = tokens.client_id.clone();
+    }
+    if cfg.client_secret.is_empty() && !tokens.client_secret.is_empty() {
+        cfg.client_secret = tokens.client_secret.clone();
+    }
+    Ok((cfg, tokens, tok_path))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GCalCalendarEntry {
-    id: String,
-    #[serde(default)]
-    summary: String,
-    #[serde(default)]
-    background_color: Option<String>,
-    #[serde(default)]
-    access_role: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GCalEventsResp {
-    #[serde(default)]
-    items: Vec<GCalEventItem>,
-    #[serde(default)]
-    next_page_token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GCalEventItem {
-    id: String,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    summary: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    location: Option<String>,
-    #[serde(default)]
-    etag: Option<String>,
-    #[serde(default)]
-    start: Option<GCalDateOrTime>,
-    #[serde(default)]
-    end: Option<GCalDateOrTime>,
-    #[serde(default)]
-    recurrence: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GCalDateOrTime {
-    #[serde(default)]
-    date: Option<String>,
-    #[serde(default)]
-    date_time: Option<String>,
+fn persist_refreshed_google_credential(
+    store: Option<&CalendarStore>,
+    account_id: &str,
+    tokens: &StoredTokens,
+) {
+    if let Some(st) = store {
+        let _ = st.save_credential(AccountCredential {
+            account_id: account_id.to_string(),
+            secret: tokens.access_token.clone(),
+            refresh_token: tokens.refresh_token.clone(),
+            token_expires_at: tokens.expires_at_unix,
+        });
+    }
 }
 
 fn sync_google_calendar(
     ws: &mut CalendarWorkspace,
     account: &CalendarAccount,
     credential: Option<&AccountCredential>,
+    store: Option<&CalendarStore>,
 ) -> Result<SyncReport, String> {
-    let token = credential
-        .map(|c| c.secret.expose())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Google Calendar requires an OAuth access token".to_string())?;
-    let auth = Zeroizing::new(format!("Bearer {token}"));
+    let (cfg, tokens, tok_path) =
+        resolve_google_config_and_tokens(account, credential, store.map(CalendarStore::root))?;
 
-    let base_raw = if account.server_url.trim().is_empty() {
-        AccountProvider::GoogleCalendar.default_server_url()
-    } else {
-        account.server_url.trim_end_matches('/')
-    };
-    let list_url = ParsedUrl::parse(&format!("{base_raw}/users/me/calendarList"))?;
-    let resp = http_request(
-        "GET",
-        &list_url,
-        &[("Authorization", &auth), ("Accept", "application/json")],
-        &[],
-    )?;
-    if !(200..300).contains(&resp.status) {
-        return Err(format!(
-            "Google Calendar calendarList failed (HTTP {})",
-            resp.status
-        ));
-    }
-    let cal_list: GCalListResp = serde_json::from_slice(&resp.body)
-        .map_err(|e| format!("invalid Google calendarList: {e}"))?;
+    let (calendars, events_by_cal, final_tokens) = run_async(async move {
+        let mut client = GoogleCalendarClient::new(cfg, tokens, tok_path)?;
+        let cals = client.list_calendars().await?;
+        let mut fetched = Vec::new();
+        for gcal in cals.iter().take(MAX_COLLECTIONS_PER_ACCOUNT) {
+            let items = client.list_events(&gcal.id, Some("")).await?;
+            fetched.push((gcal.id.clone(), items));
+        }
+        Ok((cals, fetched, client.tokens().clone()))
+    })?;
+    persist_refreshed_google_credential(store, &account.id, &final_tokens);
 
     let mut report = SyncReport {
         account_id: account.id.clone(),
@@ -697,8 +747,7 @@ fn sync_google_calendar(
         ..SyncReport::default()
     };
 
-    for (idx, gcal) in cal_list
-        .items
+    for (idx, gcal) in calendars
         .iter()
         .take(MAX_COLLECTIONS_PER_ACCOUNT)
         .enumerate()
@@ -720,6 +769,7 @@ fn sync_google_calendar(
             existing.name = name;
             existing.color_rgb = color;
             existing.read_only = read_only;
+            existing.remote_href = sanitize_display_text(&gcal.id, false);
         } else {
             ws.calendars.push(CalendarSource {
                 id: cal_id.clone(),
@@ -734,163 +784,264 @@ fn sync_google_calendar(
         }
         report.calendars_discovered += 1;
 
-        let mut page_token: Option<String> = None;
-        for _page in 0..8 {
-            let mut url_s = format!(
-                "{base_raw}/calendars/{}/events?maxResults=250",
-                percent_encode(&gcal.id)
-            );
-            if let Some(ref pt) = page_token {
-                url_s.push_str("&pageToken=");
-                url_s.push_str(&percent_encode(pt));
-            }
-            let ev_url = ParsedUrl::parse(&url_s)?;
-            let ev_resp = http_request(
-                "GET",
-                &ev_url,
-                &[("Authorization", &auth), ("Accept", "application/json")],
-                &[],
-            )?;
-            if !(200..300).contains(&ev_resp.status) {
-                return Err(format!(
-                    "Google Calendar events fetch failed (HTTP {})",
-                    ev_resp.status
-                ));
-            }
-            let parsed: GCalEventsResp = serde_json::from_slice(&ev_resp.body)
-                .map_err(|e| format!("invalid Google events JSON: {e}"))?;
-            for item in parsed.items.into_iter().take(MAX_RESOURCES_PER_COLLECTION) {
+        if let Some((_, items)) = events_by_cal.iter().find(|(id, _)| id == &gcal.id) {
+            let mut seen_uids = std::collections::HashSet::new();
+            for item in items.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
                 if item.status.as_deref() == Some("cancelled") {
                     ws.events
                         .retain(|e| !(e.calendar_id == cal_id && e.uid == item.id));
                     continue;
                 }
-                if let Some(ev) = gcal_item_to_event(&cal_id, item) {
+                if let Some(ev) = google_event_to_shared(&cal_id, item) {
+                    seen_uids.insert(ev.uid.clone());
                     upsert_event(ws, ev);
                     report.events_synced += 1;
                 }
             }
-            page_token = parsed.next_page_token.filter(|t| !t.is_empty());
-            if page_token.is_none() {
-                break;
-            }
+            ws.events.retain(|e| {
+                e.calendar_id != cal_id || seen_uids.contains(&e.uid) || e.remote_href.is_empty()
+            });
         }
     }
 
     Ok(report)
 }
 
-fn gcal_item_to_event(cal_id: &str, item: GCalEventItem) -> Option<CalendarEvent> {
-    let start_raw = item
-        .start
-        .as_ref()
-        .and_then(|s| s.date_time.as_deref().or(s.date.as_deref()))?;
-    let (start_dt, all_day) = CivilDateTime::parse_flexible(start_raw)?;
-    let (end_date, end_time) = item
-        .end
-        .as_ref()
-        .and_then(|e| e.date_time.as_deref().or(e.date.as_deref()))
-        .and_then(CivilDateTime::parse_flexible)
-        .map_or(
-            (
-                start_dt.date,
-                CivilTime::from_minutes(start_dt.time.minutes_since_midnight().saturating_add(60)),
-            ),
-            |(edt, e_all)| {
-                if all_day || e_all {
-                    let incl = if edt.date > start_dt.date {
-                        edt.date.add_days(-1)
-                    } else {
-                        edt.date
-                    };
-                    (incl, CivilTime { hour: 23, minute: 59 })
-                } else {
-                    (edt.date, edt.time)
-                }
-            },
-        );
-
-    let rrule = item
-        .recurrence
-        .iter()
-        .find_map(|r| RecurrenceRule::parse(r));
-
-    Some(CalendarEvent {
-        uid: sanitize_display_text(&item.id, false),
-        calendar_id: cal_id.to_string(),
-        title: sanitize_display_text(
-            item.summary.as_deref().unwrap_or("Untitled Event"),
-            false,
-        ),
-        start_date: start_dt.date,
-        start_time: start_dt.time,
-        end_date,
-        end_time,
-        all_day,
-        location: sanitize_display_text(item.location.as_deref().unwrap_or(""), false),
-        notes: sanitize_display_text(item.description.as_deref().unwrap_or(""), true),
-        rrule,
-        alert_minutes: Some(15),
-        linked_task_id: None,
-        etag: sanitize_display_text(item.etag.as_deref().unwrap_or(""), false),
-        remote_href: sanitize_display_text(&item.id, false),
-        modified_unix: now_unix_secs(),
-    })
-}
-
-/// Pushes a single event to a Google Calendar endpoint (`POST /calendars/{id}/events`).
+/// Pushes a single event to Google Calendar (`POST /calendars/{id}/events`) via `GoogleCalendarClient`.
 pub fn push_event_to_google(
     account: &CalendarAccount,
     calendar: &CalendarSource,
     credential: &AccountCredential,
     event: &CalendarEvent,
 ) -> Result<String, String> {
-    let base_raw = if account.server_url.trim().is_empty() {
-        AccountProvider::GoogleCalendar.default_server_url()
-    } else {
-        account.server_url.trim_end_matches('/')
-    };
     let remote_cal = if calendar.remote_href.is_empty() {
         "primary"
     } else {
         calendar.remote_href.as_str()
     };
-    let url = ParsedUrl::parse(&format!(
-        "{base_raw}/calendars/{}/events",
-        percent_encode(remote_cal)
-    ))?;
-    let auth = Zeroizing::new(format!("Bearer {}", credential.secret.expose()));
-    let payload = if event.all_day {
-        serde_json::json!({
-            "summary": event.title,
-            "location": event.location,
-            "description": event.notes,
-            "start": { "date": event.start_date.to_iso() },
-            "end": { "date": event.end_date.add_days(1).to_iso() },
-        })
-    } else {
-        serde_json::json!({
-            "summary": event.title,
-            "location": event.location,
-            "description": event.notes,
-            "start": { "dateTime": CivilDateTime::new(event.start_date, event.start_time).to_rfc3339_utc() },
-            "end": { "dateTime": CivilDateTime::new(event.end_date, event.end_time).to_rfc3339_utc() },
-        })
-    };
-    let body = serde_json::to_vec(&payload).map_err(|e| format!("encode event JSON failed: {e}"))?;
-    let resp = http_request(
-        "POST",
-        &url,
-        &[
-            ("Authorization", &auth),
-            ("Content-Type", "application/json"),
-        ],
-        &body,
-    )?;
-    if !(200..300).contains(&resp.status) {
-        return Err(format!("Google Calendar event push failed (HTTP {})", resp.status));
+    let (cfg, tokens, tok_path) =
+        resolve_google_config_and_tokens(account, Some(credential), None)?;
+    let cal_s = remote_cal.to_string();
+    let ev_clone = event.clone();
+    let created = run_async(async move {
+        let mut client = GoogleCalendarClient::new(cfg, tokens, tok_path)?;
+        client.create_event(&cal_s, &ev_clone).await
+    })?;
+    Ok(sanitize_display_text(
+        created.etag.as_deref().unwrap_or(&created.id),
+        false,
+    ))
+}
+
+/// Outcome of a remote event create/update/move operation on the shared `CalendarEvent` model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEventSyncOutcome {
+    pub remote_href: String,
+    pub etag: String,
+}
+
+/// Applies `RemoteEventSyncOutcome` back onto the shared event inside `ws`.
+pub fn apply_remote_outcome(
+    ws: &mut CalendarWorkspace,
+    uid: &str,
+    outcome: &RemoteEventSyncOutcome,
+) {
+    if let Some(ev) = ws.event_by_uid_mut(uid) {
+        if !outcome.remote_href.is_empty() {
+            ev.remote_href = outcome.remote_href.clone();
+        }
+        if !outcome.etag.is_empty() {
+            ev.etag = outcome.etag.clone();
+        }
     }
-    Ok(sanitize_display_text(resp.header("etag").unwrap_or(""), false))
+}
+
+/// Creates or updates `event` on its calendar's remote provider (`Local` is a no-op,
+/// `GoogleCalendar` uses API v3 `POST`/`PATCH`, `AppleIcloud`/`CalDav` uses `PUT`).
+pub fn sync_event_upsert(
+    ws: &CalendarWorkspace,
+    store: &CalendarStore,
+    event: &CalendarEvent,
+) -> Result<Option<RemoteEventSyncOutcome>, String> {
+    let cal = ws
+        .calendar_by_id(&event.calendar_id)
+        .ok_or_else(|| format!("unknown calendar '{}'", event.calendar_id))?;
+    if ws.is_calendar_read_only(&cal.id) {
+        return Err("cannot modify events on a read-only calendar".to_string());
+    }
+    let acc = ws
+        .account_by_id(&cal.account_id)
+        .ok_or_else(|| format!("unknown account '{}'", cal.account_id))?;
+    match acc.provider {
+        AccountProvider::Local => Ok(None),
+        AccountProvider::IcsSubscription => {
+            Err("cannot modify events on a read-only ICS subscription".to_string())
+        }
+        AccountProvider::GoogleCalendar => {
+            let cred = store.get_credential(&acc.id)?;
+            let (cfg, tokens, tok_path) =
+                resolve_google_config_and_tokens(acc, cred.as_ref(), Some(store.root()))?;
+            let remote_cal = if cal.remote_href.is_empty() {
+                "primary".to_string()
+            } else {
+                cal.remote_href.clone()
+            };
+            let ev_clone = event.clone();
+            let (res, final_tokens) = run_async(async move {
+                let mut client = GoogleCalendarClient::new(cfg, tokens, tok_path)?;
+                let item = if !ev_clone.remote_href.is_empty() {
+                    match client
+                        .update_event(&remote_cal, &ev_clone.remote_href, &ev_clone)
+                        .await
+                    {
+                        Ok(updated) => updated,
+                        Err(_) => client.create_event(&remote_cal, &ev_clone).await?,
+                    }
+                } else {
+                    client.create_event(&remote_cal, &ev_clone).await?
+                };
+                Ok((item, client.tokens().clone()))
+            })?;
+            persist_refreshed_google_credential(Some(store), &acc.id, &final_tokens);
+            Ok(Some(RemoteEventSyncOutcome {
+                remote_href: sanitize_display_text(&res.id, false),
+                etag: sanitize_display_text(res.etag.as_deref().unwrap_or(""), false),
+            }))
+        }
+        AccountProvider::AppleIcloud | AccountProvider::CalDav => {
+            let cred = store
+                .get_credential(&acc.id)?
+                .ok_or_else(|| "CalDAV / iCloud account requires stored credentials".to_string())?;
+            let (href, etag) = push_event_to_caldav_with_href(acc, cal, &cred, event)?;
+            Ok(Some(RemoteEventSyncOutcome {
+                remote_href: href,
+                etag,
+            }))
+        }
+    }
+}
+
+/// Deletes `event` from its calendar's remote provider (`Local` is a no-op,
+/// `GoogleCalendar` uses API v3 `DELETE`, `AppleIcloud`/`CalDav` uses `DELETE`).
+pub fn sync_event_delete(
+    ws: &CalendarWorkspace,
+    store: &CalendarStore,
+    event: &CalendarEvent,
+) -> Result<(), String> {
+    let cal = ws
+        .calendar_by_id(&event.calendar_id)
+        .ok_or_else(|| format!("unknown calendar '{}'", event.calendar_id))?;
+    if ws.is_calendar_read_only(&cal.id) {
+        return Err("cannot delete events on a read-only calendar".to_string());
+    }
+    let acc = ws
+        .account_by_id(&cal.account_id)
+        .ok_or_else(|| format!("unknown account '{}'", cal.account_id))?;
+    match acc.provider {
+        AccountProvider::Local => Ok(()),
+        AccountProvider::IcsSubscription => {
+            Err("cannot delete events on a read-only ICS subscription".to_string())
+        }
+        AccountProvider::GoogleCalendar => {
+            if event.remote_href.is_empty() {
+                return Ok(());
+            }
+            let cred = store.get_credential(&acc.id)?;
+            let (cfg, tokens, tok_path) =
+                resolve_google_config_and_tokens(acc, cred.as_ref(), Some(store.root()))?;
+            let remote_cal = if cal.remote_href.is_empty() {
+                "primary".to_string()
+            } else {
+                cal.remote_href.clone()
+            };
+            let ev_id = event.remote_href.clone();
+            let final_tokens = run_async(async move {
+                let mut client = GoogleCalendarClient::new(cfg, tokens, tok_path)?;
+                client.delete_event(&remote_cal, &ev_id).await?;
+                Ok(client.tokens().clone())
+            })?;
+            persist_refreshed_google_credential(Some(store), &acc.id, &final_tokens);
+            Ok(())
+        }
+        AccountProvider::AppleIcloud | AccountProvider::CalDav => {
+            let cred = store
+                .get_credential(&acc.id)?
+                .ok_or_else(|| "CalDAV / iCloud account requires stored credentials".to_string())?;
+            delete_event_from_caldav(acc, cal, &cred, event)
+        }
+    }
+}
+
+/// Synchronizes moving/editing an event across the same calendar or across ANY two writable
+/// calendars (`Local`, `GoogleCalendar`, `AppleIcloud`, `CalDav`).
+pub fn sync_event_move(
+    ws: &CalendarWorkspace,
+    store: &CalendarStore,
+    previous: &CalendarEvent,
+    updated: &CalendarEvent,
+) -> Result<Option<RemoteEventSyncOutcome>, String> {
+    if previous.calendar_id == updated.calendar_id {
+        return sync_event_upsert(ws, store, updated);
+    }
+    let src_cal = ws
+        .calendar_by_id(&previous.calendar_id)
+        .ok_or_else(|| format!("unknown source calendar '{}'", previous.calendar_id))?;
+    let dst_cal = ws
+        .calendar_by_id(&updated.calendar_id)
+        .ok_or_else(|| format!("unknown destination calendar '{}'", updated.calendar_id))?;
+    if ws.is_calendar_read_only(&src_cal.id) || ws.is_calendar_read_only(&dst_cal.id) {
+        return Err("cannot move events to or from a read-only calendar".to_string());
+    }
+    let src_acc = ws
+        .account_by_id(&src_cal.account_id)
+        .ok_or_else(|| format!("unknown source account '{}'", src_cal.account_id))?;
+    let dst_acc = ws
+        .account_by_id(&dst_cal.account_id)
+        .ok_or_else(|| format!("unknown destination account '{}'", dst_cal.account_id))?;
+
+    // Fast path: move between two calendars in the SAME Google account using Google's move API.
+    if src_acc.provider == AccountProvider::GoogleCalendar
+        && dst_acc.id == src_acc.id
+        && !previous.remote_href.is_empty()
+    {
+        let cred = store.get_credential(&src_acc.id)?;
+        let (cfg, tokens, tok_path) =
+            resolve_google_config_and_tokens(src_acc, cred.as_ref(), Some(store.root()))?;
+        let src_remote = if src_cal.remote_href.is_empty() {
+            "primary".to_string()
+        } else {
+            src_cal.remote_href.clone()
+        };
+        let dst_remote = if dst_cal.remote_href.is_empty() {
+            "primary".to_string()
+        } else {
+            dst_cal.remote_href.clone()
+        };
+        let ev_id = previous.remote_href.clone();
+        let upd_clone = updated.clone();
+        let (res, final_tokens) = run_async(async move {
+            let mut client = GoogleCalendarClient::new(cfg, tokens, tok_path)?;
+            let moved = client
+                .move_event_to_calendar(&src_remote, &ev_id, &dst_remote)
+                .await?;
+            let final_id = if moved.id.is_empty() { ev_id } else { moved.id };
+            let patched = client.update_event(&dst_remote, &final_id, &upd_clone).await?;
+            Ok((patched, client.tokens().clone()))
+        })?;
+        persist_refreshed_google_credential(Some(store), &src_acc.id, &final_tokens);
+        return Ok(Some(RemoteEventSyncOutcome {
+            remote_href: sanitize_display_text(&res.id, false),
+            etag: sanitize_display_text(res.etag.as_deref().unwrap_or(""), false),
+        }));
+    }
+
+    // Cross-provider or cross-account move: create on destination first, then remove from source.
+    let mut dst_ev = updated.clone();
+    dst_ev.remote_href.clear();
+    dst_ev.etag.clear();
+    let outcome = sync_event_upsert(ws, store, &dst_ev)?;
+    sync_event_delete(ws, store, previous)?;
+    Ok(outcome)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1029,6 +1180,7 @@ fn sync_caldav_account(
             if !(200..300).contains(&r.status) {
                 return Err(format!("CalDAV VEVENT REPORT failed (HTTP {})", r.status));
             }
+            let mut seen_uids = std::collections::HashSet::new();
             for res in parse_dav_resources(&r.body_text())
                 .into_iter()
                 .take(MAX_RESOURCES_PER_COLLECTION)
@@ -1037,10 +1189,14 @@ fn sync_caldav_account(
                 for mut ev in parsed.events {
                     ev.etag = sanitize_display_text(&res.etag, false);
                     ev.remote_href = sanitize_display_text(&res.href, false);
+                    seen_uids.insert(ev.uid.clone());
                     upsert_event(ws, ev);
                     report.events_synced += 1;
                 }
             }
+            ws.events.retain(|e| {
+                e.calendar_id != cal_id || seen_uids.contains(&e.uid) || e.remote_href.is_empty()
+            });
         }
 
         if wants_tasks {
@@ -1146,13 +1302,11 @@ fn discover_caldav_home(root: &ParsedUrl, auth: &str) -> Result<ParsedUrl, Strin
     Ok(root.clone())
 }
 
-/// Pushes a single `VEVENT` to a CalDAV collection via `PUT`.
-pub fn push_event_to_caldav(
+fn resolve_caldav_event_url(
     account: &CalendarAccount,
     calendar: &CalendarSource,
-    credential: &AccountCredential,
     event: &CalendarEvent,
-) -> Result<String, String> {
+) -> Result<ParsedUrl, String> {
     let base = if calendar.remote_href.starts_with("https://")
         || calendar.remote_href.starts_with("http://")
     {
@@ -1160,6 +1314,9 @@ pub fn push_event_to_caldav(
     } else {
         ParsedUrl::parse(&account.server_url)?.resolve_href(&calendar.remote_href)?
     };
+    if !event.remote_href.trim().is_empty() {
+        return base.resolve_href(&event.remote_href);
+    }
     let mut base_path = base.path_and_query.clone();
     if !base_path.ends_with('/') {
         base_path.push('/');
@@ -1175,7 +1332,16 @@ pub fn push_event_to_caldav(
     } else {
         safe_uid
     };
-    let target = base.resolve_href(&format!("{base_path}{uid_part}.ics"))?;
+    base.resolve_href(&format!("{base_path}{uid_part}.ics"))
+}
+
+fn push_event_to_caldav_with_href(
+    account: &CalendarAccount,
+    calendar: &CalendarSource,
+    credential: &AccountCredential,
+    event: &CalendarEvent,
+) -> Result<(String, String), String> {
+    let target = resolve_caldav_event_url(account, calendar, event)?;
     let auth = basic_auth_header(&account.username, credential.secret.expose())?;
     let ics = serialize_ics(&calendar.name, &[event], &[]);
     let resp = http_request(
@@ -1190,7 +1356,35 @@ pub fn push_event_to_caldav(
     if !(200..300).contains(&resp.status) {
         return Err(format!("CalDAV PUT failed (HTTP {})", resp.status));
     }
-    Ok(sanitize_display_text(resp.header("etag").unwrap_or(""), false))
+    let etag = sanitize_display_text(resp.header("etag").unwrap_or(""), false);
+    Ok((target.path_and_query, etag))
+}
+
+/// Pushes a single `VEVENT` to a CalDAV collection via `PUT`.
+pub fn push_event_to_caldav(
+    account: &CalendarAccount,
+    calendar: &CalendarSource,
+    credential: &AccountCredential,
+    event: &CalendarEvent,
+) -> Result<String, String> {
+    let (_href, etag) = push_event_to_caldav_with_href(account, calendar, credential, event)?;
+    Ok(etag)
+}
+
+/// Deletes a single `VEVENT` from a CalDAV / Apple iCloud collection via `DELETE`.
+pub fn delete_event_from_caldav(
+    account: &CalendarAccount,
+    calendar: &CalendarSource,
+    credential: &AccountCredential,
+    event: &CalendarEvent,
+) -> Result<(), String> {
+    let target = resolve_caldav_event_url(account, calendar, event)?;
+    let auth = basic_auth_header(&account.username, credential.secret.expose())?;
+    let resp = http_request("DELETE", &target, &[("Authorization", &auth)], &[])?;
+    if (200..300).contains(&resp.status) || resp.status == 404 || resp.status == 410 {
+        return Ok(());
+    }
+    Err(format!("CalDAV DELETE failed (HTTP {})", resp.status))
 }
 
 fn sync_ics_subscription(
@@ -1472,13 +1666,13 @@ impl MockSyncServer {
         let stop_bg = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
-            let mut uploaded_count: usize = 0;
+            let mut state = MockServerState::new_default();
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        handle_mock_conn(stream, &mut uploaded_count);
+                        handle_mock_conn(stream, &mut state);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(15));
@@ -1516,7 +1710,50 @@ impl Drop for MockSyncServer {
     }
 }
 
-fn handle_mock_conn(mut stream: TcpStream, uploaded_count: &mut usize) {
+struct MockServerState {
+    uploaded_count: usize,
+    google_events: Vec<(String, serde_json::Value)>,
+    caldav_events: Vec<(String, String)>,
+}
+
+impl MockServerState {
+    fn new_default() -> Self {
+        let initial_google = serde_json::json!({
+            "id": "gcal-ev-1",
+            "summary": "Google Agenda Standup",
+            "location": "Google Meet",
+            "description": "Synced via Google Calendar API v3",
+            "etag": "\"g-etag-1\"",
+            "start": { "dateTime": "2026-12-29T10:00:00Z" },
+            "end": { "dateTime": "2026-12-29T10:45:00Z" },
+            "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=TU"]
+        });
+        let initial_dav = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:dav-ev-1\nDTSTART:20261230T100000Z\nDTEND:20261230T111500Z\nSUMMARY:Release Sync (CalDAV)\nLOCATION:Nextcloud Room\nDESCRIPTION:Synced over RFC 4791 CalDAV\nEND:VEVENT\nEND:VCALENDAR".to_string();
+        Self {
+            uploaded_count: 0,
+            google_events: vec![("primary".to_string(), initial_google)],
+            caldav_events: vec![("/dav/calendars/alex/team/ev1.ics".to_string(), initial_dav)],
+        }
+    }
+}
+
+fn parse_mock_google_path(path: &str) -> Option<(String, Option<String>, bool)> {
+    let clean = path.split('?').next().unwrap_or(path);
+    let idx = clean.find("/calendars/")?;
+    let tail = &clean[idx + "/calendars/".len()..];
+    let (cal_id, rest) = tail.split_once("/events")?;
+    if rest.is_empty() || rest == "/" {
+        return Some((cal_id.to_string(), None, false));
+    }
+    let after = rest.strip_prefix('/')?;
+    if let Some(ev_id) = after.strip_suffix("/move") {
+        Some((cal_id.to_string(), Some(ev_id.to_string()), true))
+    } else {
+        Some((cal_id.to_string(), Some(after.to_string()), false))
+    }
+}
+
+fn handle_mock_conn(mut stream: TcpStream, state: &mut MockServerState) {
     let mut br = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -1559,46 +1796,128 @@ fn handle_mock_conn(mut stream: TcpStream, uploaded_count: &mut usize) {
         ("POST", "/oauth2/token") => (
             "200 OK",
             "application/json",
-            r#"{"access_token":"ya29.mock-renku-token","refresh_token":"1//mock-refresh","expires_in":3600}"#
+            r#"{"access_token":"ya29.mock-renku-token","refresh_token":"1//mock-refresh","expires_in":3600,"token_type":"Bearer"}"#
                 .to_string(),
         ),
         ("GET", p) if p.ends_with("/users/me/calendarList") => {
             if !auth.starts_with("Bearer ") {
-                ("401 Unauthorized", "application/json", r#"{"error":"unauthorized"}"#.to_string())
+                (
+                    "401 Unauthorized",
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_string(),
+                )
             } else {
                 (
                     "200 OK",
                     "application/json",
-                    r##"{"items":[{"id":"primary","summary":"Google Work","backgroundColor":"#2B73E6","accessRole":"owner"}]}"##
+                    r##"{"items":[{"id":"primary","summary":"Google Work","backgroundColor":"#2B73E6","accessRole":"owner","primary":true}]}"##
                         .to_string(),
                 )
             }
         }
-        ("GET", p) if p.contains("/calendars/") && p.contains("/events") => {
+        ("GET", p) if parse_mock_google_path(p).is_some() => {
             if !auth.starts_with("Bearer ") {
-                ("401 Unauthorized", "application/json", r#"{"error":"unauthorized"}"#.to_string())
+                (
+                    "401 Unauthorized",
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_string(),
+                )
             } else {
+                let (cal_id, _, _) = parse_mock_google_path(p).unwrap();
+                let items: Vec<serde_json::Value> = state
+                    .google_events
+                    .iter()
+                    .filter(|(cid, _)| cid == &cal_id)
+                    .map(|(_, v)| v.clone())
+                    .collect();
                 (
                     "200 OK",
                     "application/json",
-                    r#"{"items":[{"id":"gcal-ev-1","summary":"Google Agenda Standup","location":"Google Meet","description":"Synced via Google Calendar API v3","etag":"\"g-etag-1\"","start":{"dateTime":"2026-12-29T10:00:00Z"},"end":{"dateTime":"2026-12-29T10:45:00Z"},"recurrence":["RRULE:FREQ=WEEKLY;BYDAY=TU"]}]}"#
-                        .to_string(),
+                    serde_json::json!({ "items": items }).to_string(),
                 )
             }
         }
-        ("POST", p) if p.contains("/calendars/") && p.contains("/events") => {
+        ("POST", p) if parse_mock_google_path(p).is_some() => {
             if !auth.starts_with("Bearer ") {
-                ("401 Unauthorized", "application/json", r#"{"error":"unauthorized"}"#.to_string())
-            } else {
-                *uploaded_count += 1;
                 (
-                    "200 OK",
+                    "401 Unauthorized",
                     "application/json",
-                    format!(
-                        r#"{{"id":"gcal-pushed-{}","etag":"\"g-pushed-{}\""}}"#,
-                        *uploaded_count, *uploaded_count
-                    ),
+                    r#"{"error":"unauthorized"}"#.to_string(),
                 )
+            } else {
+                let (cal_id, ev_id_opt, is_move) = parse_mock_google_path(p).unwrap();
+                if is_move {
+                    let dst_cal = p
+                        .split_once("destination=")
+                        .map_or("primary", |(_, d)| d.split('&').next().unwrap_or("primary"))
+                        .to_string();
+                    let ev_id = ev_id_opt.unwrap_or_default();
+                    if let Some((cid, val)) = state.google_events.iter_mut().find(|(c, v)| {
+                        c == &cal_id && v.get("id").and_then(|x| x.as_str()) == Some(ev_id.as_str())
+                    }) {
+                        *cid = dst_cal;
+                        ("200 OK", "application/json", val.to_string())
+                    } else {
+                        ("404 Not Found", "application/json", r#"{"error":"not_found"}"#.to_string())
+                    }
+                } else {
+                    state.uploaded_count += 1;
+                    let new_id = format!("gcal-pushed-{}", state.uploaded_count);
+                    let new_etag = format!("\"g-pushed-{}\"", state.uploaded_count);
+                    let mut val: serde_json::Value =
+                        serde_json::from_slice(&req_body).unwrap_or_else(|_| serde_json::json!({}));
+                    val["id"] = serde_json::Value::String(new_id);
+                    val["etag"] = serde_json::Value::String(new_etag);
+                    state.google_events.push((cal_id, val.clone()));
+                    ("200 OK", "application/json", val.to_string())
+                }
+            }
+        }
+        ("PATCH", p) if parse_mock_google_path(p).is_some() => {
+            if !auth.starts_with("Bearer ") {
+                (
+                    "401 Unauthorized",
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_string(),
+                )
+            } else {
+                let (cal_id, ev_id_opt, _) = parse_mock_google_path(p).unwrap();
+                let ev_id = ev_id_opt.unwrap_or_default();
+                let patch: serde_json::Value =
+                    serde_json::from_slice(&req_body).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some((_, val)) = state.google_events.iter_mut().find(|(c, v)| {
+                    c == &cal_id && v.get("id").and_then(|x| x.as_str()) == Some(ev_id.as_str())
+                }) {
+                    if let (Some(dst), Some(src)) = (val.as_object_mut(), patch.as_object()) {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                        state.uploaded_count += 1;
+                        dst.insert(
+                            "etag".to_string(),
+                            serde_json::Value::String(format!("\"g-patch-{}\"", state.uploaded_count)),
+                        );
+                    }
+                    ("200 OK", "application/json", val.to_string())
+                } else {
+                    ("404 Not Found", "application/json", r#"{"error":"not_found"}"#.to_string())
+                }
+            }
+        }
+        ("DELETE", p) if parse_mock_google_path(p).is_some() => {
+            if !auth.starts_with("Bearer ") {
+                (
+                    "401 Unauthorized",
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_string(),
+                )
+            } else {
+                let (cal_id, ev_id_opt, _) = parse_mock_google_path(p).unwrap();
+                let ev_id = ev_id_opt.unwrap_or_default();
+                state.google_events.retain(|(c, v)| {
+                    !(c == &cal_id && v.get("id").and_then(|x| x.as_str()) == Some(ev_id.as_str()))
+                });
+                ("204 No Content", "application/json", String::new())
             }
         }
         ("PROPFIND", "/dav/" | "/icloud/") if depth == "0" => {
@@ -1645,30 +1964,40 @@ END:VCALENDAR]]></c:calendar-data></d:prop></d:propstat></d:response></d:multist
                         .to_string(),
                 )
             } else {
-                (
-                    "207 Multi-Status",
-                    "application/xml; charset=utf-8",
-                    r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/calendars/alex/team/ev1.ics</d:href><d:propstat><d:prop><d:getetag>"vevent-etag-1"</d:getetag><c:calendar-data><![CDATA[BEGIN:VCALENDAR
-VERSION:2.0
-BEGIN:VEVENT
-UID:dav-ev-1
-DTSTART:20261230T100000Z
-DTEND:20261230T111500Z
-SUMMARY:Release Sync (CalDAV)
-LOCATION:Nextcloud Room
-DESCRIPTION:Synced over RFC 4791 CalDAV
-END:VEVENT
-END:VCALENDAR]]></c:calendar-data></d:prop></d:propstat></d:response></d:multistatus>"#
-                        .to_string(),
-                )
+                let mut xml = String::from(
+                    r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">"#,
+                );
+                for (idx, (href, ics)) in state.caldav_events.iter().enumerate() {
+                    xml.push_str(&format!(
+                        r#"<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:getetag>"vevent-etag-{}"</d:getetag><c:calendar-data><![CDATA[{ics}]]></c:calendar-data></d:prop></d:propstat></d:response>"#,
+                        idx + 1
+                    ));
+                }
+                xml.push_str("</d:multistatus>");
+                ("207 Multi-Status", "application/xml; charset=utf-8", xml)
             }
         }
         ("PUT", p) if p.starts_with("/dav/calendars/") => {
             if !auth.starts_with("Basic ") {
                 ("401 Unauthorized", "text/plain", "auth required".to_string())
             } else {
-                *uploaded_count += 1;
+                state.uploaded_count += 1;
+                if let Some((_, existing)) = state.caldav_events.iter_mut().find(|(h, _)| h == p) {
+                    *existing = body_str.into_owned();
+                } else {
+                    state
+                        .caldav_events
+                        .push((p.to_string(), body_str.into_owned()));
+                }
                 ("201 Created", "text/plain", String::new())
+            }
+        }
+        ("DELETE", p) if p.starts_with("/dav/calendars/") => {
+            if !auth.starts_with("Basic ") {
+                ("401 Unauthorized", "text/plain", "auth required".to_string())
+            } else {
+                state.caldav_events.retain(|(h, _)| h != p);
+                ("204 No Content", "text/plain", String::new())
             }
         }
         ("GET", "/holidays.ics") => (
@@ -1691,7 +2020,7 @@ END:VCALENDAR]]></c:calendar-data></d:prop></d:propstat></d:response></d:multist
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::datetime::CivilDate;
+    use crate::datetime::{CivilDate, CivilTime};
     use crate::secret::SecretString;
 
     #[test]
@@ -1854,5 +2183,152 @@ mod tests {
         );
 
         server.stop();
+    }
+
+    #[test]
+    fn shared_model_edit_move_and_delete_work_uniformly_across_google_caldav_and_local() {
+        let server = MockSyncServer::start(0).unwrap();
+        let base = server.base_url();
+        let dir = std::env::temp_dir().join(format!(
+            "renku_cal_shared_crud_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = CalendarStore::new(dir.clone());
+
+        let mut ws = CalendarWorkspace::new_default();
+        ws.accounts.push(CalendarAccount {
+            id: "acc-g".to_string(),
+            provider: AccountProvider::GoogleCalendar,
+            display_name: "Google Work".to_string(),
+            username: "alex@gmail.com".to_string(),
+            server_url: base.clone(),
+            oauth_client_id: "client-123".to_string(),
+            sync_tasks: false,
+            last_sync_unix: 0,
+            last_sync_error: None,
+        });
+        store
+            .save_credential(AccountCredential {
+                account_id: "acc-g".to_string(),
+                secret: SecretString::new("ya29.mock-renku-token"),
+                refresh_token: SecretString::new("1//mock-refresh"),
+                token_expires_at: now_unix_secs() + 3600,
+            })
+            .unwrap();
+
+        ws.accounts.push(CalendarAccount {
+            id: "acc-dav".to_string(),
+            provider: AccountProvider::AppleIcloud,
+            display_name: "iCloud".to_string(),
+            username: "alex@icloud.com".to_string(),
+            server_url: format!("{base}/icloud/"),
+            oauth_client_id: String::new(),
+            sync_tasks: true,
+            last_sync_unix: 0,
+            last_sync_error: None,
+        });
+        store
+            .save_credential(AccountCredential {
+                account_id: "acc-dav".to_string(),
+                secret: SecretString::new("abcd-efgh-ijkl-mnop"),
+                refresh_token: SecretString::default(),
+                token_expires_at: 0,
+            })
+            .unwrap();
+
+        sync_account_with_store(&mut ws, &store, "acc-g").unwrap();
+        sync_account_with_store(&mut ws, &store, "acc-dav").unwrap();
+
+        let gcal_id = ws
+            .calendars
+            .iter()
+            .find(|c| c.account_id == "acc-g")
+            .unwrap()
+            .id
+            .clone();
+        let dav_cal_id = ws
+            .calendars
+            .iter()
+            .find(|c| c.account_id == "acc-dav")
+            .unwrap()
+            .id
+            .clone();
+
+        // 1. Edit + time-move an existing Google event and verify server persists it on re-sync
+        let g_before = ws.event_by_uid("gcal-ev-1").unwrap().clone();
+        ws.reschedule_event(
+            "gcal-ev-1",
+            g_before.start_date,
+            CivilDate::new(2026, 12, 31).unwrap(),
+            Some(crate::datetime::CivilTime::new(15, 0).unwrap()),
+        )
+        .unwrap();
+        ws.event_by_uid_mut("gcal-ev-1").unwrap().title = "Edited Google Standup".to_string();
+        let g_after = ws.event_by_uid("gcal-ev-1").unwrap().clone();
+        let out = sync_event_move(&ws, &store, &g_before, &g_after)
+            .unwrap()
+            .unwrap();
+        apply_remote_outcome(&mut ws, "gcal-ev-1", &out);
+
+        // Re-sync Google and confirm the server returns our edited title and new date
+        sync_account_with_store(&mut ws, &store, "acc-g").unwrap();
+        let synced_g = ws.event_by_uid("gcal-ev-1").unwrap();
+        assert_eq!(synced_g.title, "Edited Google Standup");
+        assert_eq!(synced_g.start_date, CivilDate::new(2026, 12, 31).unwrap());
+        assert_eq!(synced_g.start_time, crate::datetime::CivilTime::new(15, 0).unwrap());
+
+        // 2. Move the event cross-provider from Google -> Apple iCloud/CalDAV
+        let prev_g = synced_g.clone();
+        ws.move_event_to_calendar("gcal-ev-1", &dav_cal_id).unwrap();
+        let moved_to_dav = ws.event_by_uid("gcal-ev-1").unwrap().clone();
+        let dav_out = sync_event_move(&ws, &store, &prev_g, &moved_to_dav)
+            .unwrap()
+            .unwrap();
+        apply_remote_outcome(&mut ws, "gcal-ev-1", &dav_out);
+
+        // Re-sync both Google and CalDAV: removed from Google, present on CalDAV!
+        sync_account_with_store(&mut ws, &store, "acc-g").unwrap();
+        sync_account_with_store(&mut ws, &store, "acc-dav").unwrap();
+        assert!(!ws
+            .events
+            .iter()
+            .any(|e| e.calendar_id == gcal_id && e.uid == "gcal-ev-1"));
+        assert!(ws
+            .events
+            .iter()
+            .any(|e| e.calendar_id == dav_cal_id && e.title == "Edited Google Standup"));
+
+        // 3. Delete the moved event on CalDAV and confirm re-sync reflects deletion
+        let to_delete = ws
+            .events
+            .iter()
+            .find(|e| e.calendar_id == dav_cal_id && e.uid == "gcal-ev-1")
+            .unwrap()
+            .clone();
+        sync_event_delete(&ws, &store, &to_delete).unwrap();
+        ws.events
+            .retain(|e| !(e.calendar_id == dav_cal_id && e.uid == "gcal-ev-1"));
+        sync_account_with_store(&mut ws, &store, "acc-dav").unwrap();
+        assert!(!ws
+            .events
+            .iter()
+            .any(|e| e.calendar_id == dav_cal_id && e.uid == "gcal-ev-1"));
+
+        // 4. Local calendar upsert & delete succeed as clean no-ops
+        let local_ev = CalendarEvent::new(
+            "cal-personal",
+            "Local Only",
+            CivilDate::new(2026, 12, 30).unwrap(),
+            crate::datetime::CivilTime::new(9, 0).unwrap(),
+            CivilDate::new(2026, 12, 30).unwrap(),
+            crate::datetime::CivilTime::new(10, 0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sync_event_upsert(&ws, &store, &local_ev).unwrap(), None);
+        sync_event_delete(&ws, &store, &local_ev).unwrap();
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

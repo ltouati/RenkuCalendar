@@ -15,6 +15,7 @@
 
 pub mod datetime;
 pub mod fs_util;
+pub mod google_calendar;
 pub mod i18n;
 pub mod ics;
 pub mod model;

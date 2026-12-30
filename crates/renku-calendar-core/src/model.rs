@@ -483,12 +483,9 @@ impl CalendarWorkspace {
         self.events.iter_mut().find(|e| e.uid == uid)
     }
 
-    /// Returns `true` when the event belongs to a read-only calendar (such as an ICS subscription).
-    pub fn is_event_read_only(&self, uid: &str) -> bool {
-        let Some(ev) = self.event_by_uid(uid) else {
-            return false;
-        };
-        let Some(cal) = self.calendar_by_id(&ev.calendar_id) else {
+    /// Returns `true` when `calendar_id` belongs to a read-only calendar (or ICS subscription).
+    pub fn is_calendar_read_only(&self, calendar_id: &str) -> bool {
+        let Some(cal) = self.calendar_by_id(calendar_id) else {
             return false;
         };
         if cal.read_only {
@@ -496,6 +493,40 @@ impl CalendarWorkspace {
         }
         self.account_by_id(&cal.account_id)
             .is_some_and(|a| a.provider == AccountProvider::IcsSubscription)
+    }
+
+    /// Returns `true` when the event belongs to a read-only calendar (such as an ICS subscription).
+    pub fn is_event_read_only(&self, uid: &str) -> bool {
+        let Some(ev) = self.event_by_uid(uid) else {
+            return false;
+        };
+        self.is_calendar_read_only(&ev.calendar_id)
+    }
+
+    /// Moves an event from its current calendar to `new_calendar_id` across any writable provider
+    /// (`Local`, `GoogleCalendar`, `AppleIcloud`, `CalDav`). Returns `Ok(true)` if changed.
+    pub fn move_event_to_calendar(
+        &mut self,
+        uid: &str,
+        new_calendar_id: &str,
+    ) -> Result<bool, EventEditError> {
+        let Some(ev) = self.event_by_uid(uid) else {
+            return Err(EventEditError::NotFound);
+        };
+        if self.calendar_by_id(new_calendar_id).is_none() {
+            return Err(EventEditError::NotFound);
+        }
+        if self.is_calendar_read_only(&ev.calendar_id) || self.is_calendar_read_only(new_calendar_id)
+        {
+            return Err(EventEditError::ReadOnlyCalendar);
+        }
+        if ev.calendar_id == new_calendar_id {
+            return Ok(false);
+        }
+        let ev_mut = self.event_by_uid_mut(uid).ok_or(EventEditError::NotFound)?;
+        ev_mut.calendar_id = new_calendar_id.to_string();
+        ev_mut.modified_unix = now_unix_secs();
+        Ok(true)
     }
 
     /// Reschedules an event from `from_occurrence_date` to `target_date` and an optional new
@@ -1410,5 +1441,112 @@ mod tests {
         assert!(ws.search_events("Valentine").is_empty());
         let first_vis = ws.first_visible_event_uid().unwrap();
         assert_ne!(ws.event_by_uid(&first_vis).unwrap().calendar_id, "cal-renkuos");
+    }
+
+    #[test]
+    fn shared_event_model_moves_edits_and_protects_readonly_across_all_providers() {
+        let today = CivilDate::new(2026, 12, 30).unwrap();
+        let mut ws = CalendarWorkspace::new_default();
+        ws.accounts.push(CalendarAccount {
+            id: "acc-google".to_string(),
+            provider: AccountProvider::GoogleCalendar,
+            display_name: "Google".to_string(),
+            username: "u@gmail.com".to_string(),
+            server_url: AccountProvider::GoogleCalendar
+                .default_server_url()
+                .to_string(),
+            oauth_client_id: String::new(),
+            sync_tasks: false,
+            last_sync_unix: 0,
+            last_sync_error: None,
+        });
+        ws.accounts.push(CalendarAccount {
+            id: "acc-icloud".to_string(),
+            provider: AccountProvider::AppleIcloud,
+            display_name: "iCloud".to_string(),
+            username: "u@icloud.com".to_string(),
+            server_url: AccountProvider::AppleIcloud
+                .default_server_url()
+                .to_string(),
+            oauth_client_id: String::new(),
+            sync_tasks: false,
+            last_sync_unix: 0,
+            last_sync_error: None,
+        });
+        ws.accounts.push(CalendarAccount {
+            id: "acc-ics".to_string(),
+            provider: AccountProvider::IcsSubscription,
+            display_name: "Holidays".to_string(),
+            username: String::new(),
+            server_url: "https://example.org/holidays.ics".to_string(),
+            oauth_client_id: String::new(),
+            sync_tasks: false,
+            last_sync_unix: 0,
+            last_sync_error: None,
+        });
+        ws.calendars.push(CalendarSource {
+            id: "cal-google".to_string(),
+            account_id: "acc-google".to_string(),
+            name: "Google Primary".to_string(),
+            color_rgb: COLOR_BLUE,
+            visible: true,
+            remote_href: "primary".to_string(),
+            sync_token: String::new(),
+            read_only: false,
+        });
+        ws.calendars.push(CalendarSource {
+            id: "cal-icloud".to_string(),
+            account_id: "acc-icloud".to_string(),
+            name: "iCloud Home".to_string(),
+            color_rgb: COLOR_GREEN,
+            visible: true,
+            remote_href: "/dav/calendars/personal/".to_string(),
+            sync_token: String::new(),
+            read_only: false,
+        });
+        ws.calendars.push(CalendarSource {
+            id: "cal-holidays".to_string(),
+            account_id: "acc-ics".to_string(),
+            name: "Holidays".to_string(),
+            color_rgb: COLOR_AMBER,
+            visible: true,
+            remote_href: "https://example.org/holidays.ics".to_string(),
+            sync_token: String::new(),
+            read_only: true,
+        });
+
+        let mut ev = CalendarEvent::new(
+            "cal-personal",
+            "Cross-Provider Event",
+            today,
+            CivilTime { hour: 10, minute: 0 },
+            today,
+            CivilTime { hour: 11, minute: 0 },
+        )
+        .unwrap();
+        ev.uid = "shared-1".to_string();
+        ws.events.push(ev);
+
+        // Local -> Google -> iCloud -> Local all succeed on the same shared CalendarEvent
+        assert_eq!(ws.move_event_to_calendar("shared-1", "cal-google"), Ok(true));
+        assert_eq!(ws.event_by_uid("shared-1").unwrap().calendar_id, "cal-google");
+        assert_eq!(ws.move_event_to_calendar("shared-1", "cal-google"), Ok(false));
+        assert_eq!(ws.move_event_to_calendar("shared-1", "cal-icloud"), Ok(true));
+        assert_eq!(ws.event_by_uid("shared-1").unwrap().calendar_id, "cal-icloud");
+
+        // Moving into read-only ICS calendar is rejected
+        assert_eq!(
+            ws.move_event_to_calendar("shared-1", "cal-holidays"),
+            Err(EventEditError::ReadOnlyCalendar)
+        );
+        // Unknown calendar or event returns NotFound
+        assert_eq!(
+            ws.move_event_to_calendar("shared-1", "cal-missing"),
+            Err(EventEditError::NotFound)
+        );
+        assert_eq!(
+            ws.move_event_to_calendar("missing-uid", "cal-personal"),
+            Err(EventEditError::NotFound)
+        );
     }
 }

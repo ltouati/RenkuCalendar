@@ -26,10 +26,31 @@ Designed for offline-first RFC 5545 (`.ics`) reliability with direct sync for **
 - **Day, Week, Month & Year Views:** Interactive mini-month navigator, all-day event strip, red current-time indicator, color-coded BeOS event cards, and right event inspector with right-click context menus.
 - **Sync Providers (`Accounts → Add Account…` / `+ Add Account…`):**
   - **On This Computer** — offline-first local storage with domain-scoped atomic writes so Calendar and Tasks never overwrite each other.
-  - **Google Calendar (Google Agenda)** — OAuth 2.0 PKCE + Google Calendar REST API v3.
-  - **Apple iCloud Calendar** — pre-configured `https://caldav.icloud.com/` with app-specific password and sharded `pNN-caldav.icloud.com` discovery (`PROPFIND` / `REPORT` / `PUT`).
+  - **Google Calendar (Google Agenda)** — OAuth 2.0 Desktop loopback (`127.0.0.1:<ephemeral>`) + PKCE SHA-256 (`reqwest` + pure-Rust `rustls`, zero OpenSSL) and full **Google Calendar API v3** sync, creation, editing, moving, and deletion, with automatic token refresh on expiry or HTTP `401 Unauthorized`.
+  - **Apple iCloud Calendar** — pre-configured `https://caldav.icloud.com/` with app-specific password and sharded `pNN-caldav.icloud.com` discovery (`PROPFIND` / `REPORT` / `PUT` / `DELETE`).
   - **Generic CalDAV** — Nextcloud, Fastmail, Radicale, Baïkal, or any HTTPS CalDAV server with optional `VTODO` task sync.
   - **ICS / `webcal://` Subscriptions** — read-only RFC 5545 feeds plus local `.ics` import and export.
+- **Unified Event Model Across All Calendars:** Create, edit, drag-and-drop reschedule, resize, move across calendars (`Local ↔ Google ↔ iCloud ↔ CalDAV`), and delete events uniformly from the same UI & CLI, with automatic push-back to the remote provider.
+
+### Google Calendar OAuth 2.0 Setup (Desktop App Credentials)
+
+To sign in with a real Google account on RenkuOS / Haiku:
+
+1. Open **Google Cloud Console → APIs & Services → Enabled APIs & Services** and enable the **Google Calendar API**.
+2. Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID** and choose **Application type: Desktop app**.
+3. Copy the generated **`client_id`** and **`client_secret`** and place them in one of three places:
+   - **Recommended (`google_oauth.json`, `chmod 600`):** create `/boot/home/config/settings/RenkuCalendar/google_oauth.json` (or `<data-dir>/google_oauth.json`):
+     ```json
+     {
+       "client_id": "YOUR_CLIENT_ID.apps.googleusercontent.com",
+       "client_secret": "GOCSPX-YOUR_CLIENT_SECRET"
+     }
+     ```
+     (Optional: add `"scope": "https://www.googleapis.com/auth/calendar.readonly"` to restrict access to read-only; by default `https://www.googleapis.com/auth/calendar` is requested so creating, editing, moving, and deleting events sync back to Google.)
+   - **Environment variables:** export `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+   - **In-app UI / CLI:** paste them directly in **Accounts → Add Account… → Google Calendar** and click **Sign in with Google**, or run `renku-calendar google-auth --client-id <ID> --client-secret-env GOOGLE_CLIENT_SECRET`.
+4. Calendar binds a temporary loopback listener on `127.0.0.1:0`, opens Google's consent screen via Haiku's native `open` command, verifies CSRF `state` + PKCE `S256`, and saves private (`0600`) OAuth tokens in:
+   - `/boot/home/config/settings/RenkuCalendar/tokens.json` (or `<data-dir>/tokens.json` when using `--data-dir`).
 - **Recurrence (`RRULE`) & Alerts (`VALARM`):** RFC 5545 recurrence expansion with fast-forward and bounded occurrence caps.
 - **Cross-App Task Linking:** Attach tasks to calendar events and jump seamlessly between Calendar and Tasks.
 
@@ -77,8 +98,12 @@ Both apps install CLI symlinks (`/boot/system/bin/renku-calendar` and `/boot/sys
 # Calendar
 renku-calendar list --from 2026-12-01 --to 2026-12-31 --json
 renku-calendar add --title "Release Review" --date 2026-12-30 --start 10:00 --end 11:00 --rrule "FREQ=WEEKLY;COUNT=4"
+renku-calendar edit --uid <EVENT_UID> --title "Updated Review" --start 11:00 --end 12:00
+renku-calendar move --uid <EVENT_UID> --date 2026-12-31 --calendar <TARGET_CAL_ID>
+renku-calendar delete --uid <EVENT_UID>
 renku-calendar import-ics --file ~/Downloads/team.ics
 renku-calendar export-ics --file ~/Desktop/backup.ics
+renku-calendar google-auth --client-id <CLIENT_ID> --client-secret-env GOOGLE_CLIENT_SECRET
 renku-calendar account-add --provider icloud --name "iCloud" --user you@icloud.com --password-env ICLOUD_APP_PASS
 renku-calendar sync --json
 
