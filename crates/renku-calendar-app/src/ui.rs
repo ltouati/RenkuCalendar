@@ -108,8 +108,6 @@ enum ActiveField {
     AccUrl,
     AccUser,
     AccSecret,
-    AccClientId,
-    AccClientSecret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,8 +147,6 @@ struct AccountDraft {
     server_url: String,
     username: String,
     secret: SecretString,
-    oauth_client_id: String,
-    oauth_client_secret: SecretString,
     sync_tasks: bool,
 }
 
@@ -162,8 +158,6 @@ impl Default for AccountDraft {
             server_url: "https://".to_string(),
             username: String::new(),
             secret: SecretString::default(),
-            oauth_client_id: String::new(),
-            oauth_client_secret: SecretString::default(),
             sync_tasks: true,
         }
     }
@@ -798,8 +792,6 @@ impl CalendarView {
             server_url: "https://cloud.example.org/remote.php/dav/".to_string(),
             username: String::new(),
             secret: SecretString::default(),
-            oauth_client_id: String::new(),
-            oauth_client_secret: SecretString::default(),
             sync_tasks: true,
         };
         self.modal = ActiveModal::AddAccount;
@@ -820,15 +812,7 @@ impl CalendarView {
             AccountProvider::Local => "On This Computer".to_string(),
         };
         if provider == AccountProvider::GoogleCalendar {
-            if let Some(cfg) = GoogleOAuthConfig::load_from_env_or_dir(self.store.root()) {
-                self.account_draft.oauth_client_id = cfg.client_id;
-                self.account_draft.oauth_client_secret = cfg.client_secret;
-            }
-            self.active_field = if self.account_draft.oauth_client_id.is_empty() {
-                ActiveField::AccClientId
-            } else {
-                ActiveField::AccName
-            };
+            self.active_field = ActiveField::AccName;
         } else if provider == AccountProvider::AppleIcloud {
             if let Ok(Some(ic)) = load_icloud_credentials(&icloud_config_path_in_dir(self.store.root())) {
                 self.account_draft.username = ic.apple_id;
@@ -848,24 +832,18 @@ impl CalendarView {
         if self.demo_mode || self.google_auth_in_progress {
             return;
         }
-        let client_id = self.account_draft.oauth_client_id.trim().to_string();
-        if client_id.is_empty() {
+        let Some(cfg) = GoogleOAuthConfig::load_from_env_or_dir(self.store.root()) else {
             let msg = self
-                .tr("Google Client ID is required for browser sign-in.")
+                .tr("Google sign-in is not configured for this build.")
                 .to_string();
             self.show_toast(msg);
-            self.active_field = ActiveField::AccClientId;
             cx.notify();
             return;
-        }
+        };
         let server_url = AccountProvider::GoogleCalendar
             .default_server_url()
             .to_string();
-        let cfg = GoogleOAuthConfig::new(
-            client_id.clone(),
-            self.account_draft.oauth_client_secret.expose(),
-        )
-        .with_api_base(server_url.clone());
+        let cfg = cfg.with_api_base(server_url.clone());
 
         self.google_auth_in_progress = true;
         let waiting_msg = self.tr("Signing in with Google…").to_string();
@@ -1184,7 +1162,7 @@ impl CalendarView {
             display_name,
             username: self.account_draft.username.trim().to_string(),
             server_url: url_raw,
-            oauth_client_id: self.account_draft.oauth_client_id.trim().to_string(),
+            oauth_client_id: String::new(),
             sync_tasks: self.account_draft.sync_tasks,
             last_sync_unix: 0,
             last_sync_error: None,
@@ -1980,11 +1958,7 @@ impl CalendarView {
             }
             "tab" if self.modal == ActiveModal::AddAccount => {
                 let fields: &[ActiveField] = match self.account_draft.provider {
-                    AccountProvider::GoogleCalendar => &[
-                        ActiveField::AccName,
-                        ActiveField::AccClientId,
-                        ActiveField::AccClientSecret,
-                    ],
+                    AccountProvider::GoogleCalendar => &[ActiveField::AccName],
                     AccountProvider::AppleIcloud => &[
                         ActiveField::AccName,
                         ActiveField::AccUser,
@@ -2124,8 +2098,6 @@ impl CalendarView {
             ActiveField::AccUrl => self.account_draft.server_url.clear(),
             ActiveField::AccUser => self.account_draft.username.clear(),
             ActiveField::AccSecret => self.account_draft.secret.clear(),
-            ActiveField::AccClientId => self.account_draft.oauth_client_id.clear(),
-            ActiveField::AccClientSecret => self.account_draft.oauth_client_secret.clear(),
         }
     }
 
@@ -2152,10 +2124,6 @@ impl CalendarView {
             ActiveField::AccUrl => self.account_draft.server_url.push_str(&clean),
             ActiveField::AccUser => self.account_draft.username.push_str(&clean),
             ActiveField::AccSecret => self.account_draft.secret.push_str(&clean),
-            ActiveField::AccClientId => self.account_draft.oauth_client_id.push_str(&clean),
-            ActiveField::AccClientSecret => {
-                self.account_draft.oauth_client_secret.push_str(&clean);
-            }
         }
     }
 
@@ -2195,12 +2163,6 @@ impl CalendarView {
             }
             ActiveField::AccSecret => {
                 self.account_draft.secret.pop();
-            }
-            ActiveField::AccClientId => {
-                self.account_draft.oauth_client_id.pop();
-            }
-            ActiveField::AccClientSecret => {
-                self.account_draft.oauth_client_secret.pop();
             }
         }
     }
@@ -4954,8 +4916,6 @@ impl CalendarView {
                 }
 
                 let masked_secret = "•".repeat(self.account_draft.secret.len().min(20));
-                let masked_client_secret =
-                    "•".repeat(self.account_draft.oauth_client_secret.len().min(20));
                 let prov = self.account_draft.provider;
                 let is_google = prov == AccountProvider::GoogleCalendar;
                 let is_icloud = prov == AccountProvider::AppleIcloud;
@@ -5041,25 +5001,6 @@ impl CalendarView {
                                     ActiveField::AccName,
                                     cx,
                                 ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(s(8.0)))
-                                        .child(div().flex_1().child(input_row(
-                                            "acc-in-client-id",
-                                            self.tr("OAuth Client ID").to_string(),
-                                            self.account_draft.oauth_client_id.clone(),
-                                            ActiveField::AccClientId,
-                                            cx,
-                                        )))
-                                        .child(div().flex_1().child(input_row(
-                                            "acc-in-client-secret",
-                                            self.tr("OAuth Client Secret").to_string(),
-                                            masked_client_secret,
-                                            ActiveField::AccClientSecret,
-                                            cx,
-                                        ))),
-                                )
                             })
                             .when(is_ics, |el| {
                                 el.child(input_row(
@@ -7090,17 +7031,13 @@ mod tests {
 
                 draw(cx);
 
-                // 1. AddAccount provider selection + Google OAuth-only validation + invalid URL + valid submit
+                // 1. AddAccount provider selection + Google OAuth-only view + invalid URL + valid submit
                 let _ = handle.update(cx, |view, _, cx| {
                     view.dispatch_cmd(CalCmd::OpenAddAccount, cx);
                     assert_eq!(view.modal, ActiveModal::AddAccount);
                     view.select_account_provider(AccountProvider::GoogleCalendar, cx);
                     assert_eq!(view.account_draft.provider, AccountProvider::GoogleCalendar);
-                    // Pressing Enter on Google runs OAuth flow (validating Client ID, keeping modal open)
-                    view.account_draft.oauth_client_id.clear();
-                    view.handle_named_key("enter", false, cx);
-                    assert_eq!(view.modal, ActiveModal::AddAccount);
-                    assert!(view.toast_msg.is_some());
+                    assert_eq!(view.active_field, ActiveField::AccName);
 
                     view.select_account_provider(AccountProvider::AppleIcloud, cx);
                     assert_eq!(view.account_draft.provider, AccountProvider::AppleIcloud);

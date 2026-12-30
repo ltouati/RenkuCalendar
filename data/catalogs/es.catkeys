@@ -61,6 +61,7 @@ OAuth Client Secret (optional)	Calendar		Secreto de cliente OAuth (opcional)
 Sign in with Google	Calendar		Iniciar sesión con Google
 Signing in with Google…	Calendar		Iniciando sesión con Google…
 Google Client ID is required for browser sign-in.	Calendar		Se requiere un ID de cliente de Google para iniciar sesión en el navegador.
+Google sign-in is not configured for this build.	Calendar		El inicio de sesión con Google no está configurado en esta compilación.
 OAuth Client ID	Calendar		ID de cliente OAuth
 OAuth Client Secret	Calendar		Secreto de cliente OAuth
 Opens your browser to sign in securely with Google (OAuth 2.0).	Calendar		Abre tu navegador para iniciar sesión de forma segura con Google (OAuth 2.0).

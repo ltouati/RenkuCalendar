@@ -61,6 +61,7 @@ OAuth Client Secret (optional)	Calendar		OAuth-Client-Geheimnis (optional)
 Sign in with Google	Calendar		Mit Google anmelden
 Signing in with Google…	Calendar		Anmeldung bei Google…
 Google Client ID is required for browser sign-in.	Calendar		Für die Browser-Anmeldung ist eine Google-Client-ID erforderlich.
+Google sign-in is not configured for this build.	Calendar		Die Google-Anmeldung ist für diesen Build nicht konfiguriert.
 OAuth Client ID	Calendar		OAuth-Client-ID
 OAuth Client Secret	Calendar		OAuth-Client-Geheimnis
 Opens your browser to sign in securely with Google (OAuth 2.0).	Calendar		Öffnet Ihren Browser für eine sichere Anmeldung bei Google (OAuth 2.0).

@@ -204,6 +204,8 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_HAIKU_LINKER: /tools/cross-tools-x86_64/bin/x86_64-unknown-haiku-gcc
           CARGO_TARGET_X86_64_UNKNOWN_HAIKU_AR: /tools/cross-tools-x86_64/bin/x86_64-unknown-haiku-gcc-ar
           CARGO_TARGET_X86_64_UNKNOWN_HAIKU_RUSTFLAGS: "--cfg vulkan -C link-arg=--sysroot=/tools/cross-tools-x86_64/sysroot -C link-arg=-L/system/develop/lib -C link-arg=-L/system/lib -C link-arg=-Wl,-rpath-link,/system/lib"
+          RENKU_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.RENKU_GOOGLE_OAUTH_CLIENT_ID }}
+          RENKU_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.RENKU_GOOGLE_OAUTH_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           cargo build --locked --workspace -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku

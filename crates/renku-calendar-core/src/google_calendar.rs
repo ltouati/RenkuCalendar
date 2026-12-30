@@ -166,7 +166,8 @@ impl GoogleOAuthConfig {
     }
 
     /// Loads `client_id` / `client_secret` from env (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`),
-    /// **RenkuPasswords** (`google/oauth_client`), or `<settings_dir>/google_oauth.json`.
+    /// **RenkuPasswords** (`google/oauth_client`), `<settings_dir>/google_oauth.json`, or
+    /// compile-time app credentials (`RENKU_GOOGLE_OAUTH_CLIENT_ID`).
     pub fn load_from_env_or_dir(settings_dir: &Path) -> Option<Self> {
         if let Ok(cid) = std::env::var("GOOGLE_CLIENT_ID")
             && !cid.trim().is_empty()
@@ -175,7 +176,7 @@ impl GoogleOAuthConfig {
             return Some(Self::new(cid, secret));
         }
         let path = settings_dir.join("google_oauth.json");
-        match probe_keychain(Some(settings_dir)) {
+        let resolved = match probe_keychain(Some(settings_dir)) {
             KeychainState::Unlocked(kc) => {
                 if let Ok(Some(entry)) = kc.get("google/oauth_client")
                     && !entry.username.trim().is_empty()
@@ -185,20 +186,31 @@ impl GoogleOAuthConfig {
                     {
                         cfg.scope = scope.clone();
                     }
-                    return Some(cfg);
-                }
-                if let Some(cfg) = load_oauth_config_from_file(&path) {
+                    Some(cfg)
+                } else if let Some(cfg) = load_oauth_config_from_file(&path) {
                     if store_oauth_config_in_keychain(&kc, &cfg).is_ok() {
                         secure_delete_file(&path);
                         mark_vault_storage_active(settings_dir);
                     }
-                    return Some(cfg);
+                    Some(cfg)
+                } else {
+                    None
                 }
-                None
             }
             KeychainState::Locked(_) => None,
             KeychainState::Unavailable => load_oauth_config_from_file(&path),
+        };
+        if resolved.is_some() {
+            return resolved;
         }
+        if let Some(cid) = option_env!("RENKU_GOOGLE_OAUTH_CLIENT_ID")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let secret = option_env!("RENKU_GOOGLE_OAUTH_CLIENT_SECRET").unwrap_or("");
+            return Some(Self::new(cid, secret));
+        }
+        None
     }
 
     /// Persists `client_id` / `client_secret` in **RenkuPasswords** when unlocked (scrubbing

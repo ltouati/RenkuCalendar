@@ -61,6 +61,7 @@ OAuth Client Secret (optional)	Calendar		OAuth クライアントシークレッ
 Sign in with Google	Calendar		Google でサインイン
 Signing in with Google…	Calendar		Google にサインイン中…
 Google Client ID is required for browser sign-in.	Calendar		ブラウザサインインには Google クライアント ID が必要です。
+Google sign-in is not configured for this build.	Calendar		このビルドでは Google サインインが設定されていません。
 OAuth Client ID	Calendar		OAuth クライアント ID
 OAuth Client Secret	Calendar		OAuth クライアントシークレット
 Opens your browser to sign in securely with Google (OAuth 2.0).	Calendar		ブラウザを開いて Google (OAuth 2.0) で安全にサインインします。
