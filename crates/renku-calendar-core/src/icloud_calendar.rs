@@ -18,6 +18,10 @@ use crate::fs_util::{
 };
 use crate::google_calendar::build_http_client;
 use crate::ics::{parse_ics, serialize_ics};
+use crate::keychain::{
+    KeychainState, PasswordsKeychain, SecretPutParams, mark_vault_storage_active, probe_keychain,
+    secure_delete_file,
+};
 use crate::model::{CalendarEvent, TaskItem};
 use crate::rrule::RecurrenceRule;
 use crate::secret::SecretString;
@@ -169,8 +173,9 @@ fn sanitize_app_name(raw: &str) -> String {
     }
 }
 
-/// Loads persisted iCloud credentials from `path`, returning `Ok(None)` if not present.
-pub fn load_icloud_credentials(path: &Path) -> Result<Option<IcloudCredentials>, String> {
+pub(crate) fn load_icloud_credentials_from_file(
+    path: &Path,
+) -> Result<Option<IcloudCredentials>, String> {
     if !path.exists() {
         return Ok(None);
     }
@@ -180,13 +185,90 @@ pub fn load_icloud_credentials(path: &Path) -> Result<Option<IcloudCredentials>,
     Ok(Some(parsed))
 }
 
-/// Atomically persists iCloud credentials & cached `calendar-home-set` with `0o600` permissions.
+pub(crate) fn store_icloud_in_keychain(
+    kc: &PasswordsKeychain,
+    creds: &IcloudCredentials,
+) -> Result<(), String> {
+    let mut metadata = std::collections::BTreeMap::new();
+    if let Some(ref home) = creds.calendar_home_set
+        && !home.trim().is_empty()
+    {
+        metadata.insert("calendar_home_set".to_string(), home.clone());
+    }
+    let title = if creds.apple_id.trim().is_empty() {
+        "Calendar — Apple iCloud".to_string()
+    } else {
+        format!("Calendar — Apple iCloud ({})", creds.apple_id.trim())
+    };
+    kc.set(SecretPutParams {
+        key: "icloud/primary".to_string(),
+        title,
+        username: creds.apple_id.clone(),
+        url: if creds.server_url.trim().is_empty() {
+            DEFAULT_ICLOUD_CALDAV_URL.to_string()
+        } else {
+            creds.server_url.clone()
+        },
+        secret: creds.app_specific_password.clone(),
+        secondary_secret: SecretString::default(),
+        metadata,
+    })
+}
+
+/// Loads persisted iCloud credentials from **RenkuPasswords** (auto-migrating `icloud.json`) or `path`.
+pub fn load_icloud_credentials(path: &Path) -> Result<Option<IcloudCredentials>, String> {
+    let dir = path.parent();
+    match probe_keychain(dir) {
+        KeychainState::Unlocked(kc) => {
+            if let Some(entry) = kc.get("icloud/primary")? {
+                return Ok(Some(IcloudCredentials {
+                    apple_id: entry.username,
+                    app_specific_password: entry.secret,
+                    server_url: if entry.url.trim().is_empty() {
+                        DEFAULT_ICLOUD_CALDAV_URL.to_string()
+                    } else {
+                        entry.url
+                    },
+                    calendar_home_set: entry.metadata.get("calendar_home_set").cloned(),
+                }));
+            }
+            if let Some(legacy) = load_icloud_credentials_from_file(path)? {
+                store_icloud_in_keychain(&kc, &legacy)?;
+                secure_delete_file(path);
+                if let Some(d) = dir {
+                    mark_vault_storage_active(d);
+                }
+                return Ok(Some(legacy));
+            }
+            Ok(None)
+        }
+        KeychainState::Locked(msg) => Err(msg),
+        KeychainState::Unavailable => load_icloud_credentials_from_file(path),
+    }
+}
+
+/// Persists iCloud credentials & cached `calendar-home-set` in **RenkuPasswords** when unlocked
+/// (removing `icloud.json`), or atomically with `0o600` permissions when standalone.
 pub fn save_icloud_credentials(path: &Path, creds: &IcloudCredentials) -> Result<(), String> {
-    let json = Zeroizing::new(
-        serde_json::to_string_pretty(creds)
-            .map_err(|e| format!("failed to serialize icloud.json: {e}"))?,
-    );
-    atomic_write_file(path, json.as_bytes(), 0o600, true)
+    let dir = path.parent();
+    match probe_keychain(dir) {
+        KeychainState::Unlocked(kc) => {
+            store_icloud_in_keychain(&kc, creds)?;
+            secure_delete_file(path);
+            if let Some(d) = dir {
+                mark_vault_storage_active(d);
+            }
+            Ok(())
+        }
+        KeychainState::Locked(msg) => Err(msg),
+        KeychainState::Unavailable => {
+            let json = Zeroizing::new(
+                serde_json::to_string_pretty(creds)
+                    .map_err(|e| format!("failed to serialize icloud.json: {e}"))?,
+            );
+            atomic_write_file(path, json.as_bytes(), 0o600, true)
+        }
+    }
 }
 
 /// Returns `true` for `caldav.icloud.com` and Apple sharded hosts (`pNN-caldav.icloud.com`).

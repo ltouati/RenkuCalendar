@@ -1,0 +1,588 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Client for the **RenkuPasswords** System Secret Store (`passwords-secrets.sock`).
+//!
+//! Stores all RenkuCalendar secrets (Apple iCloud App-Specific Passwords, Google OAuth
+//! client secrets & refresh/access tokens, and CalDAV account passwords) inside the user's
+//! encrypted KeePass KDBX 4 vault in **Passwords** (`RenkuOS Apps` group) instead of
+//! plaintext JSON files on disk.
+//!
+//! Security invariants:
+//! - `#![forbid(unsafe_code)]`, lock-free synchronous Unix-socket IPC.
+//! - Once secrets are stored in **Passwords** (`.passwords_vault_active` marker), Calendar
+//!   never silently downgrades back to plaintext secret files if Passwords is locked or closed.
+//! - Legacy plaintext secret files (`credentials.json`, `icloud.json`, `tokens.json`,
+//!   `google_oauth.json`) are overwritten with zeros and unlinked after migration.
+
+use crate::fs_util::atomic_write_file;
+use crate::secret::SecretString;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+pub const APP_NAMESPACE: &str = "RenkuCalendar";
+pub const VAULT_ACTIVE_MARKER: &str = ".passwords_vault_active";
+const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Returns the default Unix socket path for the RenkuPasswords System Secret Store.
+pub fn default_passwords_socket_path() -> PathBuf {
+    if let Ok(over) = std::env::var("RENKU_PASSWORDS_SOCKET")
+        && !over.trim().is_empty()
+    {
+        return PathBuf::from(over.trim());
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        PathBuf::from("/boot/home/config/var/run/renku/passwords-secrets.sock")
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+            && !dir.trim().is_empty()
+        {
+            return PathBuf::from(dir)
+                .join("renku")
+                .join("passwords-secrets.sock");
+        }
+        std::env::temp_dir()
+            .join("renku-passwords-run")
+            .join("passwords-secrets.sock")
+    }
+}
+
+/// Wire request matching `renku_passwords_core::secret_store::SecretRequest`.
+#[derive(Clone, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum WireRequest {
+    Status,
+    Get {
+        app: String,
+        key: String,
+    },
+    Set {
+        app: String,
+        key: String,
+        title: String,
+        username: String,
+        url: String,
+        secret: SecretString,
+        secondary_secret: SecretString,
+        metadata: BTreeMap<String, String>,
+    },
+    Delete {
+        app: String,
+        key: String,
+    },
+}
+
+/// Wire response matching `renku_passwords_core::secret_store::SecretResponse`.
+#[derive(Clone, Default, Deserialize)]
+pub struct StoredSecretEntry {
+    pub ok: bool,
+    #[serde(default)]
+    pub unlocked: bool,
+    #[serde(default)]
+    pub vault: String,
+    #[serde(default)]
+    pub found: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub secret: SecretString,
+    #[serde(default)]
+    pub secondary_secret: SecretString,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Parameters for storing a secret entry inside RenkuPasswords.
+#[derive(Clone, Default)]
+pub struct SecretPutParams {
+    pub key: String,
+    pub title: String,
+    pub username: String,
+    pub url: String,
+    pub secret: SecretString,
+    pub secondary_secret: SecretString,
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Availability state of the RenkuPasswords System Secret Store.
+pub enum KeychainState {
+    /// Passwords is running and unlocked — use it for all secret reads/writes.
+    Unlocked(PasswordsKeychain),
+    /// Passwords is running (or required via marker) but currently locked.
+    Locked(String),
+    /// Passwords is not running and this data directory has not opted into vault-only storage.
+    Unavailable,
+}
+
+/// Pure-Rust Unix-socket client for RenkuPasswords.
+#[derive(Debug, Clone)]
+pub struct PasswordsKeychain {
+    socket_path: PathBuf,
+}
+
+impl PasswordsKeychain {
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self { socket_path }
+    }
+
+    pub fn status(&self) -> Result<StoredSecretEntry, String> {
+        self.send(&WireRequest::Status)
+    }
+
+    pub fn get(&self, key: &str) -> Result<Option<StoredSecretEntry>, String> {
+        let resp = self.send(&WireRequest::Get {
+            app: APP_NAMESPACE.to_string(),
+            key: key.to_string(),
+        })?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Passwords vault rejected secret read".to_string()));
+        }
+        Ok(resp.found.then_some(resp))
+    }
+
+    pub fn set(&self, params: SecretPutParams) -> Result<(), String> {
+        let resp = self.send(&WireRequest::Set {
+            app: APP_NAMESPACE.to_string(),
+            key: params.key,
+            title: params.title,
+            username: params.username,
+            url: params.url,
+            secret: params.secret,
+            secondary_secret: params.secondary_secret,
+            metadata: params.metadata,
+        })?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Passwords vault rejected secret write".to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, key: &str) -> Result<(), String> {
+        let resp = self.send(&WireRequest::Delete {
+            app: APP_NAMESPACE.to_string(),
+            key: key.to_string(),
+        })?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Passwords vault rejected secret delete".to_string()));
+        }
+        Ok(())
+    }
+
+    fn send(&self, req: &WireRequest) -> Result<StoredSecretEntry, String> {
+        let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
+            format!(
+                "cannot connect to RenkuPasswords secret store ({}): {e}",
+                self.socket_path.display()
+            )
+        })?;
+        let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+        let mut line = Zeroizing::new(
+            serde_json::to_string(req).map_err(|e| format!("serialize keychain request: {e}"))?,
+        );
+        line.push('\n');
+        stream
+            .write_all(line.as_bytes())
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("keychain socket write failed: {e}"))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut raw = Zeroizing::new(Vec::new());
+        let n = reader
+            .by_ref()
+            .take((MAX_IPC_LINE_BYTES as u64) + 1)
+            .read_until(b'\n', &mut raw)
+            .map_err(|e| format!("keychain socket read failed: {e}"))?;
+        if n == 0 || raw.len() > MAX_IPC_LINE_BYTES {
+            return Err("empty or oversized keychain response".to_string());
+        }
+        serde_json::from_slice(&raw).map_err(|e| format!("invalid keychain response JSON: {e}"))
+    }
+}
+
+/// Checks whether `<data_dir>` has been marked as storing secrets exclusively in RenkuPasswords.
+pub fn is_vault_storage_active(data_dir: &Path) -> bool {
+    data_dir.join(VAULT_ACTIVE_MARKER).is_file()
+}
+
+/// Records the non-secret marker indicating `<data_dir>` stores secrets in RenkuPasswords.
+pub fn mark_vault_storage_active(data_dir: &Path) {
+    let _ = atomic_write_file(
+        &data_dir.join(VAULT_ACTIVE_MARKER),
+        b"vault=RenkuPasswords\n",
+        0o600,
+        true,
+    );
+}
+
+/// Overwrites a legacy plaintext secret file with zero bytes and removes it from disk.
+pub fn secure_delete_file(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    let len = (meta.len() as usize).min(256 * 1024);
+    if len > 0
+        && let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path)
+    {
+        let zeros = vec![0u8; len];
+        let _ = f.write_all(&zeros);
+        let _ = f.sync_all();
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Probes the RenkuPasswords System Secret Store for `data_dir`.
+///
+/// - If Passwords is reachable and unlocked -> `KeychainState::Unlocked`.
+/// - If Passwords is reachable and locked -> `KeychainState::Locked`.
+/// - If Passwords is not reachable, returns `KeychainState::Locked` when `data_dir` already
+///   migrated to Passwords (preventing plaintext downgrade), otherwise `KeychainState::Unavailable`.
+pub fn probe_keychain(data_dir: Option<&Path>) -> KeychainState {
+    let sock = default_passwords_socket_path();
+    let require_vault = std::env::var("RENKU_PASSWORDS_REQUIRE").ok().as_deref() == Some("1")
+        || data_dir.is_some_and(is_vault_storage_active);
+
+    if sock.exists() {
+        let client = PasswordsKeychain::new(sock);
+        match client.status() {
+            Ok(st) if st.ok && st.unlocked => return KeychainState::Unlocked(client),
+            Ok(st) => {
+                let msg = st.error.unwrap_or_else(|| {
+                    "Passwords vault is locked. Unlock Passwords to access Calendar secrets."
+                        .to_string()
+                });
+                return KeychainState::Locked(msg);
+            }
+            Err(_) => {}
+        }
+    }
+
+    if require_vault {
+        KeychainState::Locked(
+            "Passwords is locked or closed. Open and unlock Passwords to access Calendar secrets."
+                .to_string(),
+        )
+    } else {
+        KeychainState::Unavailable
+    }
+}
+
+/// Builds a stable, readable RenkuPasswords key for a calendar account credential.
+pub fn account_credential_key(account_id: &str) -> String {
+    format!("account/{account_id}")
+}
+
+/// Summary returned by [`migrate_all_secrets_to_passwords`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub accounts_migrated: usize,
+    pub icloud_migrated: bool,
+    pub google_oauth_migrated: bool,
+    pub google_tokens_migrated: bool,
+    pub plaintext_files_removed: usize,
+}
+
+/// Migrates all legacy plaintext secrets inside `data_dir` (`credentials.json`, `icloud.json`,
+/// `google_oauth.json`, `tokens.json`) into the unlocked **RenkuPasswords** KDBX 4 vault and
+/// securely deletes every migrated plaintext file.
+pub fn migrate_all_secrets_to_passwords(data_dir: &Path) -> Result<MigrationReport, String> {
+    let kc = match probe_keychain(Some(data_dir)) {
+        KeychainState::Unlocked(c) => c,
+        KeychainState::Locked(msg) => return Err(msg),
+        KeychainState::Unavailable => {
+            return Err(
+                "RenkuPasswords is not running. Open and unlock Passwords (or start `renku-passwords secret-daemon`) first."
+                    .to_string(),
+            );
+        }
+    };
+    migrate_all_secrets_with_client(data_dir, &kc)
+}
+
+/// Migrates all legacy plaintext secrets in `data_dir` using an explicit [`PasswordsKeychain`].
+pub fn migrate_all_secrets_with_client(
+    data_dir: &Path,
+    kc: &PasswordsKeychain,
+) -> Result<MigrationReport, String> {
+    let mut report = MigrationReport::default();
+
+    // 1. Account credentials (credentials.json)
+    let cred_path = data_dir.join("credentials.json");
+    if cred_path.is_file() {
+        let store = crate::store::CalendarStore::new(data_dir.to_path_buf());
+        let legacy_creds = store.load_plaintext_credentials_file()?;
+        let ws = store.load_workspace().ok();
+        for cred in legacy_creds {
+            let acc_meta = ws
+                .as_ref()
+                .and_then(|w| w.account_by_id(&cred.account_id));
+            let title = acc_meta.map_or_else(
+                || format!("Calendar — Account ({})", cred.account_id),
+                |a| format!("Calendar — {} ({})", a.display_name, a.provider.as_str()),
+            );
+            let mut meta = BTreeMap::new();
+            meta.insert("account_id".to_string(), cred.account_id.clone());
+            if cred.token_expires_at > 0 {
+                meta.insert(
+                    "token_expires_at".to_string(),
+                    cred.token_expires_at.to_string(),
+                );
+            }
+            kc.set(SecretPutParams {
+                key: account_credential_key(&cred.account_id),
+                title,
+                username: acc_meta.map_or_default(|a| a.username.clone()),
+                url: acc_meta.map_or_default(|a| a.server_url.clone()),
+                secret: cred.secret,
+                secondary_secret: cred.refresh_token,
+                metadata: meta,
+            })?;
+            report.accounts_migrated += 1;
+        }
+        secure_delete_file(&cred_path);
+        report.plaintext_files_removed += 1;
+    }
+
+    // 2. Apple iCloud credentials (icloud.json)
+    let icloud_path = data_dir.join("icloud.json");
+    if icloud_path.is_file()
+        && let Some(ic) = crate::icloud_calendar::load_icloud_credentials_from_file(&icloud_path)?
+    {
+        crate::icloud_calendar::store_icloud_in_keychain(kc, &ic)?;
+        secure_delete_file(&icloud_path);
+        report.icloud_migrated = true;
+        report.plaintext_files_removed += 1;
+    }
+
+    // 3. Google OAuth client config (google_oauth.json)
+    let goauth_path = data_dir.join("google_oauth.json");
+    if goauth_path.is_file()
+        && let Some(cfg) = crate::google_calendar::load_oauth_config_from_file(&goauth_path)
+    {
+        crate::google_calendar::store_oauth_config_in_keychain(kc, &cfg)?;
+        secure_delete_file(&goauth_path);
+        report.google_oauth_migrated = true;
+        report.plaintext_files_removed += 1;
+    }
+
+    // 4. Google OAuth tokens (tokens.json)
+    let tok_path = data_dir.join("tokens.json");
+    if tok_path.is_file()
+        && let Some(toks) = crate::google_calendar::load_tokens_from_file(&tok_path)?
+    {
+        crate::google_calendar::store_tokens_in_keychain(kc, &toks)?;
+        secure_delete_file(&tok_path);
+        report.google_tokens_migrated = true;
+        report.plaintext_files_removed += 1;
+    }
+
+    mark_vault_storage_active(data_dir);
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::google_calendar::{GoogleOAuthConfig, StoredTokens};
+    use crate::icloud_calendar::IcloudCredentials;
+    use crate::model::AccountCredential;
+    use crate::store::CalendarStore;
+    use std::collections::HashMap;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    fn spawn_mock_passwords_server(
+        sock_path: PathBuf,
+        unlocked_flag: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<()> {
+        let listener = UnixListener::bind(&sock_path).expect("bind mock passwords socket");
+        listener.set_nonblocking(true).unwrap();
+        thread::spawn(move || {
+            let mut entries: HashMap<String, serde_json::Value> = HashMap::new();
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut br = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if br.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let req: serde_json::Value =
+                            serde_json::from_str(&line).unwrap_or_else(|_| serde_json::json!({}));
+                        let op = req["op"].as_str().unwrap_or("");
+                        let unlocked = unlocked_flag.load(Ordering::Acquire);
+                        let resp = match op {
+                            "status" => serde_json::json!({
+                                "ok": true, "unlocked": unlocked, "vault": "Personal"
+                            }),
+                            _ if !unlocked => serde_json::json!({
+                                "ok": false, "unlocked": false,
+                                "error": "Passwords vault is locked."
+                            }),
+                            "set" => {
+                                let k = format!(
+                                    "{}/{}",
+                                    req["app"].as_str().unwrap_or(""),
+                                    req["key"].as_str().unwrap_or("")
+                                );
+                                entries.insert(k, req);
+                                serde_json::json!({ "ok": true, "unlocked": true, "found": true })
+                            }
+                            "get" => {
+                                let k = format!(
+                                    "{}/{}",
+                                    req["app"].as_str().unwrap_or(""),
+                                    req["key"].as_str().unwrap_or("")
+                                );
+                                if let Some(v) = entries.get(&k) {
+                                    serde_json::json!({
+                                        "ok": true, "unlocked": true, "found": true,
+                                        "title": v["title"], "username": v["username"],
+                                        "url": v["url"], "secret": v["secret"],
+                                        "secondary_secret": v["secondary_secret"],
+                                        "metadata": v["metadata"]
+                                    })
+                                } else {
+                                    serde_json::json!({ "ok": true, "unlocked": true, "found": false })
+                                }
+                            }
+                            "delete" => {
+                                let k = format!(
+                                    "{}/{}",
+                                    req["app"].as_str().unwrap_or(""),
+                                    req["key"].as_str().unwrap_or("")
+                                );
+                                let existed = entries.remove(&k).is_some();
+                                serde_json::json!({ "ok": true, "unlocked": true, "found": existed })
+                            }
+                            _ => serde_json::json!({ "ok": false, "error": "unknown op" }),
+                        };
+                        let mut out = resp.to_string();
+                        out.push('\n');
+                        let _ = stream.write_all(out.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn migrates_all_plaintext_secrets_to_passwords_and_prevents_plaintext_downgrade() {
+        let dir = std::env::temp_dir().join(format!("renku_cal_kc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Write all 4 legacy plaintext secret files
+        let store = CalendarStore::new(dir.clone());
+        store
+            .save_credential(AccountCredential {
+                account_id: "acc-caldav".to_string(),
+                secret: SecretString::new("caldav-secret-1"),
+                refresh_token: SecretString::default(),
+                token_expires_at: 0,
+            })
+            .unwrap();
+        crate::icloud_calendar::save_icloud_credentials(
+            &dir.join("icloud.json"),
+            &IcloudCredentials::new("alex@icloud.com", "aaaa-bbbb-cccc-dddd")
+                .with_cached_home_set(Some("https://p42-caldav.icloud.com/123/calendars/".into())),
+        )
+        .unwrap();
+        GoogleOAuthConfig::new("cid-123", "csec-456")
+            .save_to_dir(&dir)
+            .unwrap();
+        crate::google_calendar::save_tokens(
+            &dir.join("tokens.json"),
+            &StoredTokens {
+                access_token: SecretString::new("ya29.tok"),
+                refresh_token: SecretString::new("1//ref"),
+                expires_at_unix: 2_000_000_000,
+                token_type: "Bearer".to_string(),
+                scope: crate::google_calendar::SCOPE_CALENDAR_READWRITE.to_string(),
+                client_id: "cid-123".to_string(),
+                client_secret: SecretString::new("csec-456"),
+            },
+        )
+        .unwrap();
+
+        assert!(dir.join("credentials.json").is_file());
+        assert!(dir.join("icloud.json").is_file());
+        assert!(dir.join("google_oauth.json").is_file());
+        assert!(dir.join("tokens.json").is_file());
+
+        // Start mock RenkuPasswords socket and migrate all secrets
+        let sock = dir.join("passwords-secrets.sock");
+        let unlocked = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv = spawn_mock_passwords_server(sock.clone(), Arc::clone(&unlocked), Arc::clone(&stop));
+        let kc = PasswordsKeychain::new(sock.clone());
+
+        let rep = migrate_all_secrets_with_client(&dir, &kc).expect("migrate all secrets");
+        assert_eq!(rep.accounts_migrated, 1);
+        assert!(rep.icloud_migrated);
+        assert!(rep.google_oauth_migrated);
+        assert!(rep.google_tokens_migrated);
+        assert_eq!(rep.plaintext_files_removed, 4);
+
+        // Every plaintext secret file must be wiped & deleted from disk!
+        assert!(!dir.join("credentials.json").exists());
+        assert!(!dir.join("icloud.json").exists());
+        assert!(!dir.join("google_oauth.json").exists());
+        assert!(!dir.join("tokens.json").exists());
+        assert!(is_vault_storage_active(&dir));
+
+        // Verify all secrets are readable back from RenkuPasswords
+        let acc = kc.get("account/acc-caldav").unwrap().unwrap();
+        assert_eq!(acc.secret.expose(), "caldav-secret-1");
+        let ic = kc.get("icloud/primary").unwrap().unwrap();
+        assert_eq!(ic.username, "alex@icloud.com");
+        assert_eq!(ic.secret.expose(), "aaaa-bbbb-cccc-dddd");
+        let gt = kc.get("google/tokens").unwrap().unwrap();
+        assert_eq!(gt.secret.expose(), "ya29.tok");
+        assert_eq!(gt.secondary_secret.expose(), "1//ref");
+        let gc = kc.get("google/oauth_client").unwrap().unwrap();
+        assert_eq!(gc.username, "cid-123");
+        assert_eq!(gc.secret.expose(), "csec-456");
+
+        // When locked, keychain refuses reads/writes and store refuses plaintext downgrade
+        unlocked.store(false, Ordering::Release);
+        assert!(kc.get("icloud/primary").is_err());
+        assert!(matches!(probe_keychain(Some(&dir)), KeychainState::Locked(_)));
+
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -79,6 +79,7 @@ Apple iCloud Calendar uses HTTP Basic Auth over HTTPS (`https://caldav.icloud.co
 - **Fast Capture:** `COMPLETED TODAY` summary section and a pinned `+ Add a task…` quick-add bar.
 
 ### Desktop Integration & Security
+- **RenkuPasswords Encrypted Vault Storage:** When **Passwords** (`apps/Passwords`) is unlocked (or `renku-passwords secret-daemon` is running), all Calendar secrets — Apple iCloud App-Specific Passwords, Google OAuth client secrets & access/refresh tokens, and CalDAV credentials — are saved exclusively inside your encrypted **KeePass KDBX 4** vault (`RenkuOS Apps` group) via `/boot/home/config/var/run/renku/passwords-secrets.sock`, and any legacy plaintext files (`credentials.json`, `icloud.json`, `google_oauth.json`, `tokens.json`) are securely wiped and deleted. Run `renku-calendar migrate-secrets` to migrate existing files explicitly.
 - **RenkuSpotLight Plugin (`renku-calendar-plugin`):** Search upcoming recurring events and open tasks directly from SpotLight, or type `task <title>` for instant quick-add.
 - **Native Haiku Look & 5 Locales:** Follows live Haiku Light/Dark themes and HiDPI font scaling, with synchronized `.catkeys` catalogs for **English (`en`), French (`fr`), German (`de`), Spanish (`es`), and Japanese (`ja`)** and custom HVIF Deskbar icons.
 - **Hardened Storage & Transport:** `#![forbid(unsafe_code)]`, pure-Rust HTTPS via `rustls` + Mozilla WebPKI roots, isolated `0600` credentials storage with `Zeroizing` secrets, `O_NOFOLLOW | O_NONBLOCK` file I/O, and CLI rejection of raw secret flags on argv.

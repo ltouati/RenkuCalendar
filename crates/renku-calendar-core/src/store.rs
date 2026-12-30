@@ -16,6 +16,10 @@ use crate::fs_util::{
     atomic_write_file, ensure_private_dir, read_regular_text_bounded, sanitize_id_filename,
 };
 use crate::ics::{parse_ics, serialize_ics};
+use crate::keychain::{
+    KeychainState, SecretPutParams, account_credential_key, mark_vault_storage_active,
+    probe_keychain, secure_delete_file,
+};
 use crate::model::{
     AccountCredential, CalendarAccount, CalendarEvent, CalendarSource, CalendarWorkspace, TaskItem,
     TaskList,
@@ -210,7 +214,7 @@ impl CalendarStore {
         Ok(())
     }
 
-    pub fn load_credentials(&self) -> Result<Vec<AccountCredential>, String> {
+    pub(crate) fn load_plaintext_credentials_file(&self) -> Result<Vec<AccountCredential>, String> {
         let p = self.root.join("credentials.json");
         match std::fs::symlink_metadata(&p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -223,53 +227,162 @@ impl CalendarStore {
         Ok(bundle.credentials)
     }
 
+    pub fn load_credentials(&self) -> Result<Vec<AccountCredential>, String> {
+        self.load_plaintext_credentials_file()
+    }
+
+    fn credential_from_keychain_entry(
+        account_id: &str,
+        entry: crate::keychain::StoredSecretEntry,
+    ) -> AccountCredential {
+        let expires = entry
+            .metadata
+            .get("token_expires_at")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        AccountCredential {
+            account_id: account_id.to_string(),
+            secret: entry.secret,
+            refresh_token: entry.secondary_secret,
+            token_expires_at: expires,
+        }
+    }
+
+    fn store_credential_in_keychain(
+        &self,
+        kc: &crate::keychain::PasswordsKeychain,
+        cred: &AccountCredential,
+    ) -> Result<(), String> {
+        let idx = self.load_index_if_present().ok().flatten();
+        let acc_meta = idx
+            .as_ref()
+            .and_then(|i| i.accounts.iter().find(|a| a.id == cred.account_id));
+        let title = acc_meta.map_or_else(
+            || format!("Calendar — Account ({})", cred.account_id),
+            |a| format!("Calendar — {} ({})", a.display_name, a.provider.as_str()),
+        );
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("account_id".to_string(), cred.account_id.clone());
+        if cred.token_expires_at > 0 {
+            metadata.insert(
+                "token_expires_at".to_string(),
+                cred.token_expires_at.to_string(),
+            );
+        }
+        kc.set(SecretPutParams {
+            key: account_credential_key(&cred.account_id),
+            title,
+            username: acc_meta.map_or_default(|a| a.username.clone()),
+            url: acc_meta.map_or_default(|a| a.server_url.clone()),
+            secret: cred.secret.clone(),
+            secondary_secret: cred.refresh_token.clone(),
+            metadata,
+        })
+    }
+
     pub fn get_credential(&self, account_id: &str) -> Result<Option<AccountCredential>, String> {
-        let all = self.load_credentials()?;
-        Ok(all.into_iter().find(|c| c.account_id == account_id))
+        match probe_keychain(Some(&self.root)) {
+            KeychainState::Unlocked(kc) => {
+                if let Some(entry) = kc.get(&account_credential_key(account_id))? {
+                    return Ok(Some(Self::credential_from_keychain_entry(account_id, entry)));
+                }
+                // Auto-migrate any legacy plaintext credentials.json into RenkuPasswords.
+                let legacy = self.load_plaintext_credentials_file()?;
+                if !legacy.is_empty() {
+                    let mut matched = None;
+                    for c in legacy {
+                        self.store_credential_in_keychain(&kc, &c)?;
+                        if c.account_id == account_id {
+                            matched = Some(c);
+                        }
+                    }
+                    secure_delete_file(&self.root.join("credentials.json"));
+                    mark_vault_storage_active(&self.root);
+                    return Ok(matched);
+                }
+                Ok(None)
+            }
+            KeychainState::Locked(msg) => Err(msg),
+            KeychainState::Unavailable => {
+                let all = self.load_plaintext_credentials_file()?;
+                Ok(all.into_iter().find(|c| c.account_id == account_id))
+            }
+        }
     }
 
     pub fn save_credential(&self, cred: AccountCredential) -> Result<(), String> {
         self.ensure_layout()?;
-        let mut all = self.load_credentials()?;
-        all.retain(|c| c.account_id != cred.account_id);
-        all.push(cred);
-        let bundle = CredentialBundle {
-            version: 1,
-            credentials: all,
-        };
-        let json = Zeroizing::new(
-            serde_json::to_string_pretty(&bundle)
-                .map_err(|e| format!("serialize credentials failed: {e}"))?,
-        );
-        atomic_write_file(
-            &self.root.join("credentials.json"),
-            json.as_bytes(),
-            0o600,
-            true,
-        )
+        match probe_keychain(Some(&self.root)) {
+            KeychainState::Unlocked(kc) => {
+                self.store_credential_in_keychain(&kc, &cred)?;
+                // Migrate any remaining legacy credentials and remove plaintext file.
+                let legacy = self.load_plaintext_credentials_file()?;
+                for other in legacy {
+                    if other.account_id != cred.account_id {
+                        self.store_credential_in_keychain(&kc, &other)?;
+                    }
+                }
+                secure_delete_file(&self.root.join("credentials.json"));
+                mark_vault_storage_active(&self.root);
+                Ok(())
+            }
+            KeychainState::Locked(msg) => Err(msg),
+            KeychainState::Unavailable => {
+                let mut all = self.load_plaintext_credentials_file()?;
+                all.retain(|c| c.account_id != cred.account_id);
+                all.push(cred);
+                let bundle = CredentialBundle {
+                    version: 1,
+                    credentials: all,
+                };
+                let json = Zeroizing::new(
+                    serde_json::to_string_pretty(&bundle)
+                        .map_err(|e| format!("serialize credentials failed: {e}"))?,
+                );
+                atomic_write_file(
+                    &self.root.join("credentials.json"),
+                    json.as_bytes(),
+                    0o600,
+                    true,
+                )
+            }
+        }
     }
 
     pub fn delete_credential(&self, account_id: &str) -> Result<(), String> {
-        let mut all = self.load_credentials()?;
-        let before = all.len();
-        all.retain(|c| c.account_id != account_id);
-        if all.len() == before {
-            return Ok(());
+        match probe_keychain(Some(&self.root)) {
+            KeychainState::Unlocked(kc) => {
+                kc.delete(&account_credential_key(account_id))?;
+                let p = self.root.join("credentials.json");
+                if p.is_file() {
+                    secure_delete_file(&p);
+                }
+                Ok(())
+            }
+            KeychainState::Locked(msg) => Err(msg),
+            KeychainState::Unavailable => {
+                let mut all = self.load_plaintext_credentials_file()?;
+                let before = all.len();
+                all.retain(|c| c.account_id != account_id);
+                if all.len() == before {
+                    return Ok(());
+                }
+                let bundle = CredentialBundle {
+                    version: 1,
+                    credentials: all,
+                };
+                let json = Zeroizing::new(
+                    serde_json::to_string_pretty(&bundle)
+                        .map_err(|e| format!("serialize credentials failed: {e}"))?,
+                );
+                atomic_write_file(
+                    &self.root.join("credentials.json"),
+                    json.as_bytes(),
+                    0o600,
+                    true,
+                )
+            }
         }
-        let bundle = CredentialBundle {
-            version: 1,
-            credentials: all,
-        };
-        let json = Zeroizing::new(
-            serde_json::to_string_pretty(&bundle)
-                .map_err(|e| format!("serialize credentials failed: {e}"))?,
-        );
-        atomic_write_file(
-            &self.root.join("credentials.json"),
-            json.as_bytes(),
-            0o600,
-            true,
-        )
     }
 
     /// Imports an external `.ics` file into `calendar_id` and `list_id` (scoping upserts

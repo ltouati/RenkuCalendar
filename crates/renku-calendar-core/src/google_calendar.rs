@@ -18,6 +18,10 @@
 
 use crate::datetime::{CivilDate, CivilDateTime, CivilTime, now_unix_secs};
 use crate::fs_util::{atomic_write_file, read_regular_text_bounded, sanitize_display_text};
+use crate::keychain::{
+    KeychainState, PasswordsKeychain, SecretPutParams, mark_vault_storage_active, probe_keychain,
+    secure_delete_file,
+};
 use crate::model::CalendarEvent;
 use crate::rrule::RecurrenceRule;
 use crate::secret::{PkcePair, SecretString};
@@ -161,8 +165,8 @@ impl GoogleOAuthConfig {
         self
     }
 
-    /// Loads `client_id` / `client_secret` from env (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`)
-    /// or `<settings_dir>/google_oauth.json`.
+    /// Loads `client_id` / `client_secret` from env (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`),
+    /// **RenkuPasswords** (`google/oauth_client`), or `<settings_dir>/google_oauth.json`.
     pub fn load_from_env_or_dir(settings_dir: &Path) -> Option<Self> {
         if let Ok(cid) = std::env::var("GOOGLE_CLIENT_ID")
             && !cid.trim().is_empty()
@@ -171,34 +175,91 @@ impl GoogleOAuthConfig {
             return Some(Self::new(cid, secret));
         }
         let path = settings_dir.join("google_oauth.json");
-        let raw = read_regular_text_bounded(&path, MAX_TOKEN_FILE_BYTES).ok()?;
-        let parsed: GoogleClientCredentialsFile = serde_json::from_str(&raw).ok()?;
-        if parsed.client_id.trim().is_empty() {
-            return None;
+        match probe_keychain(Some(settings_dir)) {
+            KeychainState::Unlocked(kc) => {
+                if let Ok(Some(entry)) = kc.get("google/oauth_client")
+                    && !entry.username.trim().is_empty()
+                {
+                    let mut cfg = Self::new(entry.username, entry.secret.expose());
+                    if let Some(scope) = entry.metadata.get("scope").filter(|s| !s.trim().is_empty())
+                    {
+                        cfg.scope = scope.clone();
+                    }
+                    return Some(cfg);
+                }
+                if let Some(cfg) = load_oauth_config_from_file(&path) {
+                    if store_oauth_config_in_keychain(&kc, &cfg).is_ok() {
+                        secure_delete_file(&path);
+                        mark_vault_storage_active(settings_dir);
+                    }
+                    return Some(cfg);
+                }
+                None
+            }
+            KeychainState::Locked(_) => None,
+            KeychainState::Unavailable => load_oauth_config_from_file(&path),
         }
-        let mut cfg = Self::new(parsed.client_id, parsed.client_secret.expose());
-        if let Some(scope) = parsed.scope.filter(|s| !s.trim().is_empty()) {
-            cfg.scope = scope;
-        }
-        Some(cfg)
     }
 
-    /// Persists `client_id` / `client_secret` to `<settings_dir>/google_oauth.json` (`0o600`).
+    /// Persists `client_id` / `client_secret` in **RenkuPasswords** when unlocked (scrubbing
+    /// `google_oauth.json`), or falls back to `<settings_dir>/google_oauth.json` (`0o600`).
     pub fn save_to_dir(&self, settings_dir: &Path) -> Result<(), String> {
         if self.client_id.trim().is_empty() {
             return Ok(());
         }
-        let file = GoogleClientCredentialsFile {
-            client_id: self.client_id.clone(),
-            client_secret: self.client_secret.clone(),
-            scope: Some(self.scope.clone()),
-        };
-        let json = Zeroizing::new(
-            serde_json::to_string_pretty(&file)
-                .map_err(|e| format!("failed to serialize google_oauth.json: {e}"))?,
-        );
-        atomic_write_file(&settings_dir.join("google_oauth.json"), json.as_bytes(), 0o600, true)
+        let path = settings_dir.join("google_oauth.json");
+        match probe_keychain(Some(settings_dir)) {
+            KeychainState::Unlocked(kc) => {
+                store_oauth_config_in_keychain(&kc, self)?;
+                secure_delete_file(&path);
+                mark_vault_storage_active(settings_dir);
+                Ok(())
+            }
+            KeychainState::Locked(msg) => Err(msg),
+            KeychainState::Unavailable => {
+                let file = GoogleClientCredentialsFile {
+                    client_id: self.client_id.clone(),
+                    client_secret: self.client_secret.clone(),
+                    scope: Some(self.scope.clone()),
+                };
+                let json = Zeroizing::new(
+                    serde_json::to_string_pretty(&file)
+                        .map_err(|e| format!("failed to serialize google_oauth.json: {e}"))?,
+                );
+                atomic_write_file(&path, json.as_bytes(), 0o600, true)
+            }
+        }
     }
+}
+
+pub(crate) fn load_oauth_config_from_file(path: &Path) -> Option<GoogleOAuthConfig> {
+    let raw = read_regular_text_bounded(path, MAX_TOKEN_FILE_BYTES).ok()?;
+    let parsed: GoogleClientCredentialsFile = serde_json::from_str(&raw).ok()?;
+    if parsed.client_id.trim().is_empty() {
+        return None;
+    }
+    let mut cfg = GoogleOAuthConfig::new(parsed.client_id, parsed.client_secret.expose());
+    if let Some(scope) = parsed.scope.filter(|s| !s.trim().is_empty()) {
+        cfg.scope = scope;
+    }
+    Some(cfg)
+}
+
+pub(crate) fn store_oauth_config_in_keychain(
+    kc: &PasswordsKeychain,
+    cfg: &GoogleOAuthConfig,
+) -> Result<(), String> {
+    let mut metadata = std::collections::BTreeMap::new();
+    metadata.insert("scope".to_string(), cfg.scope.clone());
+    kc.set(SecretPutParams {
+        key: "google/oauth_client".to_string(),
+        title: "Calendar — Google OAuth Client".to_string(),
+        username: cfg.client_id.clone(),
+        url: cfg.auth_endpoint.clone(),
+        secret: cfg.client_secret.clone(),
+        secondary_secret: SecretString::default(),
+        metadata,
+    })
 }
 
 /// Persisted OAuth 2.0 tokens stored in `/boot/home/config/settings/<app_name>/tokens.json`.
@@ -299,8 +360,7 @@ fn sanitize_app_name(raw: &str) -> String {
     }
 }
 
-/// Loads persisted OAuth tokens from `path`, returning `Ok(None)` if not present yet.
-pub fn load_tokens(path: &Path) -> Result<Option<StoredTokens>, String> {
+pub(crate) fn load_tokens_from_file(path: &Path) -> Result<Option<StoredTokens>, String> {
     if !path.exists() {
         return Ok(None);
     }
@@ -310,11 +370,111 @@ pub fn load_tokens(path: &Path) -> Result<Option<StoredTokens>, String> {
     Ok(Some(parsed))
 }
 
-/// Saves OAuth tokens atomically with private (`0o600`) file permissions.
+pub(crate) fn store_tokens_in_keychain(
+    kc: &PasswordsKeychain,
+    tokens: &StoredTokens,
+) -> Result<(), String> {
+    let mut metadata = std::collections::BTreeMap::new();
+    metadata.insert("expires_at_unix".to_string(), tokens.expires_at_unix.to_string());
+    metadata.insert("token_type".to_string(), tokens.token_type.clone());
+    metadata.insert("scope".to_string(), tokens.scope.clone());
+    if !tokens.client_id.is_empty() {
+        metadata.insert("client_id".to_string(), tokens.client_id.clone());
+    }
+    kc.set(SecretPutParams {
+        key: "google/tokens".to_string(),
+        title: "Calendar — Google OAuth Tokens".to_string(),
+        username: tokens.client_id.clone(),
+        url: DEFAULT_TOKEN_ENDPOINT.to_string(),
+        secret: tokens.access_token.clone(),
+        secondary_secret: tokens.refresh_token.clone(),
+        metadata,
+    })?;
+    if !tokens.client_id.is_empty() && !tokens.client_secret.is_empty() {
+        let cfg = GoogleOAuthConfig::new(&tokens.client_id, tokens.client_secret.expose())
+            .with_scope(if tokens.scope.is_empty() {
+                SCOPE_CALENDAR_READWRITE
+            } else {
+                &tokens.scope
+            });
+        store_oauth_config_in_keychain(kc, &cfg)?;
+    }
+    Ok(())
+}
+
+/// Loads persisted OAuth tokens from **RenkuPasswords** (auto-migrating `tokens.json`) or `path`.
+pub fn load_tokens(path: &Path) -> Result<Option<StoredTokens>, String> {
+    let dir = path.parent();
+    match probe_keychain(dir) {
+        KeychainState::Unlocked(kc) => {
+            if let Some(entry) = kc.get("google/tokens")? {
+                let client_secret = kc
+                    .get("google/oauth_client")
+                    .ok()
+                    .flatten()
+                    .map(|c| c.secret)
+                    .unwrap_or_default();
+                let expires_at_unix = entry
+                    .metadata
+                    .get("expires_at_unix")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let client_id = entry
+                    .metadata
+                    .get("client_id")
+                    .cloned()
+                    .unwrap_or(entry.username);
+                return Ok(Some(StoredTokens {
+                    access_token: entry.secret,
+                    refresh_token: entry.secondary_secret,
+                    expires_at_unix,
+                    token_type: entry
+                        .metadata
+                        .get("token_type")
+                        .cloned()
+                        .unwrap_or_else(|| "Bearer".to_string()),
+                    scope: entry.metadata.get("scope").cloned().unwrap_or_default(),
+                    client_id,
+                    client_secret,
+                }));
+            }
+            if let Some(legacy) = load_tokens_from_file(path)? {
+                store_tokens_in_keychain(&kc, &legacy)?;
+                secure_delete_file(path);
+                if let Some(d) = dir {
+                    mark_vault_storage_active(d);
+                }
+                return Ok(Some(legacy));
+            }
+            Ok(None)
+        }
+        KeychainState::Locked(msg) => Err(msg),
+        KeychainState::Unavailable => load_tokens_from_file(path),
+    }
+}
+
+/// Saves OAuth tokens into **RenkuPasswords** when unlocked (removing `tokens.json`),
+/// or atomically with `0o600` permissions when standalone.
 pub fn save_tokens(path: &Path, tokens: &StoredTokens) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(tokens)
-        .map_err(|e| format!("failed to serialize tokens: {e}"))?;
-    atomic_write_file(path, json.as_bytes(), 0o600, true)
+    let dir = path.parent();
+    match probe_keychain(dir) {
+        KeychainState::Unlocked(kc) => {
+            store_tokens_in_keychain(&kc, tokens)?;
+            secure_delete_file(path);
+            if let Some(d) = dir {
+                mark_vault_storage_active(d);
+            }
+            Ok(())
+        }
+        KeychainState::Locked(msg) => Err(msg),
+        KeychainState::Unavailable => {
+            let json = Zeroizing::new(
+                serde_json::to_string_pretty(tokens)
+                    .map_err(|e| format!("failed to serialize tokens: {e}"))?,
+            );
+            atomic_write_file(path, json.as_bytes(), 0o600, true)
+        }
+    }
 }
 
 /// Generates a cryptographically random URL-safe CSRF `state` token.

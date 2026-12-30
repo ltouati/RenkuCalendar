@@ -19,6 +19,7 @@ pub mod google_calendar;
 pub mod i18n;
 pub mod icloud_calendar;
 pub mod ics;
+pub mod keychain;
 pub mod model;
 pub mod rrule;
 pub mod secret;

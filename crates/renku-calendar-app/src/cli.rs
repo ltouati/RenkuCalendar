@@ -13,6 +13,7 @@ use renku_calendar_core::icloud_calendar::{
     IcloudCalendarClient, IcloudCredentials, default_icloud_config_path, icloud_config_path_in_dir,
     save_icloud_credentials,
 };
+use renku_calendar_core::keychain::migrate_all_secrets_to_passwords;
 use renku_calendar_core::model::{
     AccountCredential, AccountProvider, CalendarAccount, CalendarEvent, default_data_dir,
 };
@@ -41,6 +42,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "account-list"
             | "google-auth"
             | "icloud-auth"
+            | "migrate-secrets"
             | "sync"
             | "mock-sync-server"
     )
@@ -79,6 +81,7 @@ CLI Commands:
                [--name <N>] [--readonly]
   icloud-auth  [--data-dir <DIR>] --email <APPLE_ID> --password-env <VAR>
                [--url <URL>] [--name <N>] [--no-sync-tasks]
+  migrate-secrets [--data-dir <DIR>]
   sync         [--data-dir <DIR>] [--account <ID>] [--json]
   mock-sync-server --port <PORT> [--duration-secs <N>]
   -h, --help                Show this help message"
@@ -151,6 +154,7 @@ pub fn run_cli(cmd: &str, args: &[String]) -> Result<(), String> {
         "account-list" => cmd_account_list(args),
         "google-auth" => cmd_google_auth(args),
         "icloud-auth" => cmd_icloud_auth(args),
+        "migrate-secrets" => cmd_migrate_secrets(args),
         "sync" => cmd_sync(args),
         "mock-sync-server" => cmd_mock_sync_server(args),
         other => Err(format!("unknown command '{other}'")),
@@ -563,6 +567,21 @@ fn cmd_icloud_auth(args: &[String]) -> Result<(), String> {
     println!(
         "[OK] Authenticated Apple iCloud account '{acc_id}' ({discovered_count} calendars discovered, saved to {})",
         cfg_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_migrate_secrets(args: &[String]) -> Result<(), String> {
+    let p = ParsedArgs::parse(args, &["--data-dir"], &[])?;
+    let data_dir = p.data_dir()?;
+    let rep = migrate_all_secrets_to_passwords(&data_dir)?;
+    println!(
+        "[OK] Migrated secrets to RenkuPasswords vault (accounts={}, icloud={}, google_oauth={}, google_tokens={}, plaintext_files_removed={})",
+        rep.accounts_migrated,
+        rep.icloud_migrated,
+        rep.google_oauth_migrated,
+        rep.google_tokens_migrated,
+        rep.plaintext_files_removed
     );
     Ok(())
 }
