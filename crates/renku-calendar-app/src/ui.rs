@@ -29,6 +29,9 @@ use renku_calendar_core::fs_util::{read_regular_text_bounded, sanitize_display_t
 use renku_calendar_core::google_calendar::{
     self, GoogleOAuthConfig, run_async, tokens_path_in_dir,
 };
+use renku_calendar_core::icloud_calendar::{
+    IcloudCredentials, icloud_config_path_in_dir, load_icloud_credentials, save_icloud_credentials,
+};
 use renku_calendar_core::i18n::Catalog;
 use renku_calendar_core::model::{
     AccountCredential, AccountProvider, COLOR_BLUE, CalendarAccount, CalendarEvent,
@@ -822,11 +825,17 @@ impl CalendarView {
                 self.account_draft.oauth_client_secret = cfg.client_secret;
             }
             self.active_field = ActiveField::AccClientId;
+        } else if provider == AccountProvider::AppleIcloud {
+            if let Ok(Some(ic)) = load_icloud_credentials(&icloud_config_path_in_dir(self.store.root())) {
+                self.account_draft.username = ic.apple_id;
+                self.account_draft.secret = ic.app_specific_password;
+                if !ic.server_url.trim().is_empty() {
+                    self.account_draft.server_url = ic.server_url;
+                }
+            }
+            self.active_field = ActiveField::AccUser;
         } else {
-            self.active_field = match provider {
-                AccountProvider::AppleIcloud => ActiveField::AccUser,
-                _ => ActiveField::AccUrl,
-            };
+            self.active_field = ActiveField::AccUrl;
         }
         cx.notify();
     }
@@ -1177,6 +1186,15 @@ impl CalendarView {
             token_expires_at: 0,
         };
         if !self.demo_mode {
+            if acc.provider == AccountProvider::AppleIcloud
+                && !acc.username.is_empty()
+                && !cred.secret.is_empty()
+            {
+                let ic_path = icloud_config_path_in_dir(self.store.root());
+                let ic_creds = IcloudCredentials::new(&acc.username, cred.secret.expose())
+                    .with_server_url(&acc.server_url);
+                let _ = save_icloud_credentials(&ic_path, &ic_creds);
+            }
             if let Err(err) = self.store.save_credential(cred) {
                 self.show_toast(err);
                 cx.notify();

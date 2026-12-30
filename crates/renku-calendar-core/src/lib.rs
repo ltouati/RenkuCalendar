@@ -17,6 +17,7 @@ pub mod datetime;
 pub mod fs_util;
 pub mod google_calendar;
 pub mod i18n;
+pub mod icloud_calendar;
 pub mod ics;
 pub mod model;
 pub mod rrule;

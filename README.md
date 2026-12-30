@@ -51,6 +51,25 @@ To sign in with a real Google account on RenkuOS / Haiku:
    - **In-app UI / CLI:** paste them directly in **Accounts → Add Account… → Google Calendar** and click **Sign in with Google**, or run `renku-calendar google-auth --client-id <ID> --client-secret-env GOOGLE_CLIENT_SECRET`.
 4. Calendar binds a temporary loopback listener on `127.0.0.1:0`, opens Google's consent screen via Haiku's native `open` command, verifies CSRF `state` + PKCE `S256`, and saves private (`0600`) OAuth tokens in:
    - `/boot/home/config/settings/RenkuCalendar/tokens.json` (or `<data-dir>/tokens.json` when using `--data-dir`).
+
+### Apple Calendar (iCloud) CalDAV Setup (App-Specific Password)
+
+Apple iCloud Calendar uses HTTP Basic Auth over HTTPS (`https://caldav.icloud.com/`) with an **App-Specific Password** (do **not** use your main Apple Account password; iCloud returns `401 Unauthorized` without an App-Specific Password):
+
+1. Sign in at **[account.apple.com](https://account.apple.com)**.
+2. Open **Sign-In and Security → App-Specific Passwords** and click **Generate an app-specific password**.
+3. Give it a label (for example `RenkuCalendar`) and copy the generated `xxxx-xxxx-xxxx-xxxx` password.
+4. Connect it using either:
+   - **In-app UI:** **Accounts → Add Account… → Apple iCloud Calendar**, enter your Apple Account email and App-Specific Password, and click **Connect Account**.
+   - **CLI:** `ICLOUD_APP_PASS="xxxx-xxxx-xxxx-xxxx" renku-calendar icloud-auth --email you@icloud.com --password-env ICLOUD_APP_PASS`
+   - **Settings file (`chmod 600`):** `/boot/home/config/settings/RenkuCalendar/icloud.json` (or `<data-dir>/icloud.json`):
+     ```json
+     {
+       "apple_id": "you@icloud.com",
+       "app_specific_password": "xxxx-xxxx-xxxx-xxxx"
+     }
+     ```
+5. Calendar automatically discovers `current-user-principal` and `calendar-home-set` (handling Apple's `pNN-caldav.icloud.com` shards safely over pure-Rust `rustls` TLS) and caches `calendar_home_set` in `icloud.json`.
 - **Recurrence (`RRULE`) & Alerts (`VALARM`):** RFC 5545 recurrence expansion with fast-forward and bounded occurrence caps.
 - **Cross-App Task Linking:** Attach tasks to calendar events and jump seamlessly between Calendar and Tasks.
 
@@ -104,6 +123,7 @@ renku-calendar delete --uid <EVENT_UID>
 renku-calendar import-ics --file ~/Downloads/team.ics
 renku-calendar export-ics --file ~/Desktop/backup.ics
 renku-calendar google-auth --client-id <CLIENT_ID> --client-secret-env GOOGLE_CLIENT_SECRET
+renku-calendar icloud-auth --email you@icloud.com --password-env ICLOUD_APP_PASS
 renku-calendar account-add --provider icloud --name "iCloud" --user you@icloud.com --password-env ICLOUD_APP_PASS
 renku-calendar sync --json
 

@@ -25,6 +25,10 @@ use crate::google_calendar::{
     GoogleOAuthConfig, StoredTokens, default_tokens_path, google_event_to_shared, load_tokens,
     run_async, tokens_path_in_dir,
 };
+use crate::icloud_calendar::{
+    IcloudCalendarClient, IcloudCredentials, default_icloud_config_path, icloud_config_path_in_dir,
+    icloud_event_to_shared, load_icloud_credentials, resolve_icloud_href, validate_icloud_url,
+};
 use crate::ics::{parse_ics, serialize_ics};
 use crate::model::{
     AccountCredential, AccountProvider, COLOR_BLUE, COLOR_GREEN, COLOR_TEAL, CalendarAccount,
@@ -608,9 +612,8 @@ fn sync_account_inner(
         AccountProvider::GoogleCalendar => {
             sync_google_calendar(ws, &account, credential, store)?
         }
-        AccountProvider::AppleIcloud | AccountProvider::CalDav => {
-            sync_caldav_account(ws, &account, credential)?
-        }
+        AccountProvider::AppleIcloud => sync_icloud_account(ws, &account, credential, store)?,
+        AccountProvider::CalDav => sync_caldav_account(ws, &account, credential)?,
         AccountProvider::IcsSubscription => sync_ics_subscription(ws, &account)?,
     };
 
@@ -908,10 +911,26 @@ pub fn sync_event_upsert(
                 etag: sanitize_display_text(res.etag.as_deref().unwrap_or(""), false),
             }))
         }
-        AccountProvider::AppleIcloud | AccountProvider::CalDav => {
+        AccountProvider::AppleIcloud => {
+            let cred = store.get_credential(&acc.id)?;
+            let (ic_creds, cfg_path) =
+                resolve_icloud_credentials(acc, cred.as_ref(), Some(store.root()))?;
+            let cal_url = resolve_icloud_calendar_url(&ic_creds.server_url, &cal.remote_href)?;
+            let cal_name = cal.name.clone();
+            let ev_clone = event.clone();
+            let (href, etag) = run_async(async move {
+                let client = IcloudCalendarClient::new(ic_creds, cfg_path)?;
+                client.update_event(&cal_url, &cal_name, &ev_clone).await
+            })?;
+            Ok(Some(RemoteEventSyncOutcome {
+                remote_href: href,
+                etag,
+            }))
+        }
+        AccountProvider::CalDav => {
             let cred = store
                 .get_credential(&acc.id)?
-                .ok_or_else(|| "CalDAV / iCloud account requires stored credentials".to_string())?;
+                .ok_or_else(|| "CalDAV account requires stored credentials".to_string())?;
             let (href, etag) = push_event_to_caldav_with_href(acc, cal, &cred, event)?;
             Ok(Some(RemoteEventSyncOutcome {
                 remote_href: href,
@@ -963,10 +982,21 @@ pub fn sync_event_delete(
             persist_refreshed_google_credential(Some(store), &acc.id, &final_tokens);
             Ok(())
         }
-        AccountProvider::AppleIcloud | AccountProvider::CalDav => {
+        AccountProvider::AppleIcloud => {
+            let cred = store.get_credential(&acc.id)?;
+            let (ic_creds, cfg_path) =
+                resolve_icloud_credentials(acc, cred.as_ref(), Some(store.root()))?;
+            let cal_url = resolve_icloud_calendar_url(&ic_creds.server_url, &cal.remote_href)?;
+            let ev_clone = event.clone();
+            run_async(async move {
+                let client = IcloudCalendarClient::new(ic_creds, cfg_path)?;
+                client.delete_event(&cal_url, &ev_clone).await
+            })
+        }
+        AccountProvider::CalDav => {
             let cred = store
                 .get_credential(&acc.id)?
-                .ok_or_else(|| "CalDAV / iCloud account requires stored credentials".to_string())?;
+                .ok_or_else(|| "CalDAV account requires stored credentials".to_string())?;
             delete_event_from_caldav(acc, cal, &cred, event)
         }
     }
@@ -1042,6 +1072,205 @@ pub fn sync_event_move(
     let outcome = sync_event_upsert(ws, store, &dst_ev)?;
     sync_event_delete(ws, store, previous)?;
     Ok(outcome)
+}
+
+fn resolve_icloud_credentials(
+    account: &CalendarAccount,
+    credential: Option<&AccountCredential>,
+    config_dir: Option<&Path>,
+) -> Result<(IcloudCredentials, Option<PathBuf>), String> {
+    let cfg_path = config_dir
+        .map(icloud_config_path_in_dir)
+        .or_else(|| Some(default_icloud_config_path(DEFAULT_APP_NAME)));
+    let disk = cfg_path
+        .as_deref()
+        .and_then(|p| load_icloud_credentials(p).ok().flatten());
+
+    let apple_id = if !account.username.trim().is_empty() {
+        account.username.trim().to_string()
+    } else if let Some(ref d) = disk {
+        d.apple_id.clone()
+    } else {
+        String::new()
+    };
+
+    let app_pw = if let Some(c) = credential
+        && !c.secret.is_empty()
+    {
+        c.secret.clone()
+    } else if let Some(ref d) = disk
+        && !d.app_specific_password.is_empty()
+    {
+        d.app_specific_password.clone()
+    } else {
+        return Err(
+            "Apple iCloud Calendar requires an App-Specific Password (generate one at account.apple.com)"
+                .to_string(),
+        );
+    };
+
+    let server_url = if !account.server_url.trim().is_empty() {
+        account.server_url.trim().to_string()
+    } else if let Some(ref d) = disk
+        && !d.server_url.trim().is_empty()
+    {
+        d.server_url.clone()
+    } else {
+        AccountProvider::AppleIcloud.default_server_url().to_string()
+    };
+
+    let cached_home = disk
+        .as_ref()
+        .and_then(|d| d.calendar_home_set.clone())
+        .filter(|h| {
+            // Only reuse cached calendar-home-set if it matches the configured server origin (or iCloud shards).
+            if let Ok(base) = validate_icloud_url(&server_url) {
+                resolve_icloud_href(&base, h).is_ok()
+            } else {
+                false
+            }
+        });
+
+    Ok((
+        IcloudCredentials {
+            apple_id,
+            app_specific_password: app_pw,
+            server_url,
+            calendar_home_set: cached_home,
+        },
+        cfg_path,
+    ))
+}
+
+fn resolve_icloud_calendar_url(server_url: &str, cal_href: &str) -> Result<url::Url, String> {
+    if cal_href.starts_with("https://") || cal_href.starts_with("http://") {
+        validate_icloud_url(cal_href)
+    } else {
+        let base = validate_icloud_url(server_url)?;
+        resolve_icloud_href(&base, cal_href)
+    }
+}
+
+fn sync_icloud_account(
+    ws: &mut CalendarWorkspace,
+    account: &CalendarAccount,
+    credential: Option<&AccountCredential>,
+    store: Option<&CalendarStore>,
+) -> Result<SyncReport, String> {
+    let (ic_creds, cfg_path) =
+        resolve_icloud_credentials(account, credential, store.map(CalendarStore::root))?;
+    let sync_tasks = account.sync_tasks;
+    let acc_id = account.id.clone();
+
+    let (calendars, events_by_cal, tasks_by_cal) = run_async(async move {
+        let mut client = IcloudCalendarClient::new(ic_creds, cfg_path)?;
+        let cals = client.list_calendars().await?;
+        let mut evs = Vec::new();
+        let mut tks = Vec::new();
+        for col in cals.iter().take(MAX_COLLECTIONS_PER_ACCOUNT) {
+            let col_url = validate_icloud_url(&col.url)?;
+            let hash_key = stable_hash_hex(&col.url);
+            let cal_id = format!("dav-{acc_id}-{hash_key}");
+            let list_id = format!("davlist-{acc_id}-{hash_key}");
+            if col.supports_vevent {
+                let col_events = client.list_events(&col_url, None, None).await?;
+                evs.push((col.url.clone(), col_events));
+            }
+            if sync_tasks && col.supports_vtodo {
+                let col_tasks = client.list_tasks(&col_url, &cal_id, &list_id).await?;
+                tks.push((col.url.clone(), col_tasks));
+            }
+        }
+        Ok((cals, evs, tks))
+    })?;
+
+    let mut report = SyncReport {
+        account_id: account.id.clone(),
+        provider: "icloud".to_string(),
+        ..SyncReport::default()
+    };
+
+    for (idx, col) in calendars
+        .into_iter()
+        .take(MAX_COLLECTIONS_PER_ACCOUNT)
+        .enumerate()
+    {
+        let full_col_url = col.url.clone();
+        let color = col.color_rgb.unwrap_or_else(|| {
+            if idx == 0 {
+                COLOR_GREEN
+            } else {
+                PALETTE_COLORS[idx % PALETTE_COLORS.len()]
+            }
+        });
+        let display_name = if col.display_name.trim().is_empty() {
+            format!("Calendar {}", idx + 1)
+        } else {
+            sanitize_display_text(&col.display_name, false)
+        };
+        let hash_key = stable_hash_hex(&full_col_url);
+        let cal_id = format!("dav-{}-{hash_key}", account.id);
+        let list_id = format!("davlist-{}-{hash_key}", account.id);
+
+        if col.supports_vevent {
+            if let Some(existing) = ws.calendars.iter_mut().find(|c| c.id == cal_id) {
+                existing.name = display_name.clone();
+                existing.color_rgb = color;
+                existing.remote_href = full_col_url.clone();
+            } else {
+                ws.calendars.push(CalendarSource {
+                    id: cal_id.clone(),
+                    account_id: account.id.clone(),
+                    name: display_name.clone(),
+                    color_rgb: color,
+                    visible: true,
+                    remote_href: full_col_url.clone(),
+                    sync_token: String::new(),
+                    read_only: false,
+                });
+            }
+            report.calendars_discovered += 1;
+
+            if let Some((_, items)) = events_by_cal.iter().find(|(u, _)| u == &full_col_url) {
+                let mut seen_uids = std::collections::HashSet::new();
+                for item in items.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
+                    let ev = icloud_event_to_shared(&cal_id, item);
+                    seen_uids.insert(ev.uid.clone());
+                    upsert_event(ws, ev);
+                    report.events_synced += 1;
+                }
+                ws.events.retain(|e| {
+                    e.calendar_id != cal_id
+                        || seen_uids.contains(&e.uid)
+                        || e.remote_href.is_empty()
+                });
+            }
+        }
+
+        if account.sync_tasks && col.supports_vtodo {
+            if let Some(existing) = ws.task_lists.iter_mut().find(|l| l.id == list_id) {
+                existing.name = display_name.clone();
+                existing.color_rgb = color;
+                existing.remote_href = full_col_url.clone();
+            } else {
+                ws.task_lists.push(TaskList {
+                    id: list_id.clone(),
+                    account_id: account.id.clone(),
+                    name: display_name,
+                    color_rgb: color,
+                    remote_href: full_col_url.clone(),
+                });
+            }
+            if let Some((_, tasks)) = tasks_by_cal.iter().find(|(u, _)| u == &full_col_url) {
+                for task in tasks.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
+                    upsert_task(ws, task);
+                    report.tasks_synced += 1;
+                }
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 #[derive(Debug, Clone, Default)]

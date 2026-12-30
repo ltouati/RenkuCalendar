@@ -9,6 +9,10 @@ use renku_calendar_core::fs_util::{sanitize_display_text, validate_abs_path};
 use renku_calendar_core::google_calendar::{
     self, DEFAULT_APP_NAME, GoogleOAuthConfig, default_tokens_path, run_async, tokens_path_in_dir,
 };
+use renku_calendar_core::icloud_calendar::{
+    IcloudCalendarClient, IcloudCredentials, default_icloud_config_path, icloud_config_path_in_dir,
+    save_icloud_credentials,
+};
 use renku_calendar_core::model::{
     AccountCredential, AccountProvider, CalendarAccount, CalendarEvent, default_data_dir,
 };
@@ -36,6 +40,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "account-add"
             | "account-list"
             | "google-auth"
+            | "icloud-auth"
             | "sync"
             | "mock-sync-server"
     )
@@ -72,6 +77,8 @@ CLI Commands:
   account-list [--data-dir <DIR>] [--json]
   google-auth  [--data-dir <DIR>] [--client-id <ID>] [--client-secret-env <VAR>]
                [--name <N>] [--readonly]
+  icloud-auth  [--data-dir <DIR>] --email <APPLE_ID> --password-env <VAR>
+               [--url <URL>] [--name <N>] [--no-sync-tasks]
   sync         [--data-dir <DIR>] [--account <ID>] [--json]
   mock-sync-server --port <PORT> [--duration-secs <N>]
   -h, --help                Show this help message"
@@ -143,6 +150,7 @@ pub fn run_cli(cmd: &str, args: &[String]) -> Result<(), String> {
         "account-add" => cmd_account_add(args),
         "account-list" => cmd_account_list(args),
         "google-auth" => cmd_google_auth(args),
+        "icloud-auth" => cmd_icloud_auth(args),
         "sync" => cmd_sync(args),
         "mock-sync-server" => cmd_mock_sync_server(args),
         other => Err(format!("unknown command '{other}'")),
@@ -485,6 +493,76 @@ fn cmd_google_auth(args: &[String]) -> Result<(), String> {
     println!(
         "[OK] Authenticated Google Calendar account '{acc_id}' (tokens saved to {})",
         tok_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_icloud_auth(args: &[String]) -> Result<(), String> {
+    let p = ParsedArgs::parse(
+        args,
+        &["--data-dir", "--email", "--password-env", "--url", "--name"],
+        &["--no-sync-tasks"],
+    )?;
+    let email = p.val("--email").ok_or("--email <APPLE_ID> is required")?;
+    let pw_env = p
+        .val("--password-env")
+        .ok_or("--password-env <ENV_VAR> is required (Apple App-Specific Password)")?;
+    let app_password = std::env::var(pw_env)
+        .map_err(|_| format!("environment variable '{pw_env}' is not set"))?;
+    let server_url = p
+        .val("--url")
+        .unwrap_or_else(|| AccountProvider::AppleIcloud.default_server_url())
+        .to_string();
+    let data_dir = p.data_dir()?;
+    let cfg_path = if p.val("--data-dir").is_some() {
+        icloud_config_path_in_dir(&data_dir)
+    } else {
+        default_icloud_config_path(DEFAULT_APP_NAME)
+    };
+    let creds = IcloudCredentials::new(email, app_password.clone()).with_server_url(&server_url);
+    let cfg_path_bg = cfg_path.clone();
+    let (discovered_count, final_creds) = run_async(async move {
+        let mut client = IcloudCalendarClient::new(creds, Some(cfg_path_bg))?;
+        let cals = client.list_calendars().await?;
+        Ok((cals.len(), client.credentials().clone()))
+    })?;
+    save_icloud_credentials(&cfg_path, &final_creds)?;
+
+    let store = CalendarStore::new(data_dir);
+    let mut ws = store.load_workspace()?;
+    let acc_id = if let Some(existing) = ws
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider == AccountProvider::AppleIcloud && a.username == email)
+    {
+        existing.server_url = server_url;
+        existing.sync_tasks = !p.has("--no-sync-tasks");
+        existing.id.clone()
+    } else {
+        let id = format!("acc-{}", &random_uuid_v4()?[..8]);
+        ws.accounts.push(CalendarAccount {
+            id: id.clone(),
+            provider: AccountProvider::AppleIcloud,
+            display_name: sanitize_display_text(p.val("--name").unwrap_or("Apple iCloud"), false),
+            username: sanitize_display_text(email, false),
+            server_url,
+            oauth_client_id: String::new(),
+            sync_tasks: !p.has("--no-sync-tasks"),
+            last_sync_unix: 0,
+            last_sync_error: None,
+        });
+        id
+    };
+    store.save_credential(AccountCredential {
+        account_id: acc_id.clone(),
+        secret: SecretString::new(app_password),
+        refresh_token: SecretString::default(),
+        token_expires_at: 0,
+    })?;
+    store.save_calendar_domain(&ws)?;
+    println!(
+        "[OK] Authenticated Apple iCloud account '{acc_id}' ({discovered_count} calendars discovered, saved to {})",
+        cfg_path.display()
     );
     Ok(())
 }

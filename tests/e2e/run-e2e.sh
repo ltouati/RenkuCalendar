@@ -87,9 +87,12 @@ case_live_mock_google_icloud_caldav_sync() {
     --provider google --name "Google Work" --user "alex@gmail.com" \
     --url "http://127.0.0.1:18443" --password-env MOCK_GOOGLE_TOKEN
 
-  /boot/system/bin/renku-calendar account-add --data-dir "$WORK/data" \
-    --provider icloud --name "Apple iCloud" --user "alex@icloud.com" \
+  /boot/system/bin/renku-calendar icloud-auth --data-dir "$WORK/data" \
+    --name "Apple iCloud" --email "alex@icloud.com" \
     --url "http://127.0.0.1:18443/icloud/" --password-env MOCK_ICLOUD_PASS
+  # Verify icloud.json persisted with cached calendar_home_set
+  grep -q '"calendar_home_set"' "$WORK/data/icloud.json"
+  grep -q '/dav/calendars/alex/' "$WORK/data/icloud.json"
 
   /boot/system/bin/renku-calendar account-add --data-dir "$WORK/data" \
     --provider ics --name "Holidays" --url "http://127.0.0.1:18443/holidays.ics"
