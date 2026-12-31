@@ -15,6 +15,8 @@ pub enum CalIcon {
     Check,
     ChevronLeft,
     ChevronRight,
+    ChevronDown,
+    MoreDots,
     Calendar,
     Clock,
     Warning,
@@ -58,6 +60,16 @@ fn rasterize_icon(icon: CalIcon, sz: u32, rgb: u32) -> AaCanvas {
         CalIcon::ChevronRight => {
             c.stroke_line(f * 0.36, f * 0.20, f * 0.66, f * 0.50, sw * 1.2, rgb);
             c.stroke_line(f * 0.66, f * 0.50, f * 0.36, f * 0.80, sw * 1.2, rgb);
+        }
+        CalIcon::ChevronDown => {
+            c.stroke_line(f * 0.20, f * 0.36, f * 0.50, f * 0.66, sw * 1.2, rgb);
+            c.stroke_line(f * 0.50, f * 0.66, f * 0.80, f * 0.36, sw * 1.2, rgb);
+        }
+        CalIcon::MoreDots => {
+            let dr = (f * 0.095).max(1.2);
+            c.fill_circle(f * 0.22, f * 0.50, dr, rgb);
+            c.fill_circle(f * 0.50, f * 0.50, dr, rgb);
+            c.fill_circle(f * 0.78, f * 0.50, dr, rgb);
         }
         CalIcon::Calendar => {
             let l = f * 0.16;

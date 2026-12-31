@@ -4326,7 +4326,13 @@ impl Render for CalendarView {
 
         // Active modal overlay (Add Account / New or Edit Event / Confirm Delete)
         if self.modal != ActiveModal::None {
-            root = root.child(self.render_modal(bg_card, bg_inspector, border, hairline, fg, muted, accent, danger, dark, font_sz, small_sz, xs_sz, s, cx));
+            let vp_h: f32 = window.viewport_size().height.into();
+            let max_modal_h = if vp_h.is_finite() && vp_h > 200.0 {
+                (vp_h * 0.88).max(300.0)
+            } else {
+                580.0
+            };
+            root = root.child(self.render_modal(bg_card, bg_inspector, border, hairline, fg, muted, accent, danger, dark, font_sz, small_sz, xs_sz, max_modal_h, s, cx));
         }
 
         // Toast notification pill (rendered after modals so validation feedback appears above backdrop;
@@ -4735,10 +4741,12 @@ impl CalendarView {
                             el.child(
                                 div()
                                     .id(("cal-src-more", idx))
-                                    .px(px(4.0))
+                                    .w(px(s(18.0)))
+                                    .h(px(s(18.0)))
                                     .rounded(px(3.0))
-                                    .text_size(px(xs_sz))
-                                    .text_color(rgb(muted))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -4753,7 +4761,11 @@ impl CalendarView {
                                             cx.notify();
                                         }),
                                     )
-                                    .child("⋯"),
+                                    .child(
+                                        img(cal_icon_image(CalIcon::MoreDots, s(12.0) as u32, muted))
+                                            .w(px(s(12.0)))
+                                            .h(px(s(12.0))),
+                                    ),
                             )
                         }),
                 );
@@ -5401,6 +5413,10 @@ impl CalendarView {
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_size(px(xs_sz))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(if is_dragging_this { muted } else { fg }))
@@ -5467,6 +5483,7 @@ impl CalendarView {
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(xs_sz))
                                     .text_color(rgb(if t_done { muted } else { fg }))
                                     .child(t_title),
@@ -5868,12 +5885,31 @@ impl CalendarView {
                         )
                         .child(
                             div()
-                                .text_size(px(xs_sz))
-                                .text_color(rgb(if t_done { muted } else { 0x1D9A9A }))
-                                .child(if t_done { "☑" } else { "☐" }),
+                                .w(px(s(11.0)))
+                                .h(px(s(11.0)))
+                                .flex_shrink_0()
+                                .rounded(px(2.5))
+                                .bg(rgb(if t_done { 0x1D9A9A } else { bg_canvas }))
+                                .border_1()
+                                .border_color(rgb(0x1D9A9A))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(t_done, |el| {
+                                    el.child(
+                                        img(cal_icon_image(
+                                            CalIcon::Check,
+                                            s(8.0) as u32,
+                                            0xFFFFFF,
+                                        ))
+                                        .w(px(s(8.0)))
+                                        .h(px(s(8.0))),
+                                    )
+                                }),
                         )
                         .child(
                             div()
+                                .whitespace_nowrap()
                                 .text_size(px(xs_sz))
                                 .text_color(rgb(if t_done { muted } else { fg }))
                                 .child(t_title),
@@ -6289,14 +6325,34 @@ impl CalendarView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px((small_sz * 0.85).round()))
-                                        .text_color(rgb(if t_done { muted } else { 0x1D9A9A }))
-                                        .child(if t_done { "☑" } else { "☐" }),
+                                        .w(px(s(10.0)))
+                                        .h(px(s(10.0)))
+                                        .flex_shrink_0()
+                                        .rounded(px(2.0))
+                                        .bg(rgb(if t_done { 0x1D9A9A } else { bg_canvas }))
+                                        .border_1()
+                                        .border_color(rgb(0x1D9A9A))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(t_done, |el| {
+                                            el.child(
+                                                img(cal_icon_image(
+                                                    CalIcon::Check,
+                                                    s(7.0) as u32,
+                                                    0xFFFFFF,
+                                                ))
+                                                .w(px(s(7.0)))
+                                                .h(px(s(7.0))),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w(px(0.0))
                                         .overflow_hidden()
+                                        .whitespace_nowrap()
                                         .text_size(px((small_sz * 0.85).round()))
                                         .text_color(rgb(if t_done { muted } else { fg }))
                                         .child(t_title),
@@ -6874,7 +6930,7 @@ impl CalendarView {
                                 this.dispatch_cmd(CalCmd::EditSelected, cx);
                             }),
                         )
-                        .child(self.tr("Edit").to_string()),
+                        .child(self.tr("Edit…").to_string()),
                 )
                 .child(
                     div()
@@ -6929,6 +6985,7 @@ impl CalendarView {
         font_sz: f32,
         small_sz: f32,
         xs_sz: f32,
+        max_modal_h: f32,
         s: impl Fn(f32) -> f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -7083,7 +7140,7 @@ impl CalendarView {
 
                 div()
                     .w(px(s(490.0)))
-                    .max_h(relative(0.88))
+                    .max_h(px(max_modal_h))
                     .p(px(s(18.0)))
                     .rounded(px(9.0))
                     .bg(rgb(bg_card))
@@ -7781,10 +7838,13 @@ impl CalendarView {
                                                         .child(active_tz_label),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .text_size(px(xs_sz))
-                                                        .text_color(rgb(muted))
-                                                        .child("▾"),
+                                                    img(cal_icon_image(
+                                                        CalIcon::ChevronDown,
+                                                        s(11.0) as u32,
+                                                        muted,
+                                                    ))
+                                                    .w(px(s(11.0)))
+                                                    .h(px(s(11.0))),
                                                 ),
                                         ),
                                 ),
@@ -8057,7 +8117,7 @@ impl CalendarView {
 
                 div()
                     .w(px(s(476.0)))
-                    .max_h(relative(0.88))
+                    .max_h(px(max_modal_h))
                     .p(px(s(18.0)))
                     .rounded(px(9.0))
                     .bg(rgb(bg_card))
@@ -8568,7 +8628,7 @@ impl CalendarView {
                 }
                 div()
                     .w(px(s(520.0)))
-                    .max_h(relative(0.88))
+                    .max_h(px(max_modal_h))
                     .p(px(s(18.0)))
                     .rounded(px(9.0))
                     .bg(rgb(bg_card))
@@ -9150,7 +9210,7 @@ impl CalendarView {
                 }
                 div()
                     .w(px(s(468.0)))
-                    .max_h(relative(0.88))
+                    .max_h(px(max_modal_h))
                     .p(px(s(18.0)))
                     .rounded(px(9.0))
                     .bg(rgb(bg_card))
@@ -9275,6 +9335,9 @@ impl CalendarView {
             )
             .child(
                 div()
+                    .max_h(px(max_modal_h))
+                    .flex()
+                    .flex_col()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
                     .child(content),
             )
