@@ -29,6 +29,7 @@ TASKS_SIG="application/x-vnd.RenkuOS-Tasks"
 
 export MOCK_GOOGLE_TOKEN="ya29.mock-renku-token"
 export MOCK_ICLOUD_PASS="abcd-efgh-ijkl-mnop"
+export RENKU_PASSWORDS_NO_PROMPT=1
 
 wait_marker() {
   local m="$1" timeout="${2:-20}"

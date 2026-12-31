@@ -22,8 +22,14 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
+
+static PROMPT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_PROMPT_CANCEL_SECS: AtomicU64 = AtomicU64::new(0);
+const PROMPT_CANCEL_COOLDOWN_SECS: u64 = 15;
 
 pub const APP_NAMESPACE: &str = "RenkuCalendar";
 pub const VAULT_ACTIVE_MARKER: &str = ".passwords_vault_active";
@@ -105,6 +111,10 @@ pub struct StoredSecretEntry {
     pub metadata: BTreeMap<String, String>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub approval_required: bool,
+    #[serde(default)]
+    pub pin_configured: bool,
 }
 
 /// Parameters for storing a secret entry inside RenkuPasswords.
@@ -145,10 +155,11 @@ impl PasswordsKeychain {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<StoredSecretEntry>, String> {
-        let resp = self.send(&WireRequest::Get {
+        let req = WireRequest::Get {
             app: APP_NAMESPACE.to_string(),
             key: key.to_string(),
-        })?;
+        };
+        let resp = self.send_with_prompt(&req, request_interactive_unlock_or_approval)?;
         if !resp.ok {
             return Err(resp
                 .error
@@ -158,7 +169,7 @@ impl PasswordsKeychain {
     }
 
     pub fn set(&self, params: SecretPutParams) -> Result<(), String> {
-        let resp = self.send(&WireRequest::Set {
+        let req = WireRequest::Set {
             app: APP_NAMESPACE.to_string(),
             key: params.key,
             title: params.title,
@@ -167,7 +178,8 @@ impl PasswordsKeychain {
             secret: params.secret,
             secondary_secret: params.secondary_secret,
             metadata: params.metadata,
-        })?;
+        };
+        let resp = self.send_with_prompt(&req, request_interactive_unlock_or_approval)?;
         if !resp.ok {
             return Err(resp
                 .error
@@ -177,16 +189,29 @@ impl PasswordsKeychain {
     }
 
     pub fn delete(&self, key: &str) -> Result<(), String> {
-        let resp = self.send(&WireRequest::Delete {
+        let req = WireRequest::Delete {
             app: APP_NAMESPACE.to_string(),
             key: key.to_string(),
-        })?;
+        };
+        let resp = self.send_with_prompt(&req, request_interactive_unlock_or_approval)?;
         if !resp.ok {
             return Err(resp
                 .error
                 .unwrap_or_else(|| "Passwords vault rejected secret delete".to_string()));
         }
         Ok(())
+    }
+
+    fn send_with_prompt<F>(&self, req: &WireRequest, mut prompt: F) -> Result<StoredSecretEntry, String>
+    where
+        F: FnMut(&str, &Path) -> bool,
+    {
+        let resp = self.send(req)?;
+        if !resp.ok && (resp.approval_required || !resp.unlocked) && prompt(APP_NAMESPACE, &self.socket_path)
+        {
+            return self.send(req);
+        }
+        Ok(resp)
     }
 
     fn send(&self, req: &WireRequest) -> Result<StoredSecretEntry, String> {
@@ -255,30 +280,132 @@ pub fn secure_delete_file(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+/// Locates the RenkuPasswords GUI binary for on-demand unlock/approval prompts.
+fn resolve_passwords_gui_bin() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("RENKU_PASSWORDS_BIN")
+        && !custom.trim().is_empty()
+    {
+        let p = PathBuf::from(custom.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        for candidate in [
+            "/boot/system/apps/Passwords",
+            "/boot/home/config/non-packaged/apps/Passwords",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Launches the compact `Passwords --unlock-prompt --for-app <app>` modal and waits for completion.
+///
+/// Returns `true` if the user unlocked the vault and approved `<app>`. Suppressed during headless
+/// tests or when `RENKU_PASSWORDS_NO_PROMPT=1` is set.
+pub fn request_interactive_unlock_or_approval(app: &str, socket_path: &Path) -> bool {
+    if matches!(
+        std::env::var("RENKU_PASSWORDS_NO_PROMPT").ok().as_deref(),
+        Some("1" | "true" | "TRUE")
+    ) {
+        return false;
+    }
+    if cfg!(test) && std::env::var_os("RENKU_PASSWORDS_BIN").is_none() {
+        return false;
+    }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last_cancel = LAST_PROMPT_CANCEL_SECS.load(Ordering::Acquire);
+    if last_cancel > 0 && now_secs.saturating_sub(last_cancel) < PROMPT_CANCEL_COOLDOWN_SECS {
+        return false;
+    }
+    if PROMPT_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    let Some(bin) = resolve_passwords_gui_bin() else {
+        PROMPT_IN_FLIGHT.store(false, Ordering::Release);
+        return false;
+    };
+    let ok = Command::new(bin)
+        .arg("--unlock-prompt")
+        .arg("--for-app")
+        .arg(app)
+        .env("RENKU_PASSWORDS_SOCKET", socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success());
+    if ok {
+        LAST_PROMPT_CANCEL_SECS.store(0, Ordering::Release);
+    } else {
+        let cancel_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |d| d.as_secs().max(1));
+        LAST_PROMPT_CANCEL_SECS.store(cancel_ts, Ordering::Release);
+    }
+    PROMPT_IN_FLIGHT.store(false, Ordering::Release);
+    ok
+}
+
 /// Probes the RenkuPasswords System Secret Store for `data_dir`.
 ///
 /// - If Passwords is reachable and unlocked -> `KeychainState::Unlocked`.
-/// - If Passwords is reachable and locked -> `KeychainState::Locked`.
-/// - If Passwords is not reachable, returns `KeychainState::Locked` when `data_dir` already
+/// - If Passwords is locked (or closed while vault storage is active), automatically pops the
+///   compact `Passwords --unlock-prompt --for-app RenkuCalendar` dialog once and re-probes.
+/// - If still locked/unreachable, returns `KeychainState::Locked` when `data_dir` already
 ///   migrated to Passwords (preventing plaintext downgrade), otherwise `KeychainState::Unavailable`.
 pub fn probe_keychain(data_dir: Option<&Path>) -> KeychainState {
     let sock = default_passwords_socket_path();
     let require_vault = std::env::var("RENKU_PASSWORDS_REQUIRE").ok().as_deref() == Some("1")
         || data_dir.is_some_and(is_vault_storage_active);
+    probe_keychain_with(&sock, require_vault, request_interactive_unlock_or_approval)
+}
+
+fn probe_keychain_with<F>(sock: &Path, require_vault: bool, mut prompt: F) -> KeychainState
+where
+    F: FnMut(&str, &Path) -> bool,
+{
+    let mut locked_msg: Option<String> = None;
+    let mut saw_daemon = false;
 
     if sock.exists() {
-        let client = PasswordsKeychain::new(sock);
+        let client = PasswordsKeychain::new(sock.to_path_buf());
         match client.status() {
             Ok(st) if st.ok && st.unlocked => return KeychainState::Unlocked(client),
             Ok(st) => {
-                let msg = st.error.unwrap_or_else(|| {
+                saw_daemon = true;
+                locked_msg = Some(st.error.unwrap_or_else(|| {
                     "Passwords vault is locked. Unlock Passwords to access Calendar secrets."
                         .to_string()
-                });
-                return KeychainState::Locked(msg);
+                }));
             }
             Err(_) => {}
         }
+    }
+
+    if (saw_daemon || require_vault) && prompt(APP_NAMESPACE, sock) && sock.exists() {
+        let client = PasswordsKeychain::new(sock.to_path_buf());
+        if let Ok(st) = client.status()
+            && st.ok
+            && st.unlocked
+        {
+            return KeychainState::Unlocked(client);
+        }
+    }
+
+    if let Some(msg) = locked_msg {
+        return KeychainState::Locked(msg);
     }
 
     if require_vault {
@@ -580,6 +707,108 @@ mod tests {
         unlocked.store(false, Ordering::Release);
         assert!(kc.get("icloud/primary").is_err());
         assert!(matches!(probe_keychain(Some(&dir)), KeychainState::Locked(_)));
+
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompts_on_demand_for_locked_vault_and_app_approval_and_retries() {
+        let dir = std::env::temp_dir().join(format!("renku_cal_prompt_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("passwords-secrets.sock");
+
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let approved = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let listener = UnixListener::bind(&sock).expect("bind mock socket");
+        listener.set_nonblocking(true).unwrap();
+        let u_srv = Arc::clone(&unlocked);
+        let a_srv = Arc::clone(&approved);
+        let s_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !s_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut br = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if br.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let req: serde_json::Value =
+                            serde_json::from_str(&line).unwrap_or_else(|_| serde_json::json!({}));
+                        let op = req["op"].as_str().unwrap_or("");
+                        let is_u = u_srv.load(Ordering::Acquire);
+                        let is_a = a_srv.load(Ordering::Acquire);
+                        let resp = match op {
+                            "status" => serde_json::json!({
+                                "ok": true, "unlocked": is_u, "vault": "Personal", "pin_configured": true
+                            }),
+                            _ if !is_u => serde_json::json!({
+                                "ok": false, "unlocked": false, "error": "Passwords vault is locked."
+                            }),
+                            _ if !is_a => serde_json::json!({
+                                "ok": false, "unlocked": true, "approval_required": true,
+                                "error": "App not yet approved."
+                            }),
+                            "get" => serde_json::json!({
+                                "ok": true, "unlocked": true, "found": true,
+                                "title": "iCloud", "username": "alex@icloud.com",
+                                "secret": "aaaa-bbbb-cccc-dddd"
+                            }),
+                            _ => serde_json::json!({ "ok": true, "unlocked": true }),
+                        };
+                        let mut out = resp.to_string();
+                        out.push('\n');
+                        let _ = stream.write_all(out.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // 1. Locked daemon + canceled prompt -> stays Locked
+        let st_cancel = probe_keychain_with(&sock, true, |_app, _sock| false);
+        assert!(matches!(st_cancel, KeychainState::Locked(_)));
+
+        // 2. Locked daemon + prompt succeeds -> unlocks and returns Unlocked
+        let mut prompt_calls = 0usize;
+        let st_ok = probe_keychain_with(&sock, true, |app, _sock| {
+            assert_eq!(app, APP_NAMESPACE);
+            prompt_calls += 1;
+            unlocked.store(true, Ordering::Release);
+            true
+        });
+        assert_eq!(prompt_calls, 1);
+        let kc = match st_ok {
+            KeychainState::Unlocked(c) => c,
+            _ => panic!("expected Unlocked after successful prompt"),
+        };
+
+        // 3. Vault unlocked but app not yet approved -> approval_required triggers prompt & retries!
+        let req = WireRequest::Get {
+            app: APP_NAMESPACE.to_string(),
+            key: "icloud/primary".to_string(),
+        };
+        let mut approval_calls = 0usize;
+        let resp = kc
+            .send_with_prompt(&req, |app, _sock| {
+                assert_eq!(app, APP_NAMESPACE);
+                approval_calls += 1;
+                approved.store(true, Ordering::Release);
+                true
+            })
+            .expect("retry after approval");
+        assert_eq!(approval_calls, 1);
+        assert!(resp.ok && resp.found);
+        assert_eq!(resp.secret.expose(), "aaaa-bbbb-cccc-dddd");
 
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
