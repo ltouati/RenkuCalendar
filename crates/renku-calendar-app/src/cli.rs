@@ -4,7 +4,9 @@
 //! CLI subcommands for `renku-calendar` (local CRUD, RFC 5545 `.ics` import/export,
 //! Google Calendar / Apple iCloud / CalDAV account management & sync, and loopback mock sync server).
 
-use renku_calendar_core::datetime::{CivilDate, CivilTime, now_unix_secs, today_utc};
+use renku_calendar_core::datetime::{
+    CivilDate, CivilDateTime, CivilTime, now_civil_utc, now_unix_secs, today_utc,
+};
 use renku_calendar_core::fs_util::{sanitize_display_text, validate_abs_path};
 use renku_calendar_core::google_calendar::{
     self, DEFAULT_APP_NAME, GoogleOAuthConfig, default_tokens_path, run_async, tokens_path_in_dir,
@@ -44,6 +46,9 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "icloud-auth"
             | "migrate-secrets"
             | "sync"
+            | "check-reminders"
+            | "reminder-daemon"
+            | "install-autostart"
             | "mock-sync-server"
             | "mock-passwords-server"
     )
@@ -67,9 +72,9 @@ GUI Options:
 CLI Commands:
   list         [--data-dir <DIR>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--json]
   add          [--data-dir <DIR>] --title <T> --date YYYY-MM-DD [--start HH:MM] [--end HH:MM]
-               [--all-day] [--calendar <ID>] [--location <L>] [--notes <N>] [--rrule <RULE>]
+               [--all-day] [--calendar <ID>] [--location <L>] [--notes <N>] [--rrule <RULE>] [--alert <MINS|none>]
   edit         [--data-dir <DIR>] --uid <UID> [--title <T>] [--date YYYY-MM-DD]
-               [--start HH:MM] [--end HH:MM] [--location <L>] [--notes <N>] [--calendar <ID>]
+               [--start HH:MM] [--end HH:MM] [--location <L>] [--notes <N>] [--calendar <ID>] [--alert <MINS|none>]
   move         [--data-dir <DIR>] --uid <UID> [--date YYYY-MM-DD] [--start HH:MM] [--end HH:MM]
                [--calendar <ID>]
   delete       [--data-dir <DIR>] --uid <UID>
@@ -84,6 +89,9 @@ CLI Commands:
                [--url <URL>] [--name <N>] [--no-sync-tasks]
   migrate-secrets [--data-dir <DIR>]
   sync         [--data-dir <DIR>] [--account <ID>] [--json]
+  check-reminders [--data-dir <DIR>] [--now YYYY-MM-DDTHH:MM] [--dry-run] [--json]
+  reminder-daemon [--data-dir <DIR>] [--interval-secs <N>] [--duration-secs <N>]
+  install-autostart
   mock-sync-server --port <PORT> [--duration-secs <N>]
   mock-passwords-server --socket <PATH> --unlock-signal <FILE> [--duration-secs <N>]
   -h, --help                Show this help message"
@@ -158,6 +166,9 @@ pub fn run_cli(cmd: &str, args: &[String]) -> Result<(), String> {
         "icloud-auth" => cmd_icloud_auth(args),
         "migrate-secrets" => cmd_migrate_secrets(args),
         "sync" => cmd_sync(args),
+        "check-reminders" => cmd_check_reminders(args),
+        "reminder-daemon" => cmd_reminder_daemon(args),
+        "install-autostart" => cmd_install_autostart(args),
         "mock-sync-server" => cmd_mock_sync_server(args),
         "mock-passwords-server" => cmd_mock_passwords_server(args),
         other => Err(format!("unknown command '{other}'")),
@@ -225,6 +236,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
             "--location",
             "--notes",
             "--rrule",
+            "--alert",
         ],
         &["--all-day"],
     )?;
@@ -270,6 +282,9 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     if let Some(rr) = p.val("--rrule") {
         ev.rrule = Some(RecurrenceRule::parse(rr).ok_or("invalid --rrule syntax")?);
     }
+    if let Some(al) = p.val("--alert") {
+        ev.alert_minutes = parse_alert_flag(al)?;
+    }
     let outcome = sync_event_upsert(&ws, &store, &ev)?;
     if let Some(ref out) = outcome {
         if !out.remote_href.is_empty() {
@@ -299,6 +314,7 @@ fn cmd_edit(args: &[String]) -> Result<(), String> {
             "--location",
             "--notes",
             "--calendar",
+            "--alert",
         ],
         &[],
     )?;
@@ -344,6 +360,9 @@ fn cmd_edit(args: &[String]) -> Result<(), String> {
         }
         if let Some(notes) = p.val("--notes") {
             ev.notes = sanitize_display_text(notes, true);
+        }
+        if let Some(al) = p.val("--alert") {
+            ev.alert_minutes = parse_alert_flag(al)?;
         }
         ev.modified_unix = now_unix_secs();
     }
@@ -764,6 +783,96 @@ fn cmd_mock_sync_server(args: &[String]) -> Result<(), String> {
     println!("[OK] Mock CalDAV/iCloud/Google sync server listening on {}", server.base_url());
     std::thread::sleep(Duration::from_secs(duration_secs));
     server.stop();
+    Ok(())
+}
+
+fn parse_alert_flag(raw: &str) -> Result<Option<u32>, String> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() || t == "none" || t == "off" {
+        return Ok(None);
+    }
+    let mins: u32 = t
+        .parse()
+        .map_err(|_| format!("invalid --alert '{raw}' (use minutes 0..10080 or 'none')"))?;
+    Ok(Some(mins.min(10_080)))
+}
+
+fn cmd_check_reminders(args: &[String]) -> Result<(), String> {
+    let p = ParsedArgs::parse(args, &["--data-dir", "--now"], &["--dry-run", "--json"])?;
+    let data_dir = p.data_dir()?;
+    let now = if let Some(raw_now) = p.val("--now") {
+        let (dt, _) = CivilDateTime::parse_flexible(raw_now)
+            .ok_or("invalid --now (expected YYYY-MM-DDTHH:MM)")?;
+        dt
+    } else {
+        now_civil_utc()
+    };
+    let dry_run = p.has("--dry-run");
+    let due = renku_calendar_core::reminders::check_and_fire_reminders(&data_dir, now, dry_run)?;
+    if p.has("--json") {
+        println!("{}", serde_json::to_string_pretty(&due).unwrap_or_default());
+    } else if due.is_empty() {
+        println!("No due reminders.");
+    } else {
+        for r in &due {
+            println!(
+                "[{}] {} — {} ({})",
+                r.kind.notify_group(),
+                r.title,
+                r.body,
+                r.uid
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_reminder_daemon(args: &[String]) -> Result<(), String> {
+    let p = ParsedArgs::parse(
+        args,
+        &["--data-dir", "--interval-secs", "--duration-secs"],
+        &[],
+    )?;
+    let data_dir = p.data_dir()?;
+    let interval_secs: u64 = p
+        .val("--interval-secs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30)
+        .clamp(1, 3600);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(dur_s) = p.val("--duration-secs") {
+        let secs: u64 = dur_s
+            .parse()
+            .map_err(|_| "invalid --duration-secs")?;
+        let stop_bg = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs.clamp(1, 3600)));
+            stop_bg.store(true, std::sync::atomic::Ordering::Release);
+        });
+    }
+    println!(
+        "[OK] Running Calendar & Tasks reminder daemon (interval={}s, data={})",
+        interval_secs,
+        data_dir.display()
+    );
+    renku_calendar_core::reminders::run_reminder_daemon(&data_dir, interval_secs, stop)
+}
+
+fn cmd_install_autostart(_args: &[String]) -> Result<(), String> {
+    #[cfg(target_os = "haiku")]
+    let launch_dir = renku_calendar_core::keychain::haiku_user_home_dir()
+        .join("config")
+        .join("settings")
+        .join("boot")
+        .join("launch");
+    #[cfg(not(target_os = "haiku"))]
+    let launch_dir = std::env::temp_dir().join("renku-calendar-boot-launch");
+    std::fs::create_dir_all(&launch_dir)
+        .map_err(|e| format!("failed creating launch dir {}: {e}", launch_dir.display()))?;
+    let script_path = launch_dir.join("renku-remindersd");
+    let script = "#!/bin/sh\nexec /boot/system/bin/renku-calendar reminder-daemon --interval-secs 30 >/dev/null 2>&1 &\n";
+    renku_calendar_core::fs_util::atomic_write_file(&script_path, script.as_bytes(), 0o700, true)?;
+    println!("[OK] Installed boot autostart script: {}", script_path.display());
     Ok(())
 }
 

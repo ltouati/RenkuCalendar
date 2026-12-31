@@ -34,8 +34,8 @@ GUI Options:
 
 CLI Commands:
   list     [--data-dir <DIR>] [--filter today|scheduled|all|flagged|completed] [--list <ID>] [--json]
-  add      [--data-dir <DIR>] --title <T> [--due YYYY-MM-DD] [--time HH:MM] [--priority low|med|high]
-           [--list <ID>] [--notes <N>] [--subtask <S>] [--flagged] [--link-event <UID>]
+  add      [--data-dir <DIR>] --title <T> [--due YYYY-MM-DD] [--time HH:MM] [--alert <MINS|none>]
+           [--priority low|med|high] [--list <ID>] [--notes <N>] [--subtask <S>] [--flagged] [--link-event <UID>]
   done     [--data-dir <DIR>] --uid <UID> [--undo]
   lists    [--data-dir <DIR>] [--json]
   add-list [--data-dir <DIR>] --name <N>
@@ -161,6 +161,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
             "--title",
             "--due",
             "--time",
+            "--alert",
             "--priority",
             "--list",
             "--notes",
@@ -189,6 +190,17 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     }
     if let Some(tm) = p.val("--time") {
         task.due_time = Some(CivilTime::parse(tm).ok_or("invalid --time HH:MM")?);
+    }
+    if let Some(al) = p.val("--alert") {
+        let t = al.trim().to_ascii_lowercase();
+        task.alert_minutes = if t.is_empty() || t == "none" || t == "off" {
+            None
+        } else {
+            let m: u32 = t
+                .parse()
+                .map_err(|_| format!("invalid --alert '{al}' (use minutes 0..10080 or 'none')"))?;
+            Some(m.min(10_080))
+        };
     }
     if let Some(prio) = p.val("--priority") {
         task.priority = TaskPriority::parse(prio);

@@ -45,7 +45,7 @@ const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Returns the kernel-verified effective UID of the current process in 100% safe Rust
 /// (`#![forbid(unsafe_code)]`) for multi-user ownership verification.
-fn current_effective_uid() -> Result<u32, String> {
+pub(crate) fn current_effective_uid() -> Result<u32, String> {
     if let Some(&uid) = EFFECTIVE_UID.get() {
         return Ok(uid);
     }
@@ -76,7 +76,7 @@ fn current_effective_uid() -> Result<u32, String> {
 }
 
 #[cfg(target_os = "haiku")]
-fn haiku_user_home_dir() -> PathBuf {
+pub fn haiku_user_home_dir() -> PathBuf {
     if let Ok(h) = std::env::var("HOME")
         && !h.trim().is_empty()
     {
@@ -458,7 +458,7 @@ pub fn secure_delete_file(path: &Path) {
 
 /// Verifies that an executable helper binary is a real regular file (not a symlink),
 /// not group/world-writable (`mode & 0o022 == 0`), and owned by root (`uid 0`) or the current user.
-fn verify_trusted_executable(path: &Path) -> bool {
+pub(crate) fn verify_trusted_executable(path: &Path) -> bool {
     let Ok(my_uid) = current_effective_uid() else {
         return false;
     };

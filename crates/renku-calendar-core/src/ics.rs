@@ -131,6 +131,7 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
         VEvent,
         VTodo,
         VAlarmInEvent,
+        VAlarmInTodo,
         OtherNested(usize),
     }
 
@@ -193,6 +194,7 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
                             notes: String::new(),
                             due_date: None,
                             due_time: None,
+                            alert_minutes: None,
                             priority: TaskPriority::None,
                             flagged: false,
                             completed: false,
@@ -207,6 +209,7 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
                     }
                 }
                 (State::VEvent, "VALARM") => state = State::VAlarmInEvent,
+                (State::VTodo, "VALARM") => state = State::VAlarmInTodo,
                 (State::VEvent | State::VTodo, _) => state = State::OtherNested(1),
                 (State::OtherNested(d), _) => state = State::OtherNested(d + 1),
                 _ => {}
@@ -218,6 +221,7 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
             let kind = val.trim().to_ascii_uppercase();
             match (&state, kind.as_str()) {
                 (State::VAlarmInEvent, "VALARM") => state = State::VEvent,
+                (State::VAlarmInTodo, "VALARM") => state = State::VTodo,
                 (State::OtherNested(1), _) => {
                     state = if cur_event.is_some() {
                         State::VEvent
@@ -290,6 +294,13 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
                     && let Some(ev) = cur_event.as_mut()
                 {
                     ev.alert_minutes = parse_trigger_minutes(val);
+                }
+            }
+            State::VAlarmInTodo => {
+                if name == "TRIGGER"
+                    && let Some(t) = cur_task.as_mut()
+                {
+                    t.alert_minutes = parse_trigger_minutes(val);
                 }
             }
             State::VEvent => {
@@ -429,6 +440,9 @@ fn parse_trigger_minutes(raw: &str) -> Option<u32> {
             .parse::<u32>()
             .ok()
             .map(|v| v.saturating_mul(60).min(10_080));
+    }
+    if let Some(sec) = body.strip_suffix('S') {
+        return sec.parse::<u32>().ok().map(|v| (v / 60).min(10_080));
     }
     None
 }
@@ -590,6 +604,16 @@ pub fn serialize_ics(
                 &format!("X-RENKU-HREF:{}", clean_ics_header_val(&t.remote_href)),
             );
         }
+        if let Some(mins) = t.alert_minutes {
+            push_folded_line(&mut out, "BEGIN:VALARM");
+            push_folded_line(&mut out, "ACTION:DISPLAY");
+            push_folded_line(&mut out, &format!("TRIGGER:-PT{mins}M"));
+            push_folded_line(
+                &mut out,
+                &format!("DESCRIPTION:{}", escape_ics_text(&t.title)),
+            );
+            push_folded_line(&mut out, "END:VALARM");
+        }
         push_folded_line(&mut out, "END:VTODO");
     }
 
@@ -637,6 +661,7 @@ mod tests {
             .unwrap();
         assert_eq!(mocks.priority, TaskPriority::High);
         assert!(mocks.flagged);
+        assert_eq!(mocks.alert_minutes, Some(15));
         assert_eq!(mocks.subtasks.len(), 3);
         assert_eq!(mocks.linked_event_id.as_deref(), Some("demo-ev-kickoff"));
     }

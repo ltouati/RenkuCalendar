@@ -21,6 +21,7 @@ pub mod icloud_calendar;
 pub mod ics;
 pub mod keychain;
 pub mod model;
+pub mod reminders;
 pub mod rrule;
 pub mod secret;
 pub mod store;

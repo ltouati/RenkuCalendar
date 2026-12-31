@@ -675,6 +675,86 @@ EOF
   wait "$PW_PID" "$SYNC_PID" 2>/dev/null || true
 }
 
+case_calendar_and_tasks_reminders_daemon_and_notify() {
+  local RDATA="$WORK/reminders_data"
+  local NOTIFY_LOG="$WORK/notify_calls.log"
+  local NOTIFY_BIN="$WORK/mock_notify.sh"
+  rm -rf "$RDATA" "$NOTIFY_LOG" "$NOTIFY_BIN"
+  mkdir -p "$RDATA"
+
+  cat > "$NOTIFY_BIN" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$NOTIFY_LOG"
+if [ -x /boot/system/bin/notify ]; then
+  /boot/system/bin/notify "\$@" >/dev/null 2>&1 || true
+fi
+exit 0
+EOF
+  chmod 0700 "$NOTIFY_BIN"
+
+  # 1. Create Calendar event (14:00, 15m alert -> 13:45), active Task (14:00, 15m alert -> 13:45),
+  #    and a completed Task (must NEVER fire!)
+  local EV_OUT EV_UID DONE_OUT DONE_UID
+  EV_OUT="$(/boot/system/bin/renku-calendar add --data-dir "$RDATA" \
+    --title "E2E Reminder Meeting" --date 2026-12-31 --start 14:00 --end 15:00 \
+    --location "Renku Lab" --alert 15)"
+  EV_UID="$(echo "$EV_OUT" | sed -n 's/.*uid=\([^)]*\)).*/\1/p')"
+  test -n "$EV_UID"
+
+  /boot/system/bin/renku-tasks add --data-dir "$RDATA" \
+    --title "E2E Reminder Task" --due 2026-12-31 --time 14:00 --alert 15 --priority high
+
+  DONE_OUT="$(/boot/system/bin/renku-tasks add --data-dir "$RDATA" \
+    --title "Completed Silent Task" --due 2026-12-31 --time 14:00 --alert 15)"
+  DONE_UID="$(echo "$DONE_OUT" | sed -n 's/.*uid=\([^)]*\)).*/\1/p')"
+  test -n "$DONE_UID"
+  /boot/system/bin/renku-tasks done --data-dir "$RDATA" --uid "$DONE_UID"
+
+  # Verify VTODO VALARM was persisted to .ics on disk
+  grep -rq "TRIGGER:-PT15M" "$RDATA/tasks"
+
+  # 2. Before trigger time (13:40) -> 0 reminders fire
+  local BEFORE_JSON
+  BEFORE_JSON="$(RENKU_NOTIFY_BIN="$NOTIFY_BIN" /boot/system/bin/renku-calendar check-reminders \
+    --data-dir "$RDATA" --now 2026-12-31T13:40 --json)"
+  echo "$BEFORE_JSON" | grep -q "^\[\]$"
+  test ! -s "$NOTIFY_LOG"
+
+  # 3. At 13:45 -> BOTH Calendar event and incomplete Task fire; completed Task stays silent
+  RENKU_NOTIFY_BIN="$NOTIFY_BIN" /boot/system/bin/renku-calendar check-reminders \
+    --data-dir "$RDATA" --now 2026-12-31T13:45 --json > "$WORK/rem_1345.json"
+  grep -q "E2E Reminder Meeting" "$NOTIFY_LOG"
+  grep -q -- "--group Calendar" "$NOTIFY_LOG"
+  grep -q -- "--onClickApp application/x-vnd.RenkuOS-Calendar" "$NOTIFY_LOG"
+  grep -q "Renku Lab" "$NOTIFY_LOG"
+  grep -q "E2E Reminder Task" "$NOTIFY_LOG"
+  grep -q -- "--group Tasks" "$NOTIFY_LOG"
+  grep -q -- "--onClickApp application/x-vnd.RenkuOS-Tasks" "$NOTIFY_LOG"
+  ! grep -q "Completed Silent Task" "$NOTIFY_LOG"
+  test -f "$RDATA/reminders_fired.json"
+
+  # 4. Re-checking at 13:46 fires 0 duplicates
+  local LINES_BEFORE LINES_AFTER
+  LINES_BEFORE="$(wc -l < "$NOTIFY_LOG")"
+  RENKU_NOTIFY_BIN="$NOTIFY_BIN" /boot/system/bin/renku-calendar check-reminders \
+    --data-dir "$RDATA" --now 2026-12-31T13:46 --json | grep -q "^\[\]$"
+  LINES_AFTER="$(wc -l < "$NOTIFY_LOG")"
+  test "$LINES_BEFORE" -eq "$LINES_AFTER"
+
+  # 5. Rescheduling the Calendar event to 16:00 re-arms its reminder for 15:45
+  /boot/system/bin/renku-calendar edit --data-dir "$RDATA" \
+    --uid "$EV_UID" --start 16:00 --end 17:00
+  RENKU_NOTIFY_BIN="$NOTIFY_BIN" /boot/system/bin/renku-calendar check-reminders \
+    --data-dir "$RDATA" --now 2026-12-31T15:45 --json | grep -q "E2E Reminder Meeting"
+  local LINES_REARMED
+  LINES_REARMED="$(wc -l < "$NOTIFY_LOG")"
+  test "$LINES_REARMED" -gt "$LINES_AFTER"
+
+  # 6. Background reminder daemon runs cleanly and exits after --duration-secs
+  RENKU_NOTIFY_BIN="$NOTIFY_BIN" /boot/system/bin/renku-calendar reminder-daemon \
+    --data-dir "$RDATA" --interval-secs 1 --duration-secs 2
+}
+
 e2e_run "Binaries, CLI --help, raw-secret rejection & SpotLight plugin" case_binaries_cli_and_spotlight
 e2e_run "Calendar CRUD, RRULE recurrence & RFC 5545 .ics import/export" case_calendar_crud_rrule_and_ics
 e2e_run "Live mock Google Calendar, Apple iCloud CalDAV (VEVENT+VTODO) & ICS sync" case_live_mock_google_icloud_caldav_sync
@@ -688,3 +768,4 @@ e2e_run "Calendar global Search jump, Day/Month/Year views, Repeat & Alert persi
 e2e_run "Tasks GUI Today (Light EN & Dark FR) & interactive Quick-Add persistence" case_tasks_gui_light_dark_and_quick_add
 e2e_run "Tasks interactive New/Edit, Subtasks, Priority, Complete, Add List & Confirm-Delete VTODO persistence" case_tasks_interactive_crud_lists_subtasks_and_confirm_delete
 e2e_run "RenkuPasswords on-demand --unlock-prompt, vault-only iCloud sync & locked-vault guard" case_passwords_vault_on_demand_unlock_prompt_and_sync
+e2e_run "Calendar & Tasks VALARM reminders, native Haiku notify delivery, dedup, re-arm & daemon" case_calendar_and_tasks_reminders_daemon_and_notify

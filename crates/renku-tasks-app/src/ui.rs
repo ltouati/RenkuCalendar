@@ -86,6 +86,7 @@ struct TaskDraft {
     title: String,
     due_date_str: String,
     due_time_str: String,
+    alert_minutes: Option<u32>,
     priority: TaskPriority,
     flagged: bool,
     list_id: String,
@@ -190,6 +191,7 @@ impl TasksView {
         };
         view.rebuild_menus();
 
+        let has_e2e = config.e2e_actions_path.is_some();
         if let Some(script_path) = config.e2e_actions_path
             && let Ok(script) = read_regular_text_bounded(&script_path, 16 * 1024)
         {
@@ -211,6 +213,37 @@ impl TasksView {
                             }
                         }
                     }
+                }
+            })
+            .detach();
+        }
+
+        // Background reminder checker (fires Haiku `notify` alerts & in-app toast every 30s)
+        if !config.demo_mode && !has_e2e && !cfg!(test) {
+            let rem_dir = view.store.root().to_path_buf();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let fired = renku_calendar_core::reminders::check_and_fire_reminders(
+                        &rem_dir,
+                        renku_calendar_core::datetime::now_civil_utc(),
+                        false,
+                    )
+                    .unwrap_or_default();
+                    if let Some(first) = fired.first() {
+                        let banner = format!("{} — {}", first.title, first.body);
+                        let keep = this
+                            .update(cx, |v, cx| {
+                                v.show_toast(banner);
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if !keep {
+                            break;
+                        }
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
                 }
             })
             .detach();
@@ -449,6 +482,11 @@ impl TasksView {
                 String::new()
             },
             due_time_str: String::new(),
+            alert_minutes: if self.smart_filter == Some(SmartListFilter::Today) {
+                Some(15)
+            } else {
+                None
+            },
             priority: TaskPriority::Medium,
             flagged: self.smart_filter == Some(SmartListFilter::Flagged),
             list_id: self.default_list_id(),
@@ -468,6 +506,7 @@ impl TasksView {
             title: t.title,
             due_date_str: t.due_date.map_or_else(String::new, CivilDate::to_iso),
             due_time_str: t.due_time.map_or_else(String::new, CivilTime::to_hhmm),
+            alert_minutes: t.alert_minutes,
             priority: t.priority,
             flagged: t.flagged,
             list_id: t.list_id,
@@ -524,6 +563,7 @@ impl TasksView {
                 t.title = clean_title;
                 t.due_date = due_date;
                 t.due_time = due_time;
+                t.alert_minutes = self.draft.alert_minutes;
                 t.priority = self.draft.priority;
                 t.flagged = self.draft.flagged;
                 t.list_id = self.draft.list_id.clone();
@@ -534,6 +574,7 @@ impl TasksView {
         } else if let Ok(mut t) = TaskItem::new(&self.draft.list_id, clean_title) {
             t.due_date = due_date;
             t.due_time = due_time;
+            t.alert_minutes = self.draft.alert_minutes;
             t.priority = self.draft.priority;
             t.flagged = self.draft.flagged;
             t.notes = clean_notes;
@@ -787,7 +828,15 @@ impl TasksView {
                 }
                 "quit" => self.dispatch_cmd(TaskCmd::Quit, cx),
                 other => {
-                    if let Some(rest) = other.strip_prefix("priority ") {
+                    if let Some(rest) = other.strip_prefix("set-alert ") {
+                        let raw = rest.trim().to_ascii_lowercase();
+                        self.draft.alert_minutes = if raw == "none" || raw == "off" {
+                            None
+                        } else {
+                            raw.parse::<u32>().ok()
+                        };
+                        cx.notify();
+                    } else if let Some(rest) = other.strip_prefix("priority ") {
                         let prio = match rest.trim().to_ascii_lowercase().as_str() {
                             "low" => TaskPriority::Low,
                             "high" => TaskPriority::High,
@@ -2198,6 +2247,11 @@ impl TasksView {
             Some(t) => t.to_hhmm(),
             None => self.tr("None").to_string(),
         };
+        let alert_str = match task.alert_minutes {
+            Some(0) => self.tr("At time").to_string(),
+            Some(m) => self.tr_fmt("{mins} min before", &[("{mins}", &m.to_string())]),
+            None => self.tr("None").to_string(),
+        };
 
         let prio_pill = |id: &'static str, p: TaskPriority, label: String, active: bool, cx: &mut Context<Self>| {
             let hi_bg = soft_tint_rgb(COLOR_AMBER, bg_card, dark);
@@ -2256,6 +2310,17 @@ impl TasksView {
                     .justify_between()
                     .child(div().text_size(px(xs_sz)).text_color(rgb(muted)).child(self.tr("Time").to_string()))
                     .child(div().text_size(px(xs_sz)).font_weight(FontWeight::MEDIUM).text_color(rgb(fg)).child(time_str)),
+            )
+            .child(
+                div()
+                    .px(px(s(10.0)))
+                    .py(px(s(7.0)))
+                    .border_t_1()
+                    .border_color(rgb(hairline))
+                    .flex()
+                    .justify_between()
+                    .child(div().text_size(px(xs_sz)).text_color(rgb(muted)).child(self.tr("Alert").to_string()))
+                    .child(div().text_size(px(xs_sz)).font_weight(FontWeight::MEDIUM).text_color(rgb(fg)).child(alert_str)),
             )
             .child(
                 div()
@@ -2778,6 +2843,55 @@ impl TasksView {
                                 cx,
                             ))),
                     )
+                    .child({
+                        let alert_opts: [(Option<u32>, String); 6] = [
+                            (None, self.tr("None").to_string()),
+                            (Some(0), self.tr("At time").to_string()),
+                            (Some(5), "5m".to_string()),
+                            (Some(15), "15m".to_string()),
+                            (Some(30), "30m".to_string()),
+                            (Some(60), "1h".to_string()),
+                        ];
+                        let mut alert_row = div().flex().flex_wrap().gap(px(4.0));
+                        for (idx, (mins, lbl)) in alert_opts.into_iter().enumerate() {
+                            let active = self.draft.alert_minutes == mins;
+                            alert_row = alert_row.child(
+                                div()
+                                    .id(("tk-alert-pick", idx))
+                                    .h(px(s(22.0)))
+                                    .px(px(s(7.0)))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(if active { accent } else { bg_card }))
+                                    .border_1()
+                                    .border_color(rgb(if active { accent } else { border }))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px((xs_sz * 0.94).round()))
+                                    .text_color(rgb(if active { 0xFFFFFF } else { fg }))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            this.draft.alert_minutes = mins;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(lbl),
+                            );
+                        }
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(xs_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(muted))
+                                    .child(self.tr("Alert").to_string()),
+                            )
+                            .child(alert_row)
+                    })
                     .child(
                         div()
                             .flex()
@@ -3312,6 +3426,7 @@ mod tests {
                     view.draft.list_id = "list-work".to_string();
                     view.draft.due_date_str = "2026-12-29".to_string();
                     view.draft.due_time_str = "15:30".to_string();
+                    view.draft.alert_minutes = Some(30);
                     view.draft.notes = "Ship clean release".to_string();
                     view.commit_task_draft(cx);
                     assert_eq!(view.modal, ActiveModal::None);
@@ -3325,6 +3440,7 @@ mod tests {
                     assert!(created.flagged);
                     assert_eq!(created.list_id, "list-work");
                     assert_eq!(created.due_time, Some(CivilTime { hour: 15, minute: 30 }));
+                    assert_eq!(created.alert_minutes, Some(30));
                     assert_eq!(created.notes, "Ship clean release");
                 });
                 draw(cx);

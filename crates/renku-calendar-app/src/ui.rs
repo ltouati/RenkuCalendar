@@ -326,6 +326,7 @@ impl CalendarView {
         };
         view.rebuild_menus();
 
+        let has_e2e = config.e2e_actions_path.is_some();
         // Strictly opt-in E2E action runner
         if let Some(script_path) = config.e2e_actions_path
             && let Ok(script) = read_regular_text_bounded(&script_path, 16 * 1024)
@@ -348,6 +349,37 @@ impl CalendarView {
                             }
                         }
                     }
+                }
+            })
+            .detach();
+        }
+
+        // Background reminder checker (fires Haiku `notify` alerts & in-app toast every 30s)
+        if !config.demo_mode && !has_e2e && !cfg!(test) {
+            let rem_dir = view.store.root().to_path_buf();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let fired = renku_calendar_core::reminders::check_and_fire_reminders(
+                        &rem_dir,
+                        now_civil_utc(),
+                        false,
+                    )
+                    .unwrap_or_default();
+                    if let Some(first) = fired.first() {
+                        let banner = format!("{} — {}", first.title, first.body);
+                        let keep = this
+                            .update(cx, |v, cx| {
+                                v.show_toast(banner);
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if !keep {
+                            break;
+                        }
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
                 }
             })
             .detach();
@@ -4561,6 +4593,7 @@ impl CalendarView {
             },
         };
         let alert_str = match ev.alert_minutes {
+            Some(0) => self.tr("At time").to_string(),
             Some(m) => self.tr_fmt("{mins} min before", &[("{mins}", &m.to_string())]),
             None => self.tr("None").to_string(),
         };
@@ -5594,8 +5627,9 @@ impl CalendarView {
                     );
                 }
 
-                let alert_opts: [(Option<u32>, String); 5] = [
+                let alert_opts: [(Option<u32>, String); 6] = [
                     (None, self.tr("None").to_string()),
+                    (Some(0), self.tr("At time").to_string()),
                     (Some(5), "5m".to_string()),
                     (Some(15), "15m".to_string()),
                     (Some(30), "30m".to_string()),
