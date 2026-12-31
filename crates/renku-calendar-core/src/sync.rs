@@ -818,8 +818,10 @@ fn sync_google_calendar(
                 } => {
                     for item in items.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
                         if item.status.as_deref() == Some("cancelled") {
-                            ws.events
-                                .retain(|e| !(e.calendar_id == cal_id && e.uid == item.id));
+                            ws.events.retain(|e| {
+                                !(e.calendar_id == cal_id
+                                    && (e.uid == item.id || e.remote_href == item.id))
+                            });
                             continue;
                         }
                         if let Some(ev) = google_event_to_shared(&cal_id, item) {
@@ -838,15 +840,20 @@ fn sync_google_calendar(
                     next_sync_token,
                     truncated,
                 } => {
-                    let mut seen_uids = std::collections::HashSet::new();
+                    let mut seen_ids = std::collections::HashSet::new();
                     for item in items.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
                         if item.status.as_deref() == Some("cancelled") {
-                            ws.events
-                                .retain(|e| !(e.calendar_id == cal_id && e.uid == item.id));
+                            ws.events.retain(|e| {
+                                !(e.calendar_id == cal_id
+                                    && (e.uid == item.id || e.remote_href == item.id))
+                            });
                             continue;
                         }
                         if let Some(ev) = google_event_to_shared(&cal_id, item) {
-                            seen_uids.insert(ev.uid.clone());
+                            seen_ids.insert(ev.uid.clone());
+                            if !ev.remote_href.is_empty() {
+                                seen_ids.insert(ev.remote_href.clone());
+                            }
                             upsert_event(ws, ev);
                             report.events_synced += 1;
                         }
@@ -854,7 +861,8 @@ fn sync_google_calendar(
                     if !truncated {
                         ws.events.retain(|e| {
                             e.calendar_id != cal_id
-                                || seen_uids.contains(&e.uid)
+                                || seen_ids.contains(&e.uid)
+                                || (!e.remote_href.is_empty() && seen_ids.contains(&e.remote_href))
                                 || e.remote_href.is_empty()
                         });
                     }
@@ -2057,11 +2065,10 @@ pub fn merge_synced_workspace_preserving(
         .filter(|c| ok_set.contains(c.account_id.as_str()))
         .map(|c| c.id.clone())
         .collect();
-    let synced_ev_keys: HashSet<(String, String)> = synced
+    let synced_events_in_scope: Vec<CalendarEvent> = synced
         .events
-        .iter()
+        .into_iter()
         .filter(|e| synced_cal_ids.contains(&e.calendar_id))
-        .map(|e| (e.calendar_id.clone(), e.uid.clone()))
         .collect();
     live.events.retain(|e| {
         if protected_uids.contains(&e.uid) {
@@ -2071,23 +2078,26 @@ pub fn merge_synced_workspace_preserving(
             // Also drop events orphaned from a deleted remote calendar of a succeeded account
             return live.calendars.iter().any(|c| c.id == e.calendar_id);
         }
-        synced_ev_keys.contains(&(e.calendar_id.clone(), e.uid.clone()))
-            || e.remote_href.is_empty()
+        e.remote_href.is_empty()
+            || synced_events_in_scope
+                .iter()
+                .any(|s| events_match_same_identity(e, s))
     });
-    for ev in synced
-        .events
-        .into_iter()
-        .filter(|e| synced_cal_ids.contains(&e.calendar_id) && !protected_uids.contains(&e.uid))
-    {
-        if let Some(dst) = live
-            .events
-            .iter_mut()
-            .find(|e| e.calendar_id == ev.calendar_id && e.uid == ev.uid)
-        {
-            *dst = ev;
-        } else {
-            live.events.push(ev);
+    for ev in synced_events_in_scope {
+        if protected_uids.contains(&ev.uid) {
+            continue;
         }
+        // If an existing live event matches this remote event (including by `remote_href`
+        // for Google-created events whose local `uid` differs from Google's server ID)
+        // and is currently protected in-flight, keep the local copy without duplicating.
+        if live
+            .events
+            .iter()
+            .any(|e| events_match_same_identity(e, &ev) && protected_uids.contains(&e.uid))
+        {
+            continue;
+        }
+        upsert_event(live, ev);
     }
 
     // 3. Reconcile tasks for succeeded accounts: PRUNE remote deletions + UPSERT remote changes
@@ -2127,13 +2137,50 @@ pub fn merge_synced_workspace_preserving(
     }
 }
 
-fn upsert_event(ws: &mut CalendarWorkspace, ev: CalendarEvent) {
-    if let Some(existing) = ws
+/// Returns `true` when `a` and `b` represent the same remote event instance inside
+/// the same calendar — matching exact `uid`, or matching `remote_href` when a server
+/// like Google Calendar assigns a server ID (`remote_href == item.id`) that differs
+/// from the local UUID assigned at creation time, while keeping CalDAV/iCloud
+/// `RECURRENCE-ID` overrides (`uid#YYYYMMDD`) distinct from their master event.
+fn events_match_same_identity(a: &CalendarEvent, b: &CalendarEvent) -> bool {
+    if a.calendar_id != b.calendar_id {
+        return false;
+    }
+    if a.uid == b.uid {
+        return true;
+    }
+    if !a.remote_href.is_empty() && a.remote_href == b.uid {
+        return true;
+    }
+    if !b.remote_href.is_empty() && b.remote_href == a.uid {
+        return true;
+    }
+    !a.remote_href.is_empty()
+        && a.remote_href == b.remote_href
+        && !a.uid.contains('#')
+        && !b.uid.contains('#')
+}
+
+fn upsert_event(ws: &mut CalendarWorkspace, mut ev: CalendarEvent) {
+    if let Some(first_idx) = ws
         .events
-        .iter_mut()
-        .find(|e| e.calendar_id == ev.calendar_id && e.uid == ev.uid)
+        .iter()
+        .position(|e| events_match_same_identity(e, &ev))
     {
-        *existing = ev;
+        let existing_uid = ws.events[first_idx].uid.clone();
+        let existing_linked_task = ws.events[first_idx].linked_task_id.clone();
+        ev.uid = existing_uid;
+        if ev.linked_task_id.is_none() {
+            ev.linked_task_id = existing_linked_task;
+        }
+        ws.events[first_idx] = ev.clone();
+        // Heal any pre-existing duplicate entries referencing the same remote event.
+        let mut idx = 0;
+        ws.events.retain(|e| {
+            let keep = idx == first_idx || !events_match_same_identity(e, &ev);
+            idx += 1;
+            keep
+        });
     } else {
         ws.events.push(ev);
     }
@@ -2949,6 +2996,35 @@ mod tests {
             .id
             .clone();
 
+        // 0. Create a brand-new local event in Google Calendar, push to mock Google server
+        //    (which assigns a distinct server ID), apply_remote_outcome, and re-sync:
+        //    must reuse the exact same instance without creating a duplicate!
+        let g_count_before = ws.events.iter().filter(|e| e.calendar_id == gcal_id).count();
+        let mut brand_new = CalendarEvent::new(
+            &gcal_id,
+            "Created In Renku",
+            CivilDate::new(2026, 12, 30).unwrap(),
+            crate::datetime::CivilTime::new(11, 0).unwrap(),
+            CivilDate::new(2026, 12, 30).unwrap(),
+            crate::datetime::CivilTime::new(12, 0).unwrap(),
+        )
+        .unwrap();
+        brand_new.uid = "ev-local-g-new".to_string();
+        ws.events.push(brand_new.clone());
+        let create_out = sync_event_upsert(&ws, &store, &brand_new).unwrap().unwrap();
+        assert_ne!(create_out.remote_href, "ev-local-g-new");
+        apply_remote_outcome(&mut ws, "ev-local-g-new", &create_out);
+        sync_account_with_store(&mut ws, &store, "acc-g").unwrap();
+        let g_count_after = ws.events.iter().filter(|e| e.calendar_id == gcal_id).count();
+        assert_eq!(
+            g_count_after,
+            g_count_before + 1,
+            "creating an event in Google Calendar and re-syncing must not create a second entry"
+        );
+        let created_after = ws.event_by_uid("ev-local-g-new").unwrap().clone();
+        sync_event_delete(&ws, &store, &created_after).unwrap();
+        ws.events.retain(|e| e.uid != "ev-local-g-new");
+
         // 1. Edit + time-move an existing Google event and verify server persists it on re-sync
         let g_before = ws.event_by_uid("gcal-ev-1").unwrap().clone();
         ws.reschedule_event(
@@ -3140,5 +3216,133 @@ mod tests {
             live.task_by_uid("ic-task-del").is_none(),
             "remotely deleted iCloud task must be removed on refresh!"
         );
+    }
+
+    #[test]
+    fn google_created_event_reuses_same_instance_on_delta_full_and_merge_resync() {
+        let day = crate::datetime::CivilDate::new(2026, 12, 31).unwrap();
+        let mut live = CalendarWorkspace::new_default();
+        live.accounts.push(CalendarAccount {
+            id: "acc-g".to_string(),
+            provider: AccountProvider::GoogleCalendar,
+            display_name: "Google".to_string(),
+            username: "me@gmail.com".to_string(),
+            server_url: "https://www.googleapis.com/calendar/v3".to_string(),
+            oauth_client_id: String::new(),
+            sync_tasks: false,
+            last_sync_unix: 0,
+            last_sync_error: None,
+        });
+        live.calendars.push(CalendarSource {
+            id: "cal-g".to_string(),
+            account_id: "acc-g".to_string(),
+            name: "Primary".to_string(),
+            color_rgb: 0x2B73E6,
+            visible: true,
+            remote_href: "primary".to_string(),
+            sync_token: "tok-1".to_string(),
+            read_only: false,
+        });
+
+        // 1. User creates an event locally -> gets local UUID `ev-local-1`, then Google create_event
+        //    returns server-assigned id `g-server-42` applied via `apply_remote_outcome`.
+        let mut created = CalendarEvent::new(
+            "cal-g",
+            "Dentist",
+            day,
+            crate::datetime::CivilTime::new(10, 0).unwrap(),
+            day,
+            crate::datetime::CivilTime::new(11, 0).unwrap(),
+        )
+        .unwrap();
+        created.uid = "ev-local-1".to_string();
+        created.linked_task_id = Some("task-keep-1".to_string());
+        live.events.push(created);
+        apply_remote_outcome(
+            &mut live,
+            "ev-local-1",
+            &RemoteEventSyncOutcome {
+                remote_href: "g-server-42".to_string(),
+                etag: "\"e1\"".to_string(),
+            },
+        );
+
+        // 2. Re-sync receives the same event from Google with `uid == remote_href == "g-server-42"`.
+        let mut from_google = CalendarEvent::new(
+            "cal-g",
+            "Dentist (Updated)",
+            day,
+            crate::datetime::CivilTime::new(10, 0).unwrap(),
+            day,
+            crate::datetime::CivilTime::new(11, 0).unwrap(),
+        )
+        .unwrap();
+        from_google.uid = "g-server-42".to_string();
+        from_google.remote_href = "g-server-42".to_string();
+        from_google.etag = "\"e2\"".to_string();
+
+        // upsert_event (used by Delta and Full sync) MUST update in place and NEVER create a duplicate!
+        let mut ws_delta = live.clone();
+        upsert_event(&mut ws_delta, from_google.clone());
+        assert_eq!(
+            ws_delta.events.len(),
+            1,
+            "re-syncing a Google-created event must not create a second entry"
+        );
+        assert_eq!(ws_delta.events[0].uid, "ev-local-1");
+        assert_eq!(ws_delta.events[0].remote_href, "g-server-42");
+        assert_eq!(ws_delta.events[0].title, "Dentist (Updated)");
+        assert_eq!(
+            ws_delta.events[0].linked_task_id.as_deref(),
+            Some("task-keep-1")
+        );
+
+        // 3. merge_synced_workspace_preserving MUST also match by remote_href (both unprotected and protected)
+        let mut synced = live.clone();
+        synced.events = vec![from_google.clone()];
+        let mut live_merge = live.clone();
+        merge_synced_workspace(&mut live_merge, synced.clone(), &["acc-g".to_string()]);
+        assert_eq!(
+            live_merge.events.len(),
+            1,
+            "merge_synced_workspace must reuse the existing instance instead of duplicating"
+        );
+        assert_eq!(live_merge.events[0].title, "Dentist (Updated)");
+
+        let mut protected = std::collections::HashSet::new();
+        protected.insert("ev-local-1".to_string());
+        let mut live_prot = live.clone();
+        merge_synced_workspace_preserving(
+            &mut live_prot,
+            synced,
+            &["acc-g".to_string()],
+            &protected,
+        );
+        assert_eq!(
+            live_prot.events.len(),
+            1,
+            "protected in-flight Google event must not be duplicated by server copy"
+        );
+        assert_eq!(live_prot.events[0].title, "Dentist");
+
+        // 4. CalDAV/iCloud RECURRENCE-ID override sharing the same .ics remote_href must NOT be collapsed!
+        let mut master = CalendarEvent::new(
+            "cal-g",
+            "Weekly",
+            day,
+            crate::datetime::CivilTime::new(9, 0).unwrap(),
+            day,
+            crate::datetime::CivilTime::new(9, 30).unwrap(),
+        )
+        .unwrap();
+        master.uid = "series-1".to_string();
+        master.remote_href = "/cal/series.ics".to_string();
+        let mut ov = master.clone();
+        ov.uid = "series-1#20261231".to_string();
+        ov.title = "Moved Weekly".to_string();
+        let mut ws_rec = CalendarWorkspace::new_default();
+        upsert_event(&mut ws_rec, master);
+        upsert_event(&mut ws_rec, ov);
+        assert_eq!(ws_rec.events.len(), 2);
     }
 }
