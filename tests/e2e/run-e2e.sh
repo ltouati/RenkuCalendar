@@ -818,20 +818,18 @@ case_pillars_1_2_3_gui_and_widget_e2e() {
   test -n "$TASK_UID"
 
   # Add a self attendee to the seeded recurring event so RSVP buttons appear in Inspector
-  python3 - "$PDATA" << 'PY'
-import glob, sys
-root = sys.argv[1]
-for p in glob.glob(f"{root}/calendars/*.ics"):
-    txt = open(p, encoding="utf-8").read()
-    if "Daily Standup" in txt:
-        txt = txt.replace(
-            "END:VEVENT",
-            "ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=\"Alex\";X-RENKU-SELF=1:mailto:alex@renku.dev\r\n"
-            "X-RENKU-MEETING-URL:https://meet.google.com/abc-defg-hij\r\nEND:VEVENT",
-            1,
-        )
-        open(p, "w", encoding="utf-8").write(txt)
-PY
+  for ics_f in "$PDATA"/calendars/*.ics; do
+    if grep -q "Daily Standup" "$ics_f"; then
+      awk '{
+        if (!done && $0 ~ /^END:VEVENT/) {
+          printf "ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=\"Alex\";X-RENKU-SELF=1:mailto:alex@renku.dev\r\n"
+          printf "X-RENKU-MEETING-URL:https://meet.google.com/abc-defg-hij\r\n"
+          done = 1
+        }
+        print
+      }' "$ics_f" > "${ics_f}.tmp" && mv "${ics_f}.tmp" "$ics_f"
+    fi
+  done
 
   local WIDGET_JSON
   WIDGET_JSON="$(RENKU_CALENDAR_NO_LAUNCH=1 "$WIDGET_BIN" --data-dir "$PDATA" --render)"
@@ -893,6 +891,7 @@ sleep 250
 cmd manage-accounts
 sleep 350
 marker $M3
+sleep 2500
 cmd close-modal
 sleep 200
 cmd quit
