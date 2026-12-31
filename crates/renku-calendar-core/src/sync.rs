@@ -958,7 +958,10 @@ pub fn sync_event_upsert(
                         .await
                     {
                         Ok(updated) => updated,
-                        Err(_) => client.create_event(&remote_cal, &ev_clone).await?,
+                        Err(err) if err.contains("404") || err.contains("410") => {
+                            client.create_event(&remote_cal, &ev_clone).await?
+                        }
+                        Err(err) => return Err(err),
                     }
                 } else {
                     client.create_event(&remote_cal, &ev_clone).await?
@@ -998,6 +1001,48 @@ pub fn sync_event_upsert(
             }))
         }
     }
+}
+
+/// Syncs an RSVP status change (`Accept` / `Maybe` / `Decline`) to the owning remote provider.
+/// For Google Calendar, sends a minimal `attendees`-only PATCH so both organizers and invited
+/// guests can respond cleanly without HTTP 403 or accidental duplicate creation.
+pub fn sync_event_rsvp(
+    ws: &CalendarWorkspace,
+    store: &CalendarStore,
+    event: &CalendarEvent,
+) -> Result<Option<RemoteEventSyncOutcome>, String> {
+    let cal = ws
+        .calendar_by_id(&event.calendar_id)
+        .ok_or_else(|| format!("unknown calendar '{}'", event.calendar_id))?;
+    if ws.is_calendar_read_only(&cal.id) {
+        return Err("cannot modify events on a read-only calendar".to_string());
+    }
+    let acc = ws
+        .account_by_id(&cal.account_id)
+        .ok_or_else(|| format!("unknown account '{}'", cal.account_id))?;
+    if acc.provider == AccountProvider::GoogleCalendar && !event.remote_href.is_empty() {
+        let cred = store.get_credential(&acc.id)?;
+        let (cfg, tokens, tok_path) =
+            resolve_google_config_and_tokens(acc, cred.as_ref(), Some(store.root()))?;
+        let remote_cal = if cal.remote_href.is_empty() {
+            "primary".to_string()
+        } else {
+            cal.remote_href.clone()
+        };
+        let ev_href = event.remote_href.clone();
+        let atts = event.attendees.clone();
+        let (item, final_tokens) = run_async(async move {
+            let mut client = GoogleCalendarClient::new(cfg, tokens, tok_path)?;
+            let item = client.patch_event_rsvp(&remote_cal, &ev_href, &atts).await?;
+            Ok((item, client.tokens().clone()))
+        })?;
+        persist_refreshed_google_credential(Some(store), &acc.id, &final_tokens);
+        return Ok(Some(RemoteEventSyncOutcome {
+            remote_href: sanitize_display_text(&item.id, false),
+            etag: sanitize_display_text(item.etag.as_deref().unwrap_or(""), false),
+        }));
+    }
+    sync_event_upsert(ws, store, event)
 }
 
 /// Deletes `event` from its calendar's remote provider (`Local` is a no-op,

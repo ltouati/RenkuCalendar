@@ -1178,24 +1178,41 @@ pub fn shared_event_to_google_payload(event: &CalendarEvent) -> serde_json::Valu
     if !rec_lines.is_empty() {
         payload["recurrence"] = serde_json::json!(rec_lines);
     }
-    if !event.attendees.is_empty() {
-        let atts: Vec<serde_json::Value> = event
-            .attendees
-            .iter()
-            .map(|a| {
-                let mut o = serde_json::json!({
-                    "email": a.email,
-                    "responseStatus": a.status.as_google_status(),
-                });
-                if !a.name.is_empty() {
-                    o["displayName"] = serde_json::json!(a.name);
-                }
-                o
-            })
-            .collect();
-        payload["attendees"] = serde_json::json!(atts);
-    }
+    let atts: Vec<serde_json::Value> = event
+        .attendees
+        .iter()
+        .map(|a| {
+            let mut o = serde_json::json!({
+                "email": a.email,
+                "responseStatus": a.status.as_google_status(),
+            });
+            if !a.name.is_empty() {
+                o["displayName"] = serde_json::json!(a.name);
+            }
+            o
+        })
+        .collect();
+    payload["attendees"] = serde_json::json!(atts);
     payload
+}
+
+/// Builds a minimal Google Calendar API v3 PATCH payload updating only `attendees`
+/// so invited guests (who cannot modify title/time) can cleanly Accept, Maybe, or Decline.
+pub fn attendees_rsvp_google_payload(attendees: &[EventAttendee]) -> serde_json::Value {
+    let atts: Vec<serde_json::Value> = attendees
+        .iter()
+        .map(|a| {
+            let mut o = serde_json::json!({
+                "email": a.email,
+                "responseStatus": a.status.as_google_status(),
+            });
+            if !a.name.is_empty() {
+                o["displayName"] = serde_json::json!(a.name);
+            }
+            o
+        })
+        .collect();
+    serde_json::json!({ "attendees": atts })
 }
 
 /// Async Google Calendar API v3 client with automatic token refresh on expiry or HTTP 401.
@@ -1443,6 +1460,24 @@ impl GoogleCalendarClient {
         }
         serde_json::from_slice(&bytes)
             .map_err(|e| format!("invalid Google update event JSON: {e}"))
+    }
+
+    /// Patches only the `attendees` RSVP list on Google Calendar (`PATCH /calendars/{id}/events/{eventId}`),
+    /// allowing both organizers and non-organizer guests to Accept / Maybe / Decline without HTTP 403.
+    pub async fn patch_event_rsvp(
+        &mut self,
+        calendar_id: &str,
+        event_id: &str,
+        attendees: &[EventAttendee],
+    ) -> Result<GoogleCalendarEvent, String> {
+        let url = calendar_event_item_url(&self.config.api_base, calendar_id, event_id)?;
+        let payload = attendees_rsvp_google_payload(attendees);
+        let (status, bytes) = self.send_authed(Method::PATCH, url, Some(&payload)).await?;
+        if !status.is_success() {
+            return Err(format!("Google Calendar RSVP update failed (HTTP {status})"));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid Google RSVP update JSON: {e}"))
     }
 
     /// Deletes an event from Google Calendar (`DELETE /calendars/{id}/events/{eventId}`).
@@ -1767,6 +1802,20 @@ mod tests {
         assert_eq!(created.id, "g2");
         let updated = gcal.update_event("primary", "g2", &ev).await.expect("update");
         assert_eq!(updated.summary.as_deref(), Some("Updated"));
+        let rsvp_patched = gcal
+            .patch_event_rsvp(
+                "primary",
+                "g2",
+                &[crate::model::EventAttendee {
+                    email: "me@example.com".to_string(),
+                    name: "Me".to_string(),
+                    status: AttendeeStatus::Tentative,
+                    is_self: true,
+                }],
+            )
+            .await
+            .expect("patch_event_rsvp");
+        assert_eq!(rsvp_patched.id, "g2");
         let moved = gcal
             .move_event_to_calendar("primary", "g1", "work")
             .await
@@ -1819,6 +1868,20 @@ mod tests {
             payload["recurrence"][1],
             "EXDATE;TZID=Europe/Paris:20270107T150000"
         );
+
+        // Minimal RSVP PATCH payload only carries attendees (safe for invited non-organizers)
+        let rsvp_patch = attendees_rsvp_google_payload(&shared.attendees);
+        assert!(rsvp_patch.get("summary").is_none());
+        assert_eq!(rsvp_patch["attendees"].as_array().unwrap().len(), 2);
+        assert_eq!(rsvp_patch["attendees"][0]["responseStatus"], "accepted");
+        assert_eq!(rsvp_patch["attendees"][1]["responseStatus"], "needsAction");
+
+        // Clearing all participants emits an explicit empty attendees array so Google deletes them
+        let mut cleared = shared.clone();
+        cleared.attendees.clear();
+        let cleared_payload = shared_event_to_google_payload(&cleared);
+        assert_eq!(cleared_payload["attendees"], serde_json::json!([]));
+
         assert!(calendar_events_url(DEFAULT_API_BASE, "..").is_err());
         assert!(calendar_event_item_url(DEFAULT_API_BASE, "primary", ".").is_err());
     }

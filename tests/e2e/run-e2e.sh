@@ -851,14 +851,19 @@ END:VEVENT
 END:VCALENDAR
 EOF
 
-  # 2. Drive GUI flows: multi-day + TZ + Undo/Redo, recurring EXDATE + RSVP, local cal, Manage Accounts, .ics import, Tasks on grid
+  # 2. Drive GUI flows: multi-day + TZ + Participants edit + Undo/Redo, recurring EXDATE + RSVP (Accept/Maybe/Decline), local cal, Manage Accounts, .ics import, Tasks on grid
   local ACT="$WORK/pillars_actions.txt"
   local M1="$WORK/pillars_m1.txt"
   local M2="$WORK/pillars_m2.txt"
   local M3="$WORK/pillars_m3.txt"
-  rm -f "$M1" "$M2" "$M3"
+  local M_RSVP="$WORK/pillars_m_rsvp.txt"
+  rm -f "$M1" "$M2" "$M3" "$M_RSVP"
   cat > "$ACT" << EOF
 sleep 900
+cmd rsvp-maybe
+sleep 150
+cmd rsvp-decline
+sleep 150
 cmd rsvp-accept
 cmd delete
 sleep 250
@@ -869,11 +874,21 @@ sleep 250
 type Multi-Day Trip
 cmd set-end-date 2026-12-31
 cmd set-tz Europe/Paris
+cmd add-attendee teammate@renku.dev
+cmd add-attendee dropme@renku.dev
+cmd remove-attendee dropme@renku.dev
 key enter
 sleep 300
+cmd rsvp-maybe
+sleep 200
+marker $M_RSVP
+cmd undo
+sleep 150
 cmd undo
 sleep 200
 marker $M1
+cmd redo
+sleep 150
 cmd redo
 sleep 250
 cmd new-local-calendar
@@ -905,12 +920,16 @@ EOF
   e2e_screenshot "calendar_pillars_active" || true
   wait "$PID" 2>/dev/null || true
 
-  # Verify markers & on-disk persistence across all 3 pillars
+  # Verify markers & on-disk persistence across all 3 pillars + Participants & RSVP
+  test -f "$M_RSVP" && grep -q "attendees=2 rsvp=maybe" "$M_RSVP"
   test -f "$M1" && grep -q "events=1 " "$M1"
   test -f "$M2" && grep -q "modal=import_ics" "$M2"
   test -f "$M3" && grep -q "modal=manage_accounts" "$M3"
   grep -rq "Multi-Day Trip" "$PDATA/calendars"
   grep -rq "TZID=Europe/Paris" "$PDATA/calendars"
+  grep -rq "teammate@renku.dev" "$PDATA/calendars"
+  ! grep -rq "dropme@renku.dev" "$PDATA/calendars"
+  grep -rq "PARTSTAT=TENTATIVE" "$PDATA/calendars"
   grep -rq "EXDATE:20261229T100000" "$PDATA/calendars"
   grep -rq "PARTSTAT=ACCEPTED" "$PDATA/calendars"
   grep -rq "Partner Sync Invite" "$PDATA/calendars"

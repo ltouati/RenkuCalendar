@@ -68,6 +68,10 @@ fn collect_up_next(ws: &CalendarWorkspace, now: CivilDateTime, catalog: &Catalog
         let Some(ev) = ws.event_by_uid(&occ.event_uid) else {
             continue;
         };
+        // Never surface explicitly declined events in "Up Next" or offer Join Meeting for them.
+        if ws.event_self_rsvp(ev) == Some(renku_calendar_core::model::AttendeeStatus::Declined) {
+            continue;
+        }
         let (ld, lt) = if ev.all_day {
             (occ.occurrence_date, CivilTime { hour: 0, minute: 0 })
         } else {
@@ -374,6 +378,25 @@ mod tests {
         .unwrap();
         ev1.meeting_url = Some("https://meet.google.com/abc-defg-hij".to_string());
         ws.events.push(ev1);
+
+        // Declined earlier meeting must be excluded from Up Next
+        let mut declined = CalendarEvent::new(
+            "cal-personal",
+            "Declined Earlier Call",
+            today,
+            CivilTime::new(14, 5).unwrap(),
+            today,
+            CivilTime::new(14, 25).unwrap(),
+        )
+        .unwrap();
+        declined.meeting_url = Some("https://meet.google.com/zzz-yyyy-xxx".to_string());
+        declined.attendees.push(renku_calendar_core::model::EventAttendee {
+            email: "me@local".to_string(),
+            name: "Me".to_string(),
+            status: renku_calendar_core::model::AttendeeStatus::Declined,
+            is_self: true,
+        });
+        ws.events.push(declined);
 
         store.save_workspace(&ws).unwrap();
 

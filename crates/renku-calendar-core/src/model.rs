@@ -209,6 +209,34 @@ impl AttendeeStatus {
     }
 }
 
+/// Validates and normalizes an attendee email address (rejects whitespace, control chars,
+/// angle brackets, separators, or malformed domains).
+pub fn validate_attendee_email(raw: &str) -> Option<String> {
+    let cleaned = sanitize_display_text(raw.trim(), false);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.len() > 254 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';' | '"' | '\''))
+    {
+        return None;
+    }
+    let (local, domain) = trimmed.split_once('@')?;
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventAttendee {
     pub email: String,
@@ -361,6 +389,22 @@ impl CalendarEvent {
     /// Returns the resolved validated `https://` meeting URL (from `meeting_url`, `location`, or `notes`).
     pub fn resolved_meeting_url(&self) -> Option<String> {
         extract_meeting_url(self.meeting_url.as_deref(), &self.location, &self.notes)
+    }
+
+    /// Returns the current user's RSVP status on this event (matching `is_self` or `self_email`).
+    pub fn self_rsvp_status(&self, self_email: Option<&str>) -> Option<AttendeeStatus> {
+        let email_lc = self_email
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty());
+        self.attendees
+            .iter()
+            .find(|a| {
+                a.is_self
+                    || email_lc
+                        .as_deref()
+                        .is_some_and(|e| a.email.eq_ignore_ascii_case(e))
+            })
+            .map(|a| a.status)
     }
 
     /// Returns this event's display `(start_date, start_time, end_date, end_time)` converted into
@@ -977,6 +1021,8 @@ impl CalendarWorkspace {
     }
 
     /// Updates the current user's RSVP status on an event's attendee list and returns the updated event.
+    /// For local calendars without an account email, creates/updates a local `"Me"` self entry so
+    /// Accept / Maybe / Decline always works cleanly across Local, Google, iCloud, and CalDAV.
     pub fn set_self_rsvp(
         &mut self,
         uid: &str,
@@ -1009,10 +1055,25 @@ impl CalendarWorkspace {
                 is_self: true,
             });
         } else {
-            return Err(EventEditError::NotFound);
+            ev.attendees.push(EventAttendee {
+                email: "me@local".to_string(),
+                name: "Me".to_string(),
+                status,
+                is_self: true,
+            });
         }
         ev.modified_unix = now_unix_secs();
         Ok(ev.clone())
+    }
+
+    /// Resolves the current user's RSVP status for an event using the event's owning account email.
+    pub fn event_self_rsvp(&self, ev: &CalendarEvent) -> Option<AttendeeStatus> {
+        let email = self
+            .calendar_by_id(&ev.calendar_id)
+            .and_then(|c| self.account_by_id(&c.account_id))
+            .map(|a| a.username.as_str())
+            .filter(|s| !s.trim().is_empty());
+        ev.self_rsvp_status(email)
     }
 
     /// Returns tasks with a `due_date` falling inside `[range_start, range_end]`.
@@ -1541,9 +1602,22 @@ impl CalendarWorkspace {
                 modified_unix: now_unix_secs(),
                 tzid: None,
                 exdates: Vec::new(),
-                attendees: Vec::new(),
+                attendees: vec![
+                    EventAttendee {
+                        email: "alex@renku.dev".to_string(),
+                        name: "Alex".to_string(),
+                        status: AttendeeStatus::Tentative,
+                        is_self: true,
+                    },
+                    EventAttendee {
+                        email: "sam@renku.dev".to_string(),
+                        name: "Sam".to_string(),
+                        status: AttendeeStatus::Accepted,
+                        is_self: false,
+                    },
+                ],
                 meeting_url: None,
-                organizer: None,
+                organizer: Some("sam@renku.dev".to_string()),
             },
             CalendarEvent {
                 uid: "demo-ev-demo".to_string(),
@@ -1564,9 +1638,16 @@ impl CalendarWorkspace {
                 modified_unix: now_unix_secs(),
                 tzid: None,
                 exdates: Vec::new(),
-                attendees: Vec::new(),
+                attendees: vec![
+                    EventAttendee {
+                        email: "alex@renku.dev".to_string(),
+                        name: "Alex".to_string(),
+                        status: AttendeeStatus::Declined,
+                        is_self: true,
+                    },
+                ],
                 meeting_url: None,
-                organizer: None,
+                organizer: Some("maya@renku.dev".to_string()),
             },
         ];
 
@@ -2092,13 +2173,55 @@ mod tests {
         assert!(detached.rrule.is_none());
         assert_ne!(detached.uid, "rec-1");
 
-        // RSVP update
+        // RSVP update with explicit email
         ws.set_self_rsvp(&detached.uid, Some("me@example.com"), AttendeeStatus::Accepted)
             .unwrap();
         assert_eq!(
             ws.event_by_uid(&detached.uid).unwrap().attendees[0].status,
             AttendeeStatus::Accepted
         );
+        assert_eq!(
+            ws.event_self_rsvp(ws.event_by_uid(&detached.uid).unwrap()),
+            Some(AttendeeStatus::Accepted)
+        );
+
+        // RSVP update on Local calendar without an account email creates & updates local self entry
+        let local_ev = CalendarEvent::new(
+            "cal-personal",
+            "Local Team Lunch",
+            start,
+            CivilTime::new(12, 0).unwrap(),
+            start,
+            CivilTime::new(13, 0).unwrap(),
+        )
+        .unwrap();
+        let local_uid = local_ev.uid.clone();
+        ws.events.push(local_ev);
+        ws.set_self_rsvp(&local_uid, None, AttendeeStatus::Tentative)
+            .unwrap();
+        assert_eq!(
+            ws.event_self_rsvp(ws.event_by_uid(&local_uid).unwrap()),
+            Some(AttendeeStatus::Tentative)
+        );
+        ws.set_self_rsvp(&local_uid, None, AttendeeStatus::Declined)
+            .unwrap();
+        assert_eq!(
+            ws.event_self_rsvp(ws.event_by_uid(&local_uid).unwrap()),
+            Some(AttendeeStatus::Declined)
+        );
+        assert_eq!(ws.event_by_uid(&local_uid).unwrap().attendees.len(), 1);
+
+        // Attendee email validation (lowercases and trims)
+        assert_eq!(
+            validate_attendee_email("  Alice.Smith+cal@Renku.Dev  ").as_deref(),
+            Some("alice.smith+cal@renku.dev")
+        );
+        assert!(validate_attendee_email("").is_none());
+        assert!(validate_attendee_email("not-an-email").is_none());
+        assert!(validate_attendee_email("@example.com").is_none());
+        assert!(validate_attendee_email("alice@localhost").is_none());
+        assert!(validate_attendee_email("alice@bad domain.com").is_none());
+        assert!(validate_attendee_email("alice@a..b.com").is_none());
 
         // Meeting URL validation: allow trusted HTTPS video links, reject unsafe schemes/hosts
         assert_eq!(

@@ -38,7 +38,8 @@ use renku_calendar_core::i18n::Catalog;
 use renku_calendar_core::ics::parse_ics;
 use renku_calendar_core::model::{
     AccountCredential, AccountProvider, AttendeeStatus, COLOR_BLUE, CalendarAccount, CalendarEvent,
-    CalendarWorkspace, EventEditError, PALETTE_COLORS, TaskItem, default_data_dir,
+    CalendarWorkspace, EventAttendee, EventEditError, PALETTE_COLORS, TaskItem, default_data_dir,
+    validate_attendee_email,
 };
 use renku_calendar_core::offline_queue::{
     OfflineOpKind, OfflineQueue, enqueue_offline_op, flush_offline_queue,
@@ -48,7 +49,7 @@ use renku_calendar_core::secret::{SecretString, random_uuid_v4};
 use renku_calendar_core::store::CalendarStore;
 use renku_calendar_core::sync::{
     ParsedUrl, apply_remote_outcome, merge_synced_workspace_preserving, sync_account_with_store,
-    sync_event_delete, sync_event_move, sync_event_upsert,
+    sync_event_delete, sync_event_move, sync_event_rsvp, sync_event_upsert,
 };
 use renku_calendar_core::tz::{
     COMMON_TIMEZONES, convert_tz, now_civil_local, system_tzid, today_local,
@@ -123,6 +124,7 @@ enum ActiveField {
     EvEnd,
     EvLocation,
     EvNotes,
+    EvAttendee,
     AccName,
     AccUrl,
     AccUser,
@@ -193,6 +195,153 @@ struct EventDraft {
     repeat: Option<Frequency>,
     alert_minutes: Option<u32>,
     tzid: Option<String>,
+    attendees: Vec<EventAttendee>,
+    attendee_input: String,
+}
+
+const RSVP_GREEN: u32 = 0x2EA056;
+const RSVP_AMBER: u32 = 0xD98A00;
+const RSVP_AMBER_BAR: u32 = 0xE6A117;
+const RSVP_RED: u32 = 0xDC4C46;
+
+struct RsvpGridStyle {
+    fill: u32,
+    bar_color: u32,
+    border_color: u32,
+    strong_border: bool,
+    title_color: u32,
+    strike: bool,
+    badge: Option<AttendeeStatus>,
+}
+
+fn rsvp_grid_style(
+    rsvp: Option<AttendeeStatus>,
+    cal_color: u32,
+    bg_canvas: u32,
+    fg: u32,
+    muted: u32,
+    dark: bool,
+    is_dragging: bool,
+) -> RsvpGridStyle {
+    match rsvp {
+        Some(AttendeeStatus::Tentative) => RsvpGridStyle {
+            fill: if is_dragging {
+                lerp_rgb(bg_canvas, RSVP_AMBER_BAR, if dark { 0.10 } else { 0.06 })
+            } else {
+                lerp_rgb(bg_canvas, RSVP_AMBER_BAR, if dark { 0.22 } else { 0.14 })
+            },
+            bar_color: if is_dragging {
+                lerp_rgb(RSVP_AMBER_BAR, bg_canvas, 0.55)
+            } else {
+                RSVP_AMBER_BAR
+            },
+            border_color: lerp_rgb(RSVP_AMBER_BAR, bg_canvas, if dark { 0.35 } else { 0.42 }),
+            strong_border: false,
+            title_color: if is_dragging { muted } else { fg },
+            strike: false,
+            badge: Some(AttendeeStatus::Tentative),
+        },
+        Some(AttendeeStatus::Declined) => RsvpGridStyle {
+            fill: bg_canvas,
+            bar_color: lerp_rgb(muted, bg_canvas, if dark { 0.35 } else { 0.45 }),
+            border_color: lerp_rgb(muted, bg_canvas, if dark { 0.45 } else { 0.55 }),
+            strong_border: false,
+            title_color: muted,
+            strike: true,
+            badge: Some(AttendeeStatus::Declined),
+        },
+        Some(AttendeeStatus::NeedsAction) => RsvpGridStyle {
+            fill: bg_canvas,
+            bar_color: if is_dragging {
+                lerp_rgb(cal_color, bg_canvas, 0.55)
+            } else {
+                cal_color
+            },
+            border_color: cal_color,
+            strong_border: true,
+            title_color: if is_dragging { muted } else { fg },
+            strike: false,
+            badge: Some(AttendeeStatus::NeedsAction),
+        },
+        None | Some(AttendeeStatus::Accepted) => RsvpGridStyle {
+            fill: if is_dragging {
+                lerp_rgb(bg_canvas, cal_color, if dark { 0.09 } else { 0.06 })
+            } else {
+                soft_tint_rgb(cal_color, bg_canvas, dark)
+            },
+            bar_color: if is_dragging {
+                lerp_rgb(cal_color, bg_canvas, 0.55)
+            } else {
+                cal_color
+            },
+            border_color: lerp_rgb(cal_color, bg_canvas, 0.55),
+            strong_border: false,
+            title_color: if is_dragging { muted } else { fg },
+            strike: false,
+            badge: None,
+        },
+    }
+}
+
+fn rsvp_grid_badge(
+    badge: Option<AttendeeStatus>,
+    cal_color: u32,
+    bg_canvas: u32,
+    dark: bool,
+    xs_sz: f32,
+    s: &impl Fn(f32) -> f32,
+) -> Option<gpui::Div> {
+    let status = badge?;
+    let sz = s(13.0);
+    match status {
+        AttendeeStatus::Tentative => Some(
+            div()
+                .w(px(sz))
+                .h(px(sz))
+                .flex_shrink_0()
+                .rounded(px(3.5))
+                .bg(rgb(RSVP_AMBER_BAR))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px((xs_sz * 0.84).round()))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xFFFFFF))
+                .child("?"),
+        ),
+        AttendeeStatus::Declined => Some(
+            div()
+                .w(px(sz))
+                .h(px(sz))
+                .flex_shrink_0()
+                .rounded(px(3.5))
+                .bg(rgb(soft_tint_rgb(RSVP_RED, bg_canvas, dark)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(cal_icon_image(CalIcon::Close, s(8.0) as u32, RSVP_RED))
+                        .w(px(s(8.0)))
+                        .h(px(s(8.0))),
+                ),
+        ),
+        AttendeeStatus::NeedsAction => Some(
+            div()
+                .w(px(sz))
+                .h(px(sz))
+                .flex_shrink_0()
+                .rounded(px(3.5))
+                .bg(rgb(soft_tint_rgb(cal_color, bg_canvas, dark)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px((xs_sz * 0.84).round()))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(cal_color))
+                .child("?"),
+        ),
+        AttendeeStatus::Accepted => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -906,6 +1055,8 @@ impl CalendarView {
             repeat: None,
             alert_minutes: Some(15),
             tzid: None,
+            attendees: Vec::new(),
+            attendee_input: String::new(),
         };
         self.picker_year = date.year;
         self.picker_month = date.month;
@@ -1069,6 +1220,8 @@ impl CalendarView {
             },
             alert_minutes: ev.alert_minutes,
             tzid: ev.tzid,
+            attendees: ev.attendees,
+            attendee_input: String::new(),
         };
         self.modal = ActiveModal::EditEvent {
             editing_uid: Some(ev.uid),
@@ -1078,6 +1231,92 @@ impl CalendarView {
         self.context_menu = None;
         self.cal_context_menu = None;
         cx.notify();
+    }
+
+    fn open_edit_attendees_modal(&mut self, cx: &mut Context<Self>) {
+        self.open_edit_event_modal(cx);
+        if matches!(self.modal, ActiveModal::EditEvent { .. }) {
+            self.active_field = ActiveField::EvAttendee;
+            cx.notify();
+        }
+    }
+
+    fn add_draft_attendees_from_input(&mut self, cx: &mut Context<Self>) -> bool {
+        let raw = self.event_draft.attendee_input.trim().to_string();
+        if raw.is_empty() {
+            return true;
+        }
+        let tokens: Vec<&str> = raw
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            self.event_draft.attendee_input.clear();
+            cx.notify();
+            return true;
+        }
+        let self_email = self
+            .workspace
+            .calendar_by_id(&self.event_draft.calendar_id)
+            .and_then(|c| self.workspace.account_by_id(&c.account_id))
+            .map(|a| a.username.clone())
+            .filter(|s| !s.is_empty());
+
+        let mut valid_emails = Vec::new();
+        for tok in &tokens {
+            let Some(clean) = validate_attendee_email(tok) else {
+                let msg = self.tr("Enter a valid email address.").to_string();
+                self.show_toast(msg);
+                cx.notify();
+                return false;
+            };
+            valid_emails.push(clean);
+        }
+
+        let mut added_any = false;
+        let mut saw_dup = false;
+        for email in valid_emails {
+            if self
+                .event_draft
+                .attendees
+                .iter()
+                .any(|a| a.email.eq_ignore_ascii_case(&email))
+            {
+                saw_dup = true;
+                continue;
+            }
+            if self.event_draft.attendees.len() >= 128 {
+                break;
+            }
+            let is_self = self_email
+                .as_deref()
+                .is_some_and(|me| email.eq_ignore_ascii_case(me));
+            self.event_draft.attendees.push(EventAttendee {
+                email,
+                name: String::new(),
+                status: if is_self {
+                    AttendeeStatus::Accepted
+                } else {
+                    AttendeeStatus::NeedsAction
+                },
+                is_self,
+            });
+            added_any = true;
+        }
+        self.event_draft.attendee_input.clear();
+        if !added_any && saw_dup {
+            let msg = self.tr("Participant already added.").to_string();
+            self.show_toast(msg);
+        }
+        cx.notify();
+        true
+    }
+
+    fn remove_draft_attendee(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.event_draft.attendees.len() {
+            self.event_draft.attendees.remove(idx);
+            cx.notify();
+        }
     }
 
     fn request_delete_selected(&mut self, cx: &mut Context<Self>) {
@@ -1517,6 +1756,62 @@ impl CalendarView {
         .detach();
     }
 
+    fn spawn_remote_event_rsvp(&mut self, updated: CalendarEvent, cx: &mut Context<Self>) {
+        self.modified_uids_since_sync.insert(updated.uid.clone());
+        if self.demo_mode || !self.calendar_is_remote(&updated.calendar_id) {
+            return;
+        }
+        let root = self.store.root().to_path_buf();
+        let ws_clone = self.workspace.clone();
+        let uid = updated.uid.clone();
+        let acc_id = self
+            .workspace
+            .calendar_by_id(&updated.calendar_id)
+            .map(|c| c.account_id.clone())
+            .unwrap_or_default();
+        let upd_for_q = updated.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let st = CalendarStore::new(root);
+                    sync_event_rsvp(&ws_clone, &st, &updated)
+                })
+                .await;
+
+            let _ = this.update(cx, |v, cx| {
+                match res {
+                    Ok(Some(outcome)) => {
+                        apply_remote_outcome(&mut v.workspace, &uid, &outcome);
+                        v.undo_stack.update_remote_metadata(
+                            &uid,
+                            &outcome.remote_href,
+                            &outcome.etag,
+                        );
+                        v.persist_if_writable();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if let Ok(cnt) = enqueue_offline_op(
+                            v.store.root(),
+                            acc_id,
+                            OfflineOpKind::RsvpEvent {
+                                event: Box::new(upd_for_q),
+                            },
+                            Some(err),
+                        ) {
+                            v.pending_offline_ops = cnt;
+                        }
+                        let msg = v.tr("Saved locally — will sync when online.").to_string();
+                        v.show_toast(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn spawn_remote_event_delete(&mut self, deleted: CalendarEvent, cx: &mut Context<Self>) {
         self.modified_uids_since_sync.insert(deleted.uid.clone());
         if self.demo_mode || !self.calendar_is_remote(&deleted.calendar_id) {
@@ -1622,9 +1917,15 @@ impl CalendarView {
             cx.notify();
             return;
         }
+        if !self.event_draft.attendee_input.trim().is_empty()
+            && !self.add_draft_attendees_from_input(cx)
+        {
+            return;
+        }
         let clean_title = sanitize_display_text(&title, false);
         let clean_loc = sanitize_display_text(self.event_draft.location.trim(), false);
         let clean_notes = sanitize_display_text(&self.event_draft.notes, true);
+        let draft_attendees = self.event_draft.attendees.clone();
         let rrule = self.event_draft.repeat.map(|f| match f {
             Frequency::Daily => RecurrenceRule::daily(),
             Frequency::Weekly => RecurrenceRule::weekly_on(date.weekday_mon0()),
@@ -1656,6 +1957,7 @@ impl CalendarView {
                 detached.notes = clean_notes;
                 detached.alert_minutes = self.event_draft.alert_minutes;
                 detached.tzid = draft_tz;
+                detached.attendees = draft_attendees;
                 if let Ok((parent_after, override_ev)) =
                     self.workspace
                         .detach_occurrence_override(&uid, occ_date, detached)
@@ -1696,6 +1998,7 @@ impl CalendarView {
                 ev.rrule = preserved_rrule;
                 ev.alert_minutes = self.event_draft.alert_minutes;
                 ev.tzid = draft_tz;
+                ev.attendees = draft_attendees;
                 ev.modified_unix = now_unix_secs();
                 let after = ev.clone();
                 if let Some(before) = prev_ev.clone() {
@@ -1720,6 +2023,7 @@ impl CalendarView {
             ev.rrule = rrule;
             ev.alert_minutes = self.event_draft.alert_minutes;
             ev.tzid = draft_tz;
+            ev.attendees = draft_attendees;
             let uid = ev.uid.clone();
             self.undo_stack.push(HistoryEntry::create(ev.clone()));
             remote_sync_pairs.push((None, ev.clone()));
@@ -2522,9 +2826,9 @@ impl CalendarView {
         {
             Ok(updated) => {
                 self.undo_stack
-                    .push(HistoryEntry::update(ev.clone(), updated.clone()));
+                    .push(HistoryEntry::update(ev, updated.clone()));
                 self.persist_if_writable();
-                self.spawn_remote_event_sync(Some(ev), updated, cx);
+                self.spawn_remote_event_rsvp(updated, cx);
                 let label = self.tr(status.label_key()).to_string();
                 let msg = self.tr_fmt("RSVP: {status}", &[("{status}", &label)]);
                 self.show_toast(msg);
@@ -3268,6 +3572,19 @@ impl CalendarView {
                         self.persist_if_writable();
                         self.rebuild_menus();
                         cx.notify();
+                    } else if let Some(rest) = other.strip_prefix("add-attendee ") {
+                        self.event_draft.attendee_input = rest.trim().to_string();
+                        self.add_draft_attendees_from_input(cx);
+                    } else if let Some(rest) = other.strip_prefix("remove-attendee ") {
+                        let target = rest.trim();
+                        if let Some(idx) = self
+                            .event_draft
+                            .attendees
+                            .iter()
+                            .position(|a| a.email.eq_ignore_ascii_case(target))
+                        {
+                            self.remove_draft_attendee(idx, cx);
+                        }
                     } else if let Some(rest) = other.strip_prefix("scroll-grid ")
                         && let Ok(h) = rest.trim().parse::<u16>()
                     {
@@ -3306,14 +3623,23 @@ impl CalendarView {
                 let sel_info = self
                     .selected_event()
                     .map(|e| {
+                        let rsvp_str = match self.workspace.event_self_rsvp(e) {
+                            Some(AttendeeStatus::Accepted) => "accepted",
+                            Some(AttendeeStatus::Tentative) => "maybe",
+                            Some(AttendeeStatus::Declined) => "declined",
+                            Some(AttendeeStatus::NeedsAction) => "pending",
+                            None => "none",
+                        };
                         format!(
-                            "{} {}..{} end_date={} tz={} exdates={}",
+                            "{} {}..{} end_date={} tz={} exdates={} attendees={} rsvp={}",
                             e.start_date,
                             e.start_time,
                             e.end_time,
                             e.end_date,
                             e.tzid.as_deref().unwrap_or("local"),
-                            e.exdates.len()
+                            e.exdates.len(),
+                            e.attendees.len(),
+                            rsvp_str
                         )
                     })
                     .unwrap_or_else(|| "none".to_string());
@@ -3377,6 +3703,7 @@ impl CalendarView {
                         ActiveField::EvEndDate,
                         ActiveField::EvLocation,
                         ActiveField::EvNotes,
+                        ActiveField::EvAttendee,
                     ]
                 } else {
                     &[
@@ -3387,6 +3714,7 @@ impl CalendarView {
                         ActiveField::EvEnd,
                         ActiveField::EvLocation,
                         ActiveField::EvNotes,
+                        ActiveField::EvAttendee,
                     ]
                 };
                 let cur = fields.iter().position(|&f| f == self.active_field).unwrap_or(0);
@@ -3426,7 +3754,15 @@ impl CalendarView {
                 cx.notify();
             }
             "enter" | "return" => match self.modal.clone() {
-                ActiveModal::EditEvent { .. } => self.commit_event_draft(cx),
+                ActiveModal::EditEvent { .. } => {
+                    if self.active_field == ActiveField::EvAttendee
+                        && !self.event_draft.attendee_input.trim().is_empty()
+                    {
+                        self.add_draft_attendees_from_input(cx);
+                    } else {
+                        self.commit_event_draft(cx);
+                    }
+                }
                 ActiveModal::RecurringEditChoice {
                     uid,
                     occurrence_date,
@@ -3560,6 +3896,7 @@ impl CalendarView {
             ActiveField::EvEnd => self.event_draft.end_str.clear(),
             ActiveField::EvLocation => self.event_draft.location.clear(),
             ActiveField::EvNotes => self.event_draft.notes.clear(),
+            ActiveField::EvAttendee => self.event_draft.attendee_input.clear(),
             ActiveField::AccName => self.account_draft.display_name.clear(),
             ActiveField::AccUrl => self.account_draft.server_url.clear(),
             ActiveField::AccUser => self.account_draft.username.clear(),
@@ -3588,6 +3925,7 @@ impl CalendarView {
             ActiveField::EvEnd => self.event_draft.end_str.push_str(&clean),
             ActiveField::EvLocation => self.event_draft.location.push_str(&clean),
             ActiveField::EvNotes => self.event_draft.notes.push_str(&clean),
+            ActiveField::EvAttendee => self.event_draft.attendee_input.push_str(&clean),
             ActiveField::AccName => self.account_draft.display_name.push_str(&clean),
             ActiveField::AccUrl => self.account_draft.server_url.push_str(&clean),
             ActiveField::AccUser => self.account_draft.username.push_str(&clean),
@@ -3623,6 +3961,9 @@ impl CalendarView {
             }
             ActiveField::EvNotes => {
                 self.event_draft.notes.pop();
+            }
+            ActiveField::EvAttendee => {
+                self.event_draft.attendee_input.pop();
             }
             ActiveField::AccName => {
                 self.account_draft.display_name.pop();
@@ -4966,16 +5307,12 @@ impl CalendarView {
         let is_dragging = self
             .active_drag()
             .is_some_and(|d| d.event_uid == ev.uid && d.origin_date == occ_date);
-        let fill = if is_dragging {
-            lerp_rgb(bg_canvas, color, if dark { 0.09 } else { 0.06 })
-        } else {
-            soft_tint_rgb(color, bg_canvas, dark)
-        };
+        let rsvp = self.workspace.event_self_rsvp(ev);
+        let rstyle = rsvp_grid_style(rsvp, color, bg_canvas, fg, muted, dark, is_dragging);
         let selected = self.selected_event_uid.as_deref() == Some(ev.uid.as_str());
         let uid_l = ev.uid.clone();
         let uid_r = ev.uid.clone();
         let uid_resize = ev.uid.clone();
-        let title_col = if is_dragging { muted } else { fg };
 
         let sub_line = if !ev.location.is_empty() && dur_m >= 90 {
             ev.location.clone()
@@ -4996,12 +5333,20 @@ impl CalendarView {
             card = card.left(px(2.0)).right(px(2.0));
         }
 
+        let badge = rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, s);
+
         card.rounded(px(5.0))
-            .bg(rgb(fill))
+            .bg(rgb(rstyle.fill))
             .when_else(
                 selected && !is_dragging,
                 |el| el.border_2().border_color(rgb(accent)),
-                |el| el.border_1().border_color(rgb(lerp_rgb(color, bg_canvas, 0.55))),
+                |el| {
+                    if rstyle.strong_border {
+                        el.border_2().border_color(rgb(rstyle.border_color))
+                    } else {
+                        el.border_1().border_color(rgb(rstyle.border_color))
+                    }
+                },
             )
             .overflow_hidden()
             .flex()
@@ -5044,11 +5389,7 @@ impl CalendarView {
                     this.open_context_menu_for_event(uid_r.clone(), x, y, cx);
                 }),
             )
-            .child(div().w(px(3.0)).h_full().bg(rgb(if is_dragging {
-                lerp_rgb(color, bg_canvas, 0.55)
-            } else {
-                color
-            })))
+            .child(div().w(px(3.0)).h_full().bg(rgb(rstyle.bar_color)))
             .child(
                 div()
                     .flex_1()
@@ -5060,11 +5401,27 @@ impl CalendarView {
                     .overflow_hidden()
                     .child(
                         div()
-                            .text_size(px(xs_sz))
-                            .line_height(px((xs_sz * 1.15).round()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(title_col))
-                            .child(ev.title.clone()),
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .overflow_hidden()
+                            .when_some(badge, |el, b| el.child(b))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .text_size(px(xs_sz))
+                                    .line_height(px((xs_sz * 1.15).round()))
+                                    .font_weight(if rstyle.strike {
+                                        FontWeight::NORMAL
+                                    } else {
+                                        FontWeight::SEMIBOLD
+                                    })
+                                    .text_color(rgb(rstyle.title_color))
+                                    .when(rstyle.strike, Styled::line_through)
+                                    .child(ev.title.clone()),
+                            ),
                     )
                     .when(h_px >= s(34.0), |el| {
                         el.child(
@@ -5356,26 +5713,34 @@ impl CalendarView {
                     .map_or(accent, |c| c.color_rgb);
                 let read_only = self.workspace.is_event_read_only(&ev.uid);
                 let is_dragging_this = active_drag.is_some_and(|dr| dr.event_uid == ev.uid);
-                let fill = if is_dragging_this {
-                    lerp_rgb(bg_canvas, color, if dark { 0.09 } else { 0.06 })
-                } else {
-                    soft_tint_rgb(color, bg_canvas, dark)
-                };
+                let rstyle = rsvp_grid_style(
+                    self.workspace.event_self_rsvp(ev),
+                    color,
+                    bg_canvas,
+                    fg,
+                    muted,
+                    dark,
+                    is_dragging_this,
+                );
                 let uid = ev.uid.clone();
                 let uid_r = ev.uid.clone();
                 let occ_date = occ.occurrence_date;
                 let grab_col_offset = (d.days_since_epoch() - occ.occurrence_date.days_since_epoch()).max(0);
                 let is_start = d == occ.occurrence_date || i == 0;
+                let badge = if is_start {
+                    rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, &s)
+                } else {
+                    None
+                };
                 cell = cell.child(
                     div()
                         .id(("allday", (i as usize) * 100))
                         .w_full()
                         .h(px(s(19.0)))
-                        .px(px(s(5.0)))
                         .rounded(px(4.0))
-                        .bg(rgb(fill))
-                        .border_l_2()
-                        .border_color(rgb(color))
+                        .bg(rgb(rstyle.fill))
+                        .border_1()
+                        .border_color(rgb(rstyle.border_color))
                         .flex()
                         .items_center()
                         .overflow_hidden()
@@ -5411,16 +5776,37 @@ impl CalendarView {
                                 this.open_context_menu_for_event(uid_r.clone(), mx, my, cx);
                             }),
                         )
+                        .child(div().w(px(3.0)).h_full().flex_shrink_0().bg(rgb(rstyle.bar_color)))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .px(px(s(4.0)))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
                                 .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(xs_sz))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(if is_dragging_this { muted } else { fg }))
-                                .child(if is_start { ev.title.clone() } else { String::new() }),
+                                .when_some(badge, |el, b| el.child(b))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px(xs_sz))
+                                        .font_weight(if rstyle.strike {
+                                            FontWeight::NORMAL
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(rgb(rstyle.title_color))
+                                        .when(rstyle.strike, Styled::line_through)
+                                        .child(if is_start {
+                                            ev.title.clone()
+                                        } else {
+                                            String::new()
+                                        }),
+                                ),
                         ),
                 );
             }
@@ -5796,7 +6182,16 @@ impl CalendarView {
                 .calendar_by_id(&ev.calendar_id)
                 .map_or(accent, |c| c.color_rgb);
             let read_only = self.workspace.is_event_read_only(&ev.uid);
-            let fill = soft_tint_rgb(color, bg_canvas, dark);
+            let rstyle = rsvp_grid_style(
+                self.workspace.event_self_rsvp(ev),
+                color,
+                bg_canvas,
+                fg,
+                muted,
+                dark,
+                false,
+            );
+            let badge = rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, &s);
             let uid = ev.uid.clone();
             let uid_r = ev.uid.clone();
             let occ_date = occ.occurrence_date;
@@ -5804,11 +6199,11 @@ impl CalendarView {
                 div()
                     .id(("day-allday", idx))
                     .h(px(s(19.0)))
-                    .px(px(s(6.0)))
                     .rounded(px(4.0))
-                    .bg(rgb(fill))
-                    .border_l_2()
-                    .border_color(rgb(color))
+                    .bg(rgb(rstyle.fill))
+                    .border_1()
+                    .border_color(rgb(rstyle.border_color))
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .cursor(if read_only {
@@ -5843,12 +6238,26 @@ impl CalendarView {
                             this.open_context_menu_for_event(uid_r.clone(), mx, my, cx);
                         }),
                     )
+                    .child(div().w(px(3.0)).h_full().flex_shrink_0().bg(rgb(rstyle.bar_color)))
                     .child(
                         div()
-                            .text_size(px(xs_sz))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(fg))
-                            .child(ev.title.clone()),
+                            .px(px(s(5.0)))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when_some(badge, |el, b| el.child(b))
+                            .child(
+                                div()
+                                    .text_size(px(xs_sz))
+                                    .font_weight(if rstyle.strike {
+                                        FontWeight::NORMAL
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(rgb(rstyle.title_color))
+                                    .when(rstyle.strike, Styled::line_through)
+                                    .child(ev.title.clone()),
+                            ),
                     ),
             );
         }
@@ -6235,24 +6644,27 @@ impl CalendarView {
                         let read_only = self.workspace.is_event_read_only(&ev.uid);
                         let is_dragging_this = active_drag
                             .is_some_and(|dr| dr.event_uid == ev.uid && dr.origin_date == d);
-                        let fill = if is_dragging_this {
-                            lerp_rgb(bg_canvas, color, if dark { 0.09 } else { 0.06 })
-                        } else {
-                            soft_tint_rgb(color, bg_canvas, dark)
-                        };
+                        let rstyle = rsvp_grid_style(
+                            self.workspace.event_self_rsvp(ev),
+                            color,
+                            bg_canvas,
+                            fg,
+                            muted,
+                            dark,
+                            is_dragging_this,
+                        );
+                        let badge = rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, &s);
                         let uid = ev.uid.clone();
                         let uid_r = ev.uid.clone();
                         cell = cell.child(
                             div()
                                 .id(("mo-ev", (r * 7 + c) * 10 + ei))
-                                .px(px(4.0))
-                                .py(px(1.0))
                                 .rounded(px(3.0))
-                                .bg(rgb(fill))
-                                .border_l_2()
-                                .border_color(rgb(color))
-                                .text_size(px((small_sz * 0.88).round()))
-                                .text_color(rgb(if is_dragging_this { muted } else { fg }))
+                                .bg(rgb(rstyle.fill))
+                                .border_1()
+                                .border_color(rgb(rstyle.border_color))
+                                .flex()
+                                .items_center()
                                 .overflow_hidden()
                                 .cursor(if read_only {
                                     CursorStyle::PointingHand
@@ -6287,7 +6699,36 @@ impl CalendarView {
                                         this.open_context_menu_for_event(uid_r.clone(), mx, my, cx);
                                     }),
                                 )
-                                .child(ev.title.clone()),
+                                .child(
+                                    div()
+                                        .w(px(2.5))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .bg(rgb(rstyle.bar_color)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .px(px(3.5))
+                                        .py(px(1.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .overflow_hidden()
+                                        .when_some(badge, |el, b| el.child(b))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px((small_sz * 0.88).round()))
+                                                .text_color(rgb(rstyle.title_color))
+                                                .when(rstyle.strike, Styled::line_through)
+                                                .child(ev.title.clone()),
+                                        ),
+                                ),
                         );
                     }
                 }
@@ -6530,10 +6971,6 @@ impl CalendarView {
             |c| c.name.clone(),
         );
         let cal_color = cal.map_or(accent, |c| c.color_rgb);
-        let acc_email = cal
-            .and_then(|c| self.workspace.account_by_id(&c.account_id))
-            .map(|a| a.username.clone())
-            .unwrap_or_default();
         let acc_name = cal
             .and_then(|c| self.workspace.account_by_id(&c.account_id))
             .map_or_else(
@@ -6609,6 +7046,57 @@ impl CalendarView {
         };
 
         let is_read_only = self.workspace.is_event_read_only(&ev.uid);
+        let self_status = self.workspace.event_self_rsvp(ev);
+        let rsvp_pill = self_status.map(|st| {
+            let (pill_fg, pill_bg) = match st {
+                AttendeeStatus::Accepted => (RSVP_GREEN, soft_tint_rgb(RSVP_GREEN, bg_card, dark)),
+                AttendeeStatus::Tentative => {
+                    (RSVP_AMBER, soft_tint_rgb(RSVP_AMBER_BAR, bg_card, dark))
+                }
+                AttendeeStatus::Declined => (danger, soft_tint_rgb(danger, bg_card, dark)),
+                AttendeeStatus::NeedsAction => (muted, lerp_rgb(bg_card, border, 0.45)),
+            };
+            let mut pill = div()
+                .px(px(s(7.0)))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(rgb(pill_bg))
+                .flex()
+                .items_center()
+                .gap(px(4.0));
+            match st {
+                AttendeeStatus::Accepted => {
+                    pill = pill.child(
+                        img(cal_icon_image(CalIcon::Check, s(9.0) as u32, pill_fg))
+                            .w(px(s(9.0)))
+                            .h(px(s(9.0))),
+                    );
+                }
+                AttendeeStatus::Declined => {
+                    pill = pill.child(
+                        img(cal_icon_image(CalIcon::Close, s(9.0) as u32, pill_fg))
+                            .w(px(s(9.0)))
+                            .h(px(s(9.0))),
+                    );
+                }
+                AttendeeStatus::Tentative | AttendeeStatus::NeedsAction => {
+                    pill = pill.child(
+                        div()
+                            .text_size(px(xs_sz))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(pill_fg))
+                            .child("?"),
+                    );
+                }
+            }
+            pill.child(
+                div()
+                    .text_size(px(xs_sz))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(pill_fg))
+                    .child(self.tr(st.label_key()).to_string()),
+            )
+        });
         let mut details = div()
             .id("cal-insp-details")
             .flex_1()
@@ -6627,21 +7115,35 @@ impl CalendarView {
                         div()
                             .text_size(px((font_sz * 1.18).round()))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(fg))
+                            .text_color(rgb(if self_status == Some(AttendeeStatus::Declined) {
+                                muted
+                            } else {
+                                fg
+                            }))
+                            .when(
+                                self_status == Some(AttendeeStatus::Declined),
+                                Styled::line_through,
+                            )
                             .child(ev.title.clone()),
                     )
                     .child(
-                        div().flex().child(
-                            div()
-                                .px(px(s(8.0)))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(rgb(badge_bg))
-                                .text_size(px(xs_sz))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(cal_color))
-                                .child(cal_name),
-                        ),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(s(5.0)))
+                            .child(
+                                div()
+                                    .px(px(s(8.0)))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(badge_bg))
+                                    .text_size(px(xs_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(cal_color))
+                                    .child(cal_name),
+                            )
+                            .when_some(rsvp_pill, |el, p| el.child(p)),
                     ),
             )
             .child(
@@ -6681,7 +7183,9 @@ impl CalendarView {
                     .child(meta_row(self.tr("Account").to_string(), acc_name, true)),
             );
 
-        if let Some(meeting_url) = ev.resolved_meeting_url() {
+        if self_status != Some(AttendeeStatus::Declined)
+            && let Some(meeting_url) = ev.resolved_meeting_url()
+        {
             let m_url = meeting_url.clone();
             details = details.child(
                 div()
@@ -6689,7 +7193,7 @@ impl CalendarView {
                     .h(px(s(30.0)))
                     .px(px(s(12.0)))
                     .rounded(px(6.0))
-                    .bg(rgb(0x2EA056))
+                    .bg(rgb(RSVP_GREEN))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -6720,31 +7224,48 @@ impl CalendarView {
                 .gap(px(s(6.0)))
                 .child(
                     div()
-                        .text_size(px(xs_sz))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(fg))
-                        .child(self.tr("Attendees").to_string()),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(xs_sz))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(fg))
+                                .child(self.tr("Participants").to_string()),
+                        )
+                        .when(!is_read_only, |el| {
+                            el.child(
+                                div()
+                                    .id("cal-insp-edit-attendees")
+                                    .text_size(px((xs_sz * 0.90).round()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(accent))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.open_edit_attendees_modal(cx);
+                                        }),
+                                    )
+                                    .child(self.tr("Edit…").to_string()),
+                            )
+                        }),
                 );
-            let self_status = ev
-                .attendees
-                .iter()
-                .find(|a| {
-                    a.is_self
-                        || (!acc_email.is_empty() && a.email.eq_ignore_ascii_case(&acc_email))
-                })
-                .map(|a| a.status);
             for att in ev.attendees.iter().take(6) {
-                let dot_color = match att.status {
-                    AttendeeStatus::Accepted => 0x2EA056,
-                    AttendeeStatus::Tentative => 0xE6A117,
-                    AttendeeStatus::Declined => danger,
-                    AttendeeStatus::NeedsAction => muted,
+                let (dot_color, status_col) = match att.status {
+                    AttendeeStatus::Accepted => (RSVP_GREEN, RSVP_GREEN),
+                    AttendeeStatus::Tentative => (RSVP_AMBER_BAR, RSVP_AMBER),
+                    AttendeeStatus::Declined => (danger, danger),
+                    AttendeeStatus::NeedsAction => (muted, muted),
                 };
                 let label = if !att.name.is_empty() {
                     att.name.clone()
                 } else {
                     att.email.clone()
                 };
+                let is_declined = att.status == AttendeeStatus::Declined;
                 att_box = att_box.child(
                     div()
                         .flex()
@@ -6764,14 +7285,20 @@ impl CalendarView {
                                 .min_w(px(0.0))
                                 .overflow_hidden()
                                 .text_size(px(xs_sz))
-                                .text_color(rgb(fg))
+                                .text_color(rgb(if is_declined { muted } else { fg }))
+                                .when(is_declined, Styled::line_through)
                                 .child(label),
                         )
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px((xs_sz * 0.88).round()))
-                                .text_color(rgb(muted))
+                                .text_size(px((xs_sz * 0.86).round()))
+                                .font_weight(if att.status == AttendeeStatus::NeedsAction {
+                                    FontWeight::NORMAL
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(rgb(status_col))
                                 .child(self.tr(att.status.label_key()).to_string()),
                         ),
                 );
@@ -6789,48 +7316,87 @@ impl CalendarView {
             }
             if !is_read_only {
                 let rsvp_btns = [
-                    ("cal-rsvp-yes", AttendeeStatus::Accepted, "Accept"),
-                    ("cal-rsvp-maybe", AttendeeStatus::Tentative, "Maybe"),
-                    ("cal-rsvp-no", AttendeeStatus::Declined, "Decline"),
+                    ("cal-rsvp-yes", AttendeeStatus::Accepted, "Accept", RSVP_GREEN),
+                    ("cal-rsvp-maybe", AttendeeStatus::Tentative, "Maybe", RSVP_AMBER),
+                    ("cal-rsvp-no", AttendeeStatus::Declined, "Decline", RSVP_RED),
                 ];
-                let mut rsvp_row = div().pt(px(4.0)).flex().gap(px(4.0));
-                for (bid, st, k) in rsvp_btns {
+                let mut rsvp_row = div().flex().gap(px(4.0));
+                for (bid, st, k, tone) in rsvp_btns {
                     let active = self_status == Some(st);
-                    rsvp_row = rsvp_row.child(
-                        div()
-                            .id(bid)
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h(px(s(24.0)))
-                            .px(px(s(4.0)))
-                            .rounded(px(4.0))
-                            .bg(rgb(if active { accent } else { bg_card }))
-                            .border_1()
-                            .border_color(rgb(if active { accent } else { border }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px((xs_sz * 0.90).round()))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(rgb(if active { 0xFFFFFF } else { fg }))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.set_selected_rsvp(st, cx);
-                                }),
-                            )
-                            .child(self.tr(k).to_string()),
-                    );
+                    let icon_col = if active { 0xFFFFFF } else { tone };
+                    let mut btn = div()
+                        .id(bid)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(s(24.0)))
+                        .px(px(s(3.0)))
+                        .rounded(px(4.0))
+                        .bg(rgb(if active { tone } else { bg_card }))
+                        .border_1()
+                        .border_color(rgb(if active { tone } else { border }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.5))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px((xs_sz * 0.84).round()))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(if active { 0xFFFFFF } else { fg }))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                this.set_selected_rsvp(st, cx);
+                            }),
+                        );
+                    match st {
+                        AttendeeStatus::Accepted => {
+                            btn = btn.child(
+                                img(cal_icon_image(CalIcon::Check, s(9.0) as u32, icon_col))
+                                    .w(px(s(9.0)))
+                                    .h(px(s(9.0)))
+                                    .flex_shrink_0(),
+                            );
+                        }
+                        AttendeeStatus::Tentative => {
+                            btn = btn.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px((xs_sz * 0.86).round()))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(icon_col))
+                                    .child("?"),
+                            );
+                        }
+                        AttendeeStatus::Declined => {
+                            btn = btn.child(
+                                img(cal_icon_image(CalIcon::Close, s(8.0) as u32, icon_col))
+                                    .w(px(s(8.0)))
+                                    .h(px(s(8.0)))
+                                    .flex_shrink_0(),
+                            );
+                        }
+                        AttendeeStatus::NeedsAction => {}
+                    }
+                    rsvp_row = rsvp_row.child(btn.child(self.tr(k).to_string()));
                 }
-                att_box = att_box.child(rsvp_row);
+                att_box = att_box
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .border_t_1()
+                            .border_color(rgb(hairline))
+                            .text_size(px((xs_sz * 0.86).round()))
+                            .text_color(rgb(muted))
+                            .child(self.tr("Your response").to_string()),
+                    )
+                    .child(rsvp_row);
             }
             details = details.child(att_box);
         }
@@ -8113,7 +8679,180 @@ impl CalendarView {
                         self.event_draft.notes.clone(),
                         ActiveField::EvNotes,
                         cx,
-                    ));
+                    ))
+                    .child({
+                        let att_focused = self.active_field == ActiveField::EvAttendee;
+                        let mut chips_wrap = div().flex().flex_wrap().gap(px(4.0));
+                        for (idx, att) in self.event_draft.attendees.iter().enumerate() {
+                            let dot_color = match att.status {
+                                AttendeeStatus::Accepted => RSVP_GREEN,
+                                AttendeeStatus::Tentative => RSVP_AMBER_BAR,
+                                AttendeeStatus::Declined => danger,
+                                AttendeeStatus::NeedsAction => muted,
+                            };
+                            let chip_lbl = if att.email.eq_ignore_ascii_case("me@local")
+                                && !att.name.is_empty()
+                            {
+                                att.name.clone()
+                            } else {
+                                att.email.clone()
+                            };
+                            chips_wrap = chips_wrap.child(
+                                div()
+                                    .h(px(s(22.0)))
+                                    .px(px(s(7.0)))
+                                    .rounded(px(11.0))
+                                    .bg(rgb(bg_inset))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(3.0))
+                                            .bg(rgb(dot_color)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px((xs_sz * 0.94).round()))
+                                            .text_color(rgb(
+                                                if att.status == AttendeeStatus::Declined {
+                                                    muted
+                                                } else {
+                                                    fg
+                                                },
+                                            ))
+                                            .when(
+                                                att.status == AttendeeStatus::Declined,
+                                                Styled::line_through,
+                                            )
+                                            .child(chip_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("ev-att-rm", idx))
+                                            .w(px(s(14.0)))
+                                            .h(px(s(14.0)))
+                                            .flex_shrink_0()
+                                            .rounded(px(7.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _ev, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.remove_draft_attendee(idx, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                img(cal_icon_image(
+                                                    CalIcon::Close,
+                                                    s(8.0) as u32,
+                                                    muted,
+                                                ))
+                                                .w(px(s(8.0)))
+                                                .h(px(s(8.0))),
+                                            ),
+                                    ),
+                            );
+                        }
+                        let att_display = if att_focused {
+                            format!("{}|", self.event_draft.attendee_input)
+                        } else if self.event_draft.attendee_input.is_empty() {
+                            self.tr("Add participant email…").to_string()
+                        } else {
+                            self.event_draft.attendee_input.clone()
+                        };
+                        let att_is_placeholder =
+                            !att_focused && self.event_draft.attendee_input.is_empty();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(xs_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(muted))
+                                    .child(self.tr("Participants").to_string()),
+                            )
+                            .when(!self.event_draft.attendees.is_empty(), |el| {
+                                el.child(chips_wrap)
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(s(6.0)))
+                                    .child(
+                                        div()
+                                            .id("ev-in-attendee")
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .h(px(s(28.0)))
+                                            .px(px(s(8.0)))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(bg_card))
+                                            .border_1()
+                                            .border_color(rgb(if att_focused {
+                                                accent
+                                            } else {
+                                                border
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(small_sz))
+                                            .text_color(rgb(if att_is_placeholder {
+                                                muted
+                                            } else {
+                                                fg
+                                            }))
+                                            .cursor_text()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _ev, _w, cx| {
+                                                    this.active_field = ActiveField::EvAttendee;
+                                                    this.event_picker = EventPicker::None;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(att_display),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ev-att-add")
+                                            .h(px(s(28.0)))
+                                            .px(px(s(10.0)))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(bg_inset))
+                                            .border_1()
+                                            .border_color(rgb(border))
+                                            .flex()
+                                            .items_center()
+                                            .whitespace_nowrap()
+                                            .text_size(px(small_sz))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(fg))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _ev, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.add_draft_attendees_from_input(cx);
+                                                }),
+                                            )
+                                            .child(self.tr("Add").to_string()),
+                                    ),
+                            )
+                    });
 
                 div()
                     .w(px(s(476.0)))
@@ -10904,12 +11643,26 @@ mod tests {
                 };
                 draw(cx);
 
-                // 1. Multi-day event with End Date + IANA Timezone + Undo/Redo
+                // 1. Multi-day event with End Date + IANA Timezone + Participants Edit + Undo/Redo
                 let _ = handle.update(cx, |v, _, cx| {
                     v.open_new_event_modal_at(today, 14, cx);
                     v.event_draft.title = "Conference Trip".to_string();
                     v.event_draft.end_date_str = today.add_days(2).to_iso();
                     v.event_draft.tzid = Some("Europe/Paris".to_string());
+                    // Invalid email must be rejected cleanly
+                    v.event_draft.attendee_input = "not-an-email".to_string();
+                    assert!(!v.add_draft_attendees_from_input(cx));
+                    assert!(v.event_draft.attendees.is_empty());
+                    // Add two participants, reject duplicate, remove one, leave a third typed in input to auto-flush on Save
+                    v.event_draft.attendee_input = "alice@renku.dev, temp@renku.dev".to_string();
+                    assert!(v.add_draft_attendees_from_input(cx));
+                    assert_eq!(v.event_draft.attendees.len(), 2);
+                    v.event_draft.attendee_input = "ALICE@renku.dev".to_string();
+                    assert!(v.add_draft_attendees_from_input(cx));
+                    assert_eq!(v.event_draft.attendees.len(), 2);
+                    v.remove_draft_attendee(1, cx);
+                    assert_eq!(v.event_draft.attendees.len(), 1);
+                    v.event_draft.attendee_input = "bob@renku.dev".to_string();
                     v.commit_event_draft(cx);
                     let created = v
                         .workspace
@@ -10919,6 +11672,55 @@ mod tests {
                         .expect("multi-day event created");
                     assert_eq!(created.end_date, today.add_days(2));
                     assert_eq!(created.tzid.as_deref(), Some("Europe/Paris"));
+                    assert_eq!(created.attendees.len(), 2);
+                    assert_eq!(created.attendees[0].email, "alice@renku.dev");
+                    assert_eq!(created.attendees[1].email, "bob@renku.dev");
+
+                    // Distinct visual styles for Accepted, Tentative (Maybe), Declined, and NeedsAction
+                    let st_acc = rsvp_grid_style(
+                        Some(AttendeeStatus::Accepted),
+                        COLOR_BLUE,
+                        0xFFFFFF,
+                        0x1A1A1A,
+                        0x6E6E6E,
+                        false,
+                        false,
+                    );
+                    let st_may = rsvp_grid_style(
+                        Some(AttendeeStatus::Tentative),
+                        COLOR_BLUE,
+                        0xFFFFFF,
+                        0x1A1A1A,
+                        0x6E6E6E,
+                        false,
+                        false,
+                    );
+                    let st_dec = rsvp_grid_style(
+                        Some(AttendeeStatus::Declined),
+                        COLOR_BLUE,
+                        0xFFFFFF,
+                        0x1A1A1A,
+                        0x6E6E6E,
+                        false,
+                        false,
+                    );
+                    let st_pen = rsvp_grid_style(
+                        Some(AttendeeStatus::NeedsAction),
+                        COLOR_BLUE,
+                        0xFFFFFF,
+                        0x1A1A1A,
+                        0x6E6E6E,
+                        false,
+                        false,
+                    );
+                    assert!(!st_acc.strike && st_acc.badge.is_none());
+                    assert_eq!(st_may.bar_color, RSVP_AMBER_BAR);
+                    assert_eq!(st_may.badge, Some(AttendeeStatus::Tentative));
+                    assert_ne!(st_may.fill, st_acc.fill);
+                    assert!(st_dec.strike && st_dec.fill == 0xFFFFFF);
+                    assert_eq!(st_dec.badge, Some(AttendeeStatus::Declined));
+                    assert!(st_pen.strong_border && st_pen.fill == 0xFFFFFF);
+                    assert_eq!(st_pen.badge, Some(AttendeeStatus::NeedsAction));
 
                     // Undo removes it, Redo restores it
                     v.dispatch_cmd(CalCmd::Undo, cx);
@@ -10938,10 +11740,20 @@ mod tests {
                 });
                 draw(cx);
 
-                // 2. Recurring event RSVP + single-occurrence delete (EXDATE) + single-occurrence edit
+                // 2. Recurring event RSVP (Accept -> Maybe -> Decline) + single-occurrence delete (EXDATE) + single-occurrence edit
                 let _ = handle.update(cx, |v, _, cx| {
                     v.selected_event_uid = Some("rec-sync-1".to_string());
                     v.selected_occurrence_date = Some(today.add_days(1));
+                    v.set_selected_rsvp(AttendeeStatus::Tentative, cx);
+                    assert_eq!(
+                        v.workspace.event_self_rsvp(v.workspace.event_by_uid("rec-sync-1").unwrap()),
+                        Some(AttendeeStatus::Tentative)
+                    );
+                    v.set_selected_rsvp(AttendeeStatus::Declined, cx);
+                    assert_eq!(
+                        v.workspace.event_self_rsvp(v.workspace.event_by_uid("rec-sync-1").unwrap()),
+                        Some(AttendeeStatus::Declined)
+                    );
                     v.set_selected_rsvp(AttendeeStatus::Accepted, cx);
                     assert_eq!(
                         v.workspace.event_by_uid("rec-sync-1").unwrap().attendees[0].status,

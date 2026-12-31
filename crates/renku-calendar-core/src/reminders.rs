@@ -158,6 +158,9 @@ pub fn collect_due_reminders(
         let Some(ev) = ws.event_by_uid(&occ.event_uid) else {
             continue;
         };
+        if ws.event_self_rsvp(ev) == Some(crate::model::AttendeeStatus::Declined) {
+            continue;
+        }
         let Some(alert_mins) = ev.alert_minutes else {
             continue;
         };
@@ -511,6 +514,25 @@ mod tests {
         done_task.alert_minutes = Some(15);
         done_task.completed = true;
         ws.tasks.push(done_task);
+
+        // 5. Explicitly Declined Calendar event must NEVER fire a reminder!
+        let mut declined_ev = CalendarEvent::new(
+            "cal-personal",
+            "Declined Optional Sync",
+            day,
+            CivilTime { hour: 14, minute: 0 },
+            day,
+            CivilTime { hour: 14, minute: 30 },
+        )
+        .unwrap();
+        declined_ev.alert_minutes = Some(15);
+        declined_ev.attendees.push(crate::model::EventAttendee {
+            email: "me@local".to_string(),
+            name: "Me".to_string(),
+            status: crate::model::AttendeeStatus::Declined,
+            is_self: true,
+        });
+        ws.events.push(declined_ev);
 
         let mut fired = FiredRemindersState::default();
 

@@ -13,7 +13,7 @@ use crate::model::{CalendarEvent, CalendarWorkspace};
 use crate::store::CalendarStore;
 use crate::sync::{
     RemoteEventSyncOutcome, apply_remote_outcome, sync_event_delete, sync_event_move,
-    sync_event_upsert,
+    sync_event_rsvp, sync_event_upsert,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -31,6 +31,9 @@ pub enum OfflineOpKind {
     UpsertEvent {
         event: Box<CalendarEvent>,
     },
+    RsvpEvent {
+        event: Box<CalendarEvent>,
+    },
     MoveEvent {
         previous: Box<CalendarEvent>,
         updated: Box<CalendarEvent>,
@@ -43,14 +46,18 @@ pub enum OfflineOpKind {
 impl OfflineOpKind {
     pub fn event_uid(&self) -> &str {
         match self {
-            Self::UpsertEvent { event } | Self::DeleteEvent { event } => &event.uid,
+            Self::UpsertEvent { event }
+            | Self::RsvpEvent { event }
+            | Self::DeleteEvent { event } => &event.uid,
             Self::MoveEvent { updated, .. } => &updated.uid,
         }
     }
 
     pub fn calendar_id(&self) -> &str {
         match self {
-            Self::UpsertEvent { event } | Self::DeleteEvent { event } => &event.calendar_id,
+            Self::UpsertEvent { event }
+            | Self::RsvpEvent { event }
+            | Self::DeleteEvent { event } => &event.calendar_id,
             Self::MoveEvent { updated, .. } => &updated.calendar_id,
         }
     }
@@ -198,10 +205,37 @@ impl OfflineQueue {
                     return;
                 }
             }
+            OfflineOpKind::RsvpEvent { event: new_ev } => {
+                if let Some(existing) = self.ops.iter_mut().find(|m| m.op.event_uid() == uid) {
+                    match &mut existing.op {
+                        OfflineOpKind::RsvpEvent { event } | OfflineOpKind::UpsertEvent { event } => {
+                            *event = new_ev.clone();
+                            existing.account_id = account_id;
+                            existing.last_error = clean_err;
+                            existing.next_retry_unix = now.saturating_add(BASE_BACKOFF_SECS);
+                            return;
+                        }
+                        OfflineOpKind::MoveEvent { updated, .. } => {
+                            *updated = new_ev.clone();
+                            existing.account_id = account_id;
+                            existing.last_error = clean_err;
+                            existing.next_retry_unix = now.saturating_add(BASE_BACKOFF_SECS);
+                            return;
+                        }
+                        OfflineOpKind::DeleteEvent { .. } => {
+                            existing.op = op;
+                            existing.account_id = account_id;
+                            existing.last_error = clean_err;
+                            existing.next_retry_unix = now.saturating_add(BASE_BACKOFF_SECS);
+                            return;
+                        }
+                    }
+                }
+            }
             OfflineOpKind::UpsertEvent { event: new_ev } => {
                 if let Some(existing) = self.ops.iter_mut().find(|m| m.op.event_uid() == uid) {
                     match &mut existing.op {
-                        OfflineOpKind::UpsertEvent { .. } => {
+                        OfflineOpKind::UpsertEvent { .. } | OfflineOpKind::RsvpEvent { .. } => {
                             existing.op = op;
                             existing.account_id = account_id;
                             existing.last_error = clean_err;
@@ -242,7 +276,7 @@ impl OfflineQueue {
             OfflineOpKind::MoveEvent { previous, updated } => {
                 if let Some(existing) = self.ops.iter_mut().find(|m| m.op.event_uid() == uid) {
                     match &mut existing.op {
-                        OfflineOpKind::UpsertEvent { event } => {
+                        OfflineOpKind::UpsertEvent { event } | OfflineOpKind::RsvpEvent { event } => {
                             *event = updated.clone();
                             existing.account_id = account_id;
                             existing.last_error = clean_err;
@@ -334,6 +368,9 @@ impl OfflineQueue {
             let res = match &item.op {
                 OfflineOpKind::UpsertEvent { event } => {
                     sync_event_upsert(ws, store, event).map(|o| (event.uid.clone(), o))
+                }
+                OfflineOpKind::RsvpEvent { event } => {
+                    sync_event_rsvp(ws, store, event).map(|o| (event.uid.clone(), o))
                 }
                 OfflineOpKind::MoveEvent { previous, updated } => {
                     sync_event_move(ws, store, previous, updated).map(|o| (updated.uid.clone(), o))

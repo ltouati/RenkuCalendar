@@ -13,6 +13,7 @@ const ICON_TAG: u32 = 0x5243_414C;
 pub enum CalIcon {
     Search,
     Check,
+    Close,
     ChevronLeft,
     ChevronRight,
     ChevronDown,
@@ -52,6 +53,10 @@ fn rasterize_icon(icon: CalIcon, sz: u32, rgb: u32) -> AaCanvas {
         CalIcon::Check => {
             c.stroke_line(f * 0.20, f * 0.52, f * 0.42, f * 0.75, sw * 1.35, rgb);
             c.stroke_line(f * 0.42, f * 0.75, f * 0.82, f * 0.26, sw * 1.35, rgb);
+        }
+        CalIcon::Close => {
+            c.stroke_line(f * 0.24, f * 0.24, f * 0.76, f * 0.76, sw * 1.35, rgb);
+            c.stroke_line(f * 0.76, f * 0.24, f * 0.24, f * 0.76, sw * 1.35, rgb);
         }
         CalIcon::ChevronLeft => {
             c.stroke_line(f * 0.64, f * 0.20, f * 0.34, f * 0.50, sw * 1.2, rgb);
