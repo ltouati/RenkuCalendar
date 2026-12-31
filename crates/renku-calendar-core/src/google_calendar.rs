@@ -1107,12 +1107,24 @@ pub fn google_event_to_shared(calendar_id: &str, item: GoogleCalendarEvent) -> O
 
 /// Converts a shared [`CalendarEvent`] into a Google Calendar API v3 JSON body.
 pub fn shared_event_to_google_payload(event: &CalendarEvent) -> serde_json::Value {
+    let effective_tz = if event.all_day {
+        None
+    } else {
+        Some(
+            event
+                .tzid
+                .as_deref()
+                .and_then(normalize_tzid)
+                .unwrap_or_else(crate::tz::system_tzid),
+        )
+    };
     let (start, end) = if event.all_day {
         (
             serde_json::json!({ "date": event.start_date.to_iso() }),
             serde_json::json!({ "date": event.end_date.add_days(1).to_iso() }),
         )
-    } else if let Some(ref tz) = event.tzid.as_deref().and_then(normalize_tzid) {
+    } else {
+        let tz = effective_tz.as_deref().unwrap_or("UTC");
         let s_dt = CivilDateTime::new(event.start_date, event.start_time);
         let e_dt = CivilDateTime::new(event.end_date, event.end_time);
         let s_utc = crate::tz::tz_to_utc(s_dt, tz).to_rfc3339_utc();
@@ -1120,15 +1132,6 @@ pub fn shared_event_to_google_payload(event: &CalendarEvent) -> serde_json::Valu
         (
             serde_json::json!({ "dateTime": s_utc, "timeZone": tz }),
             serde_json::json!({ "dateTime": e_utc, "timeZone": tz }),
-        )
-    } else {
-        (
-            serde_json::json!({
-                "dateTime": CivilDateTime::new(event.start_date, event.start_time).to_rfc3339_utc()
-            }),
-            serde_json::json!({
-                "dateTime": CivilDateTime::new(event.end_date, event.end_time).to_rfc3339_utc()
-            }),
         )
     };
     let mut payload = serde_json::json!({
@@ -1674,6 +1677,37 @@ mod tests {
         assert_eq!(payload["summary"], "Design Review");
         assert_eq!(payload["start"]["dateTime"], "2026-12-30T14:00:00Z");
         assert_eq!(payload["end"]["dateTime"], "2026-12-30T15:30:00Z");
+
+        // Floating local event (tzid: None) must serialize with system_tzid() and round-trip
+        // back to the exact same local wall-clock time without a timezone shift!
+        let local_day = CivilDate::new(2027, 1, 2).unwrap();
+        let local_ev = CalendarEvent::new(
+            "cal-google",
+            "Local Time Check",
+            local_day,
+            CivilTime { hour: 11, minute: 15 },
+            local_day,
+            CivilTime { hour: 12, minute: 0 },
+        )
+        .unwrap();
+        assert!(local_ev.tzid.is_none());
+        let local_payload = shared_event_to_google_payload(&local_ev);
+        assert_eq!(
+            local_payload["start"]["timeZone"].as_str(),
+            Some(crate::tz::system_tzid().as_str())
+        );
+        let round_item: GoogleCalendarEvent = serde_json::from_value(serde_json::json!({
+            "id": "g-local-rt",
+            "summary": local_payload["summary"],
+            "start": local_payload["start"],
+            "end": local_payload["end"],
+        }))
+        .unwrap();
+        let round_shared = google_event_to_shared("cal-google", round_item).unwrap();
+        let (disp_d, disp_st, _, disp_et) = round_shared.display_local_bounds();
+        assert_eq!(disp_d, local_day);
+        assert_eq!(disp_st, CivilTime { hour: 11, minute: 15 });
+        assert_eq!(disp_et, CivilTime { hour: 12, minute: 0 });
     }
 
     #[tokio::test]

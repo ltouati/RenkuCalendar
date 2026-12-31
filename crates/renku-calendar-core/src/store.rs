@@ -109,6 +109,7 @@ impl CalendarStore {
             let parsed = parse_ics(&text, &cal.id, "list-inbox");
             ws.events.extend(parsed.events);
         }
+        ws.deduplicate_remote_events();
 
         for list in &ws.task_lists {
             let p = self

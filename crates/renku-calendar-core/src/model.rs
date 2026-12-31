@@ -277,6 +277,30 @@ pub fn deduplicate_attendees(attendees: Vec<EventAttendee>) -> Vec<EventAttendee
     out
 }
 
+/// Returns `true` when `a` and `b` represent the same remote event instance inside
+/// the same calendar — matching exact `uid`, or matching `remote_href` when a server
+/// like Google Calendar assigns a server ID (`remote_href == item.id`) that differs
+/// from the local UUID assigned at creation time, while keeping CalDAV/iCloud
+/// `RECURRENCE-ID` overrides (`uid#YYYYMMDD`) distinct from their master event.
+pub fn events_match_same_identity(a: &CalendarEvent, b: &CalendarEvent) -> bool {
+    if a.calendar_id != b.calendar_id {
+        return false;
+    }
+    if a.uid == b.uid {
+        return true;
+    }
+    if !a.remote_href.is_empty() && a.remote_href == b.uid {
+        return true;
+    }
+    if !b.remote_href.is_empty() && b.remote_href == a.uid {
+        return true;
+    }
+    !a.remote_href.is_empty()
+        && a.remote_href == b.remote_href
+        && !a.uid.contains('#')
+        && !b.uid.contains('#')
+}
+
 /// Validates and normalizes an attendee email address (rejects whitespace, control chars,
 /// angle brackets, separators, or malformed domains).
 pub fn validate_attendee_email(raw: &str) -> Option<String> {
@@ -1183,6 +1207,38 @@ impl CalendarWorkspace {
             .map(|a| a.username.as_str())
             .filter(|s| !s.trim().is_empty());
         ev.self_rsvp_status(email)
+    }
+
+    /// Collapses any pre-existing duplicate events in the same calendar that refer to
+    /// the same remote event (`events_match_same_identity`), preferring the canonical
+    /// server copy (`uid == remote_href` or richer remote metadata) while preserving
+    /// any local `linked_task_id`.
+    pub fn deduplicate_remote_events(&mut self) {
+        let mut deduped: Vec<CalendarEvent> = Vec::with_capacity(self.events.len());
+        for ev in std::mem::take(&mut self.events) {
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|e| events_match_same_identity(e, &ev))
+            {
+                let linked = existing
+                    .linked_task_id
+                    .clone()
+                    .or_else(|| ev.linked_task_id.clone());
+                let incoming_is_canonical =
+                    (!ev.remote_href.is_empty() && ev.uid == ev.remote_href)
+                        && existing.uid != existing.remote_href;
+                let incoming_richer = incoming_is_canonical
+                    || (existing.organizer.is_none() && ev.organizer.is_some())
+                    || (existing.tzid.is_none() && ev.tzid.is_some());
+                if incoming_richer {
+                    *existing = ev;
+                }
+                existing.linked_task_id = linked;
+            } else {
+                deduped.push(ev);
+            }
+        }
+        self.events = deduped;
     }
 
     /// Returns tasks with a `due_date` falling inside `[range_start, range_end]`.

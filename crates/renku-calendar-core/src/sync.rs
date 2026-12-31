@@ -2099,6 +2099,7 @@ pub fn merge_synced_workspace_preserving(
         }
         upsert_event(live, ev);
     }
+    live.deduplicate_remote_events();
 
     // 3. Reconcile tasks for succeeded accounts: PRUNE remote deletions + UPSERT remote changes
     let all_live_succeeded_lists: HashSet<String> = live
@@ -2137,29 +2138,7 @@ pub fn merge_synced_workspace_preserving(
     }
 }
 
-/// Returns `true` when `a` and `b` represent the same remote event instance inside
-/// the same calendar — matching exact `uid`, or matching `remote_href` when a server
-/// like Google Calendar assigns a server ID (`remote_href == item.id`) that differs
-/// from the local UUID assigned at creation time, while keeping CalDAV/iCloud
-/// `RECURRENCE-ID` overrides (`uid#YYYYMMDD`) distinct from their master event.
-fn events_match_same_identity(a: &CalendarEvent, b: &CalendarEvent) -> bool {
-    if a.calendar_id != b.calendar_id {
-        return false;
-    }
-    if a.uid == b.uid {
-        return true;
-    }
-    if !a.remote_href.is_empty() && a.remote_href == b.uid {
-        return true;
-    }
-    if !b.remote_href.is_empty() && b.remote_href == a.uid {
-        return true;
-    }
-    !a.remote_href.is_empty()
-        && a.remote_href == b.remote_href
-        && !a.uid.contains('#')
-        && !b.uid.contains('#')
-}
+use crate::model::events_match_same_identity;
 
 fn upsert_event(ws: &mut CalendarWorkspace, mut ev: CalendarEvent) {
     if let Some(first_idx) = ws
@@ -3344,5 +3323,18 @@ mod tests {
         upsert_event(&mut ws_rec, master);
         upsert_event(&mut ws_rec, ov);
         assert_eq!(ws_rec.events.len(), 2);
+
+        // 5. Pre-existing duplicate pair already on disk (local UUID + canonical server ID sharing
+        //    remote_href) must be healed automatically by deduplicate_remote_events()!
+        let mut stale_disk = live.clone();
+        stale_disk.events.push(from_google.clone());
+        assert_eq!(stale_disk.events.len(), 2);
+        stale_disk.deduplicate_remote_events();
+        assert_eq!(stale_disk.events.len(), 1);
+        assert_eq!(stale_disk.events[0].uid, "g-server-42");
+        assert_eq!(
+            stale_disk.events[0].linked_task_id.as_deref(),
+            Some("task-keep-1")
+        );
     }
 }
