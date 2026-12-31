@@ -768,9 +768,12 @@ fn cmd_mock_sync_server(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_mock_passwords_server(args: &[String]) -> Result<(), String> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
     use std::time::Instant;
+
+    const MAX_MOCK_IPC_BYTES: u64 = 64 * 1024;
 
     let p = ParsedArgs::parse(
         args,
@@ -789,12 +792,29 @@ fn cmd_mock_passwords_server(args: &[String]) -> Result<(), String> {
         .clamp(1, 300);
 
     if let Some(parent) = sock_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating socket dir {}: {e}", parent.display()))?;
+        renku_calendar_core::fs_util::ensure_private_dir(parent)?;
     }
-    let _ = std::fs::remove_file(&sock_path);
+    if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
+        if meta.file_type().is_socket() {
+            let _ = std::fs::remove_file(&sock_path);
+        } else {
+            return Err(format!(
+                "refusing to overwrite non-socket path {}",
+                sock_path.display()
+            ));
+        }
+    }
+    let expected_token = format!("mock-token-{}", std::process::id());
+    let tok_path = renku_calendar_core::keychain::socket_token_path(&sock_path);
+    renku_calendar_core::fs_util::atomic_write_file(
+        &tok_path,
+        expected_token.as_bytes(),
+        0o600,
+        true,
+    )?;
     let listener = UnixListener::bind(&sock_path)
         .map_err(|e| format!("failed binding mock passwords socket: {e}"))?;
+    let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed setting nonblocking socket: {e}"))?;
@@ -815,58 +835,68 @@ fn cmd_mock_passwords_server(args: &[String]) -> Result<(), String> {
                     Ok(s) => s,
                     Err(_) => continue,
                 });
-                let mut line = String::new();
-                if br.read_line(&mut line).unwrap_or(0) == 0 {
+                let mut raw = Vec::new();
+                let n = br
+                    .by_ref()
+                    .take(MAX_MOCK_IPC_BYTES + 1)
+                    .read_until(b'\n', &mut raw)
+                    .unwrap_or(0);
+                if n == 0 || (raw.len() as u64) > MAX_MOCK_IPC_BYTES {
                     continue;
                 }
                 let req: serde_json::Value =
-                    serde_json::from_str(&line).unwrap_or_else(|_| serde_json::json!({}));
+                    serde_json::from_slice(&raw).unwrap_or_else(|_| serde_json::json!({}));
+                let tok_ok = req["auth_token"].as_str() == Some(expected_token.as_str());
                 let op = req["op"].as_str().unwrap_or("");
                 let unlocked = signal_path.is_file();
-                let resp = match op {
-                    "status" => serde_json::json!({
-                        "ok": true, "unlocked": unlocked, "vault": "Personal", "pin_configured": true
-                    }),
-                    _ if !unlocked => serde_json::json!({
-                        "ok": false, "unlocked": false, "error": "Passwords vault is locked."
-                    }),
-                    "set" => {
-                        let k = format!(
-                            "{}/{}",
-                            req["app"].as_str().unwrap_or(""),
-                            req["key"].as_str().unwrap_or("")
-                        );
-                        entries.insert(k, req);
-                        serde_json::json!({ "ok": true, "unlocked": true, "found": true })
-                    }
-                    "get" => {
-                        let k = format!(
-                            "{}/{}",
-                            req["app"].as_str().unwrap_or(""),
-                            req["key"].as_str().unwrap_or("")
-                        );
-                        if let Some(v) = entries.get(&k) {
-                            serde_json::json!({
-                                "ok": true, "unlocked": true, "found": true,
-                                "title": v["title"], "username": v["username"],
-                                "url": v["url"], "secret": v["secret"],
-                                "secondary_secret": v["secondary_secret"],
-                                "metadata": v["metadata"]
-                            })
-                        } else {
-                            serde_json::json!({ "ok": true, "unlocked": true, "found": false })
+                let resp = if !tok_ok {
+                    serde_json::json!({ "ok": false, "error": "unauthorized IPC client" })
+                } else {
+                    match op {
+                        "status" => serde_json::json!({
+                            "ok": true, "unlocked": unlocked, "vault": "Personal", "pin_configured": true
+                        }),
+                        _ if !unlocked => serde_json::json!({
+                            "ok": false, "unlocked": false, "error": "Passwords vault is locked."
+                        }),
+                        "set" => {
+                            let k = format!(
+                                "{}/{}",
+                                req["app"].as_str().unwrap_or(""),
+                                req["key"].as_str().unwrap_or("")
+                            );
+                            entries.insert(k, req);
+                            serde_json::json!({ "ok": true, "unlocked": true, "found": true })
                         }
+                        "get" => {
+                            let k = format!(
+                                "{}/{}",
+                                req["app"].as_str().unwrap_or(""),
+                                req["key"].as_str().unwrap_or("")
+                            );
+                            if let Some(v) = entries.get(&k) {
+                                serde_json::json!({
+                                    "ok": true, "unlocked": true, "found": true,
+                                    "title": v["title"], "username": v["username"],
+                                    "url": v["url"], "secret": v["secret"],
+                                    "secondary_secret": v["secondary_secret"],
+                                    "metadata": v["metadata"]
+                                })
+                            } else {
+                                serde_json::json!({ "ok": true, "unlocked": true, "found": false })
+                            }
+                        }
+                        "delete" => {
+                            let k = format!(
+                                "{}/{}",
+                                req["app"].as_str().unwrap_or(""),
+                                req["key"].as_str().unwrap_or("")
+                            );
+                            let existed = entries.remove(&k).is_some();
+                            serde_json::json!({ "ok": true, "unlocked": true, "found": existed })
+                        }
+                        _ => serde_json::json!({ "ok": false, "error": "unknown op" }),
                     }
-                    "delete" => {
-                        let k = format!(
-                            "{}/{}",
-                            req["app"].as_str().unwrap_or(""),
-                            req["key"].as_str().unwrap_or("")
-                        );
-                        let existed = entries.remove(&k).is_some();
-                        serde_json::json!({ "ok": true, "unlocked": true, "found": existed })
-                    }
-                    _ => serde_json::json!({ "ok": false, "error": "unknown op" }),
                 };
                 let mut out = resp.to_string();
                 out.push('\n');
@@ -878,7 +908,12 @@ fn cmd_mock_passwords_server(args: &[String]) -> Result<(), String> {
             Err(_) => break,
         }
     }
-    let _ = std::fs::remove_file(&sock_path);
+    if let Ok(meta) = std::fs::symlink_metadata(&sock_path)
+        && meta.file_type().is_socket()
+    {
+        let _ = std::fs::remove_file(&sock_path);
+    }
+    renku_calendar_core::keychain::secure_delete_file(&tok_path);
     Ok(())
 }
 

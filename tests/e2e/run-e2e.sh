@@ -630,7 +630,7 @@ case "\$*" in
     ;;
 esac
 EOF
-  chmod +x "$PROMPT_BIN"
+  chmod 0700 "$PROMPT_BIN"
 
   /boot/system/bin/renku-calendar mock-sync-server --port 18444 --duration-secs 30 > /tmp/cal_mock_srv2.log 2>&1 &
   local SYNC_PID=$!
@@ -665,7 +665,7 @@ EOF
   rm -f "$UNLOCK_SIG"
   local CANCEL_BIN="$WORK/mock_cancel_prompt.sh"
   printf '#!/bin/sh\nexit 1\n' > "$CANCEL_BIN"
-  chmod +x "$CANCEL_BIN"
+  chmod 0700 "$CANCEL_BIN"
   ! RENKU_PASSWORDS_SOCKET="$PW_SOCK" RENKU_PASSWORDS_BIN="$CANCEL_BIN" RENKU_PASSWORDS_NO_PROMPT=0 \
     /boot/system/bin/renku-calendar sync --data-dir "$VDATA" >/dev/null 2>&1
   test ! -e "$VDATA/icloud.json"

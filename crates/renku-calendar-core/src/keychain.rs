@@ -19,24 +19,180 @@ use crate::fs_util::atomic_write_file;
 use crate::secret::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+#[cfg(target_os = "haiku")]
+use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 static PROMPT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static LAST_PROMPT_CANCEL_SECS: AtomicU64 = AtomicU64::new(0);
+static EFFECTIVE_UID: OnceLock<u32> = OnceLock::new();
 const PROMPT_CANCEL_COOLDOWN_SECS: u64 = 15;
 
 pub const APP_NAMESPACE: &str = "RenkuCalendar";
 pub const VAULT_ACTIVE_MARKER: &str = ".passwords_vault_active";
 const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+const MAX_TOKEN_FILE_BYTES: usize = 256;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Returns the default Unix socket path for the RenkuPasswords System Secret Store.
+/// Returns the kernel-verified effective UID of the current process in 100% safe Rust
+/// (`#![forbid(unsafe_code)]`) for multi-user ownership verification.
+fn current_effective_uid() -> Result<u32, String> {
+    if let Some(&uid) = EFFECTIVE_UID.get() {
+        return Ok(uid);
+    }
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        let uid = meta.uid();
+        let _ = EFFECTIVE_UID.set(uid);
+        return Ok(uid);
+    }
+    let probe = std::env::temp_dir().join(format!(
+        ".renku-cal-uid-probe-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)
+        .map_err(|e| format!("failed creating UID probe file: {e}"))?;
+    let uid_res = f.metadata().map(|m| m.uid());
+    drop(f);
+    let _ = std::fs::remove_file(&probe);
+    let uid = uid_res.map_err(|e| format!("failed reading UID from probe file: {e}"))?;
+    let _ = EFFECTIVE_UID.set(uid);
+    Ok(uid)
+}
+
+#[cfg(target_os = "haiku")]
+fn haiku_user_home_dir() -> PathBuf {
+    if let Ok(h) = std::env::var("HOME")
+        && !h.trim().is_empty()
+    {
+        let p = PathBuf::from(h.trim());
+        if p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return p;
+        }
+    }
+    PathBuf::from("/boot/home")
+}
+
+/// Companion `0o600` per-daemon 256-bit capability token file stored alongside `socket_path`.
+pub fn socket_token_path(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".token");
+    PathBuf::from(os)
+}
+
+/// Verifies before connecting that `socket_path` and its parent directory are real (non-symlink),
+/// owned by the current effective UID, and strictly private (`0700` dir / `0600` socket).
+pub fn verify_owned_private_socket(socket_path: &Path) -> Result<(), String> {
+    let my_uid = current_effective_uid()?;
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("socket path has no parent: {}", socket_path.display()))?;
+    let pmeta = std::fs::symlink_metadata(parent)
+        .map_err(|e| format!("cannot stat socket parent {}: {e}", parent.display()))?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(format!("socket parent {} is not a real directory", parent.display()));
+    }
+    if pmeta.uid() != my_uid {
+        return Err(format!(
+            "refusing socket in directory owned by uid {} (expected uid {my_uid})",
+            pmeta.uid()
+        ));
+    }
+    let pmode = pmeta.permissions().mode() & 0o777;
+    if pmode & 0o077 != 0 {
+        return Err(format!(
+            "refusing socket in non-private directory {} (mode {:04o})",
+            parent.display(),
+            pmode
+        ));
+    }
+    let smeta = std::fs::symlink_metadata(socket_path)
+        .map_err(|e| format!("cannot stat socket {}: {e}", socket_path.display()))?;
+    if smeta.file_type().is_symlink() || !smeta.file_type().is_socket() {
+        return Err(format!("path {} is not a Unix domain socket", socket_path.display()));
+    }
+    if smeta.uid() != my_uid {
+        return Err(format!(
+            "refusing socket {} owned by uid {} (expected uid {my_uid})",
+            socket_path.display(),
+            smeta.uid()
+        ));
+    }
+    let smode = smeta.permissions().mode() & 0o777;
+    if smode & 0o077 != 0 {
+        return Err(format!(
+            "refusing socket {} with insecure permissions {:04o} (expected 0600)",
+            socket_path.display(),
+            smode
+        ));
+    }
+    Ok(())
+}
+
+fn read_socket_auth_token(socket_path: &Path) -> Result<Option<Zeroizing<String>>, String> {
+    let tok_path = socket_token_path(socket_path);
+    if !tok_path.exists() {
+        return Ok(None);
+    }
+    let my_uid = current_effective_uid()?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tok_path)
+        .map_err(|e| format!("cannot open socket token {}: {e}", tok_path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot stat socket token {}: {e}", tok_path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("refusing non-regular socket token {}", tok_path.display()));
+    }
+    if meta.uid() != my_uid {
+        return Err(format!(
+            "refusing socket token owned by uid {} (expected uid {my_uid})",
+            meta.uid()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "refusing socket token {} with insecure permissions {:04o} (expected 0600)",
+            tok_path.display(),
+            mode
+        ));
+    }
+    let mut raw = Zeroizing::new(Vec::new());
+    f.take((MAX_TOKEN_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed reading socket token: {e}"))?;
+    if raw.len() > MAX_TOKEN_FILE_BYTES {
+        return Err("oversized socket token file".to_string());
+    }
+    let s = Zeroizing::new(
+        String::from_utf8(raw.to_vec())
+            .map_err(|_| "socket token is not valid UTF-8".to_string())?
+            .trim()
+            .to_string(),
+    );
+    Ok(Some(s))
+}
+
+/// Returns the default per-user Unix socket path for the RenkuPasswords System Secret Store.
 pub fn default_passwords_socket_path() -> PathBuf {
     if let Ok(over) = std::env::var("RENKU_PASSWORDS_SOCKET")
         && !over.trim().is_empty()
@@ -45,7 +201,12 @@ pub fn default_passwords_socket_path() -> PathBuf {
     }
     #[cfg(target_os = "haiku")]
     {
-        PathBuf::from("/boot/home/config/var/run/renku/passwords-secrets.sock")
+        haiku_user_home_dir()
+            .join("config")
+            .join("var")
+            .join("run")
+            .join("renku")
+            .join("passwords-secrets.sock")
     }
     #[cfg(not(target_os = "haiku"))]
     {
@@ -56,10 +217,19 @@ pub fn default_passwords_socket_path() -> PathBuf {
                 .join("renku")
                 .join("passwords-secrets.sock");
         }
+        let uid = current_effective_uid().unwrap_or(0);
         std::env::temp_dir()
-            .join("renku-passwords-run")
+            .join(format!("renku-passwords-run-{uid}"))
             .join("passwords-secrets.sock")
     }
+}
+
+#[derive(Serialize)]
+struct WireEnvelope<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_token: Option<&'a str>,
+    #[serde(flatten)]
+    req: &'a WireRequest,
 }
 
 /// Wire request matching `renku_passwords_core::secret_store::SecretRequest`.
@@ -215,6 +385,8 @@ impl PasswordsKeychain {
     }
 
     fn send(&self, req: &WireRequest) -> Result<StoredSecretEntry, String> {
+        verify_owned_private_socket(&self.socket_path)?;
+        let auth_token = read_socket_auth_token(&self.socket_path)?;
         let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
             format!(
                 "cannot connect to RenkuPasswords secret store ({}): {e}",
@@ -223,8 +395,12 @@ impl PasswordsKeychain {
         })?;
         let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+        let env = WireEnvelope {
+            auth_token: auth_token.as_deref().map(String::as_str),
+            req,
+        };
         let mut line = Zeroizing::new(
-            serde_json::to_string(req).map_err(|e| format!("serialize keychain request: {e}"))?,
+            serde_json::to_string(&env).map_err(|e| format!("serialize keychain request: {e}"))?,
         );
         line.push('\n');
         stream
@@ -280,24 +456,45 @@ pub fn secure_delete_file(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+/// Verifies that an executable helper binary is a real regular file (not a symlink),
+/// not group/world-writable (`mode & 0o022 == 0`), and owned by root (`uid 0`) or the current user.
+fn verify_trusted_executable(path: &Path) -> bool {
+    let Ok(my_uid) = current_effective_uid() else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let owner = meta.uid();
+    if owner != 0 && owner != my_uid {
+        return false;
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    (mode & 0o022) == 0
+}
+
 /// Locates the RenkuPasswords GUI binary for on-demand unlock/approval prompts.
 fn resolve_passwords_gui_bin() -> Option<PathBuf> {
     if let Ok(custom) = std::env::var("RENKU_PASSWORDS_BIN")
         && !custom.trim().is_empty()
     {
         let p = PathBuf::from(custom.trim());
-        if p.is_file() {
+        if verify_trusted_executable(&p) {
             return Some(p);
         }
     }
     #[cfg(target_os = "haiku")]
     {
-        for candidate in [
-            "/boot/system/apps/Passwords",
-            "/boot/home/config/non-packaged/apps/Passwords",
-        ] {
-            let p = PathBuf::from(candidate);
-            if p.is_file() {
+        let home_candidate = haiku_user_home_dir()
+            .join("config")
+            .join("non-packaged")
+            .join("apps")
+            .join("Passwords");
+        for p in [PathBuf::from("/boot/system/apps/Passwords"), home_candidate] {
+            if verify_trusted_executable(&p) {
                 return Some(p);
             }
         }
@@ -550,6 +747,7 @@ mod tests {
         stop: Arc<AtomicBool>,
     ) -> thread::JoinHandle<()> {
         let listener = UnixListener::bind(&sock_path).expect("bind mock passwords socket");
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         listener.set_nonblocking(true).unwrap();
         thread::spawn(move || {
             let mut entries: HashMap<String, serde_json::Value> = HashMap::new();
@@ -630,6 +828,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("renku_cal_kc_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         // Write all 4 legacy plaintext secret files
         let store = CalendarStore::new(dir.clone());
@@ -718,6 +917,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("renku_cal_prompt_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let sock = dir.join("passwords-secrets.sock");
 
         let unlocked = Arc::new(AtomicBool::new(false));
@@ -725,6 +925,9 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
 
         let listener = UnixListener::bind(&sock).expect("bind mock socket");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let tok_path = socket_token_path(&sock);
+        atomic_write_file(&tok_path, b"test-256bit-session-token", 0o600, true).unwrap();
         listener.set_nonblocking(true).unwrap();
         let u_srv = Arc::clone(&unlocked);
         let a_srv = Arc::clone(&approved);
@@ -809,6 +1012,28 @@ mod tests {
         assert_eq!(approval_calls, 1);
         assert!(resp.ok && resp.found);
         assert_eq!(resp.secret.expose(), "aaaa-bbbb-cccc-dddd");
+
+        // 4. Multi-user security checks: reject insecure 0660 socket, 0644 token, and 0777 binary!
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(verify_owned_private_socket(&sock).is_err());
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(verify_owned_private_socket(&sock).is_ok());
+
+        let tok_path = socket_token_path(&sock);
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_socket_auth_token(&sock).is_err());
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_socket_auth_token(&sock).unwrap().as_deref().map(String::as_str),
+            Some("test-256bit-session-token")
+        );
+
+        let fake_bin = dir.join("fake_passwords");
+        std::fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!verify_trusted_executable(&fake_bin));
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_trusted_executable(&fake_bin));
 
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
