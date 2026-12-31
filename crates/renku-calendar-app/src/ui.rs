@@ -9,8 +9,9 @@
 
 use crate::drag::{
     EventSlot, GRID_START_HOUR, GRID_VISIBLE_HOURS, LayoutRect, compute_allday_move_target,
-    compute_timed_move_target, compute_timed_resize_target, drag_exceeds_threshold,
-    grid_42_cell_for_point, layout_overlapping_events, scroll_hour_for_time,
+    compute_timed_create_range, compute_timed_move_target, compute_timed_resize_target,
+    drag_exceeds_threshold, grid_42_cell_for_point, layout_overlapping_events,
+    scroll_hour_for_time, time_for_grid_y,
 };
 use crate::icons::{CalIcon, cal_icon_image};
 use crate::picker::{
@@ -173,6 +174,7 @@ struct ContextMenuPopup {
 enum DragKind {
     MoveTimed,
     ResizeEnd,
+    CreateTimed,
     MoveAllDay,
     MoveMonthDay,
 }
@@ -560,6 +562,23 @@ impl CalendarView {
         start_hour: u8,
         cx: &mut Context<Self>,
     ) {
+        let sh = start_hour.min(22);
+        let eh = (sh + 1).min(23);
+        self.open_new_event_modal_range(
+            date,
+            CivilTime { hour: sh, minute: 0 },
+            CivilTime { hour: eh, minute: 0 },
+            cx,
+        );
+    }
+
+    fn open_new_event_modal_range(
+        &mut self,
+        date: CivilDate,
+        start: CivilTime,
+        end: CivilTime,
+        cx: &mut Context<Self>,
+    ) {
         let cal_id = self
             .workspace
             .calendars
@@ -568,13 +587,17 @@ impl CalendarView {
             .or_else(|| self.workspace.calendars.iter().find(|c| !c.read_only))
             .map(|c| c.id.clone())
             .unwrap_or_else(|| "cal-personal".to_string());
-        let sh = start_hour.min(22);
-        let eh = (sh + 1).min(23);
+        let (s_t, e_t) = if end > start {
+            (start, end)
+        } else {
+            let em = start.minutes_since_midnight().saturating_add(15).min(23 * 60 + 59);
+            (start, CivilTime::from_minutes(em))
+        };
         self.event_draft = EventDraft {
             title: String::new(),
             date_str: date.to_iso(),
-            start_str: format!("{sh:02}:00"),
-            end_str: format!("{eh:02}:00"),
+            start_str: s_t.to_hhmm(),
+            end_str: e_t.to_hhmm(),
             all_day: false,
             calendar_id: cal_id,
             location: String::new(),
@@ -1528,6 +1551,57 @@ impl CalendarView {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn begin_create_timed_drag(
+        &mut self,
+        date: CivilDate,
+        grid: LayoutRect,
+        mouse_x: f32,
+        mouse_y: f32,
+        click_count: usize,
+        slot_hour: u8,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_field = ActiveField::None;
+        self.search_dropdown_open = false;
+        self.context_menu = None;
+        if click_count >= 2 {
+            self.event_drag = None;
+            self.open_new_event_modal_at(date, slot_hour, cx);
+            return;
+        }
+        let anchor = time_for_grid_y(grid, self.grid_start_hour(), self.grid_end_hour(), mouse_y)
+            .unwrap_or(CivilTime {
+                hour: slot_hour.min(23),
+                minute: 0,
+            });
+        let end = CivilTime::from_minutes(
+            anchor
+                .minutes_since_midnight()
+                .saturating_add(15)
+                .min(23 * 60 + 59),
+        );
+        self.event_drag = Some(EventDragState {
+            event_uid: String::new(),
+            kind: DragKind::CreateTimed,
+            origin_date: date,
+            orig_start_time: anchor,
+            orig_end_time: end,
+            duration_minutes: 15,
+            span_days: 1,
+            start_mouse_x: mouse_x,
+            start_mouse_y: mouse_y,
+            grab_offset_y: 0.0,
+            grab_col_offset: 0,
+            activated: false,
+            target_date: date,
+            target_start_time: anchor,
+            target_end_time: end,
+            over_mini_cal: false,
+        });
+        cx.notify();
+    }
+
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -1554,7 +1628,9 @@ impl CalendarView {
             if !drag_exceeds_threshold(drag.start_mouse_x, drag.start_mouse_y, mx, my) {
                 return;
             }
-            if self.workspace.is_event_read_only(&drag.event_uid) {
+            if drag.kind != DragKind::CreateTimed
+                && self.workspace.is_event_read_only(&drag.event_uid)
+            {
                 self.event_drag = None;
                 let msg = self.tr("This calendar is read-only.").to_string();
                 self.show_toast(msg);
@@ -1588,7 +1664,7 @@ impl CalendarView {
         );
         drag.activated = true;
 
-        if drag.kind != DragKind::ResizeEnd
+        if !matches!(drag.kind, DragKind::ResizeEnd | DragKind::CreateTimed)
             && let Some(cell_idx) = grid_42_cell_for_point(mini_rect, mx, my)
         {
             let grid_dates = CivilDate::month_grid_42(mini_year, mini_month);
@@ -1634,6 +1710,23 @@ impl CalendarView {
                         drag.orig_start_time,
                         my,
                     ) {
+                        drag.target_end_time = et;
+                    }
+                }
+                DragKind::CreateTimed => {
+                    let grid = match view_mode {
+                        CalendarViewMode::Week => week_grid,
+                        CalendarViewMode::Day => day_grid,
+                        _ => LayoutRect::default(),
+                    };
+                    if let Some((st, et)) = compute_timed_create_range(
+                        grid,
+                        grid_start,
+                        grid_end,
+                        drag.orig_start_time,
+                        my,
+                    ) {
+                        drag.target_start_time = st;
                         drag.target_end_time = et;
                     }
                 }
@@ -1700,6 +1793,14 @@ impl CalendarView {
             }
             DragKind::ResizeEnd => {
                 self.apply_drag_resize(&drag.event_uid, drag.target_end_time, cx);
+            }
+            DragKind::CreateTimed => {
+                self.open_new_event_modal_range(
+                    drag.target_date,
+                    drag.target_start_time,
+                    drag.target_end_time,
+                    cx,
+                );
             }
         }
     }
@@ -1821,6 +1922,18 @@ impl CalendarView {
                         && let Some(uid) = self.selected_event_uid.clone()
                     {
                         self.apply_drag_resize(&uid, new_end, cx);
+                    } else if let Some(rest) = other.strip_prefix("drag-create ") {
+                        let mut parts = rest.split_whitespace();
+                        if let (Some(d_s), Some(st_s), Some(et_s)) =
+                            (parts.next(), parts.next(), parts.next())
+                            && let (Some(d), Some(st), Some(et)) = (
+                                CivilDate::parse(d_s),
+                                CivilTime::parse(st_s),
+                                CivilTime::parse(et_s),
+                            )
+                        {
+                            self.open_new_event_modal_range(d, st, et, cx);
+                        }
                     } else if other == "open-date-picker" {
                         self.toggle_event_picker(EventPicker::Date, cx);
                     } else if other == "open-start-picker" {
@@ -3418,11 +3531,23 @@ impl CalendarView {
         xs_sz: f32,
         s: &impl Fn(f32) -> f32,
     ) -> Option<gpui::Div> {
-        let ev = self.workspace.event_by_uid(&drag.event_uid)?;
-        let color = self
-            .workspace
-            .calendar_by_id(&ev.calendar_id)
-            .map_or(accent, |c| c.color_rgb);
+        let (title, color) = if drag.kind == DragKind::CreateTimed {
+            let def_color = self
+                .workspace
+                .calendars
+                .iter()
+                .find(|c| !c.read_only && c.visible)
+                .or_else(|| self.workspace.calendars.iter().find(|c| !c.read_only))
+                .map_or(accent, |c| c.color_rgb);
+            (self.tr("New Event").to_string(), def_color)
+        } else {
+            let ev = self.workspace.event_by_uid(&drag.event_uid)?;
+            let c = self
+                .workspace
+                .calendar_by_id(&ev.calendar_id)
+                .map_or(accent, |cal| cal.color_rgb);
+            (ev.title.clone(), c)
+        };
         let start_m = drag
             .target_start_time
             .minutes_since_midnight()
@@ -3462,7 +3587,7 @@ impl CalendarView {
                                 .line_height(px((xs_sz * 1.15).round()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(fg))
-                                .child(ev.title.clone()),
+                                .child(title),
                         )
                         .when(h_px >= s(32.0), |el| {
                             el.child(
@@ -3750,8 +3875,10 @@ impl CalendarView {
             let d = mon.add_days(i);
             let is_today = d == self.today;
             let is_drop_col = active_drag.is_some_and(|dr| {
-                matches!(dr.kind, DragKind::MoveTimed | DragKind::ResizeEnd)
-                    && !dr.over_mini_cal
+                matches!(
+                    dr.kind,
+                    DragKind::MoveTimed | DragKind::ResizeEnd | DragKind::CreateTimed
+                ) && !dr.over_mini_cal
                     && dr.target_date == d
             });
             let mut col = div()
@@ -3763,9 +3890,10 @@ impl CalendarView {
                 .when(is_drop_col, |el| el.bg(rgb(drop_wash)))
                 .when(!is_drop_col && is_today, |el| el.bg(rgb(today_wash)));
 
-            // Hour lines & double-click empty slot to create event
+            // Hour lines: double-click or press-and-drag up/down on an empty slot to create an event
             for h_idx in 0..total_hours {
                 let slot_hour = (start_hour as usize + h_idx) as u8;
+                let wk_rect = self.week_grid_rect.clone();
                 col = col.child(
                     div()
                         .id(("wk-slot", (i as usize) * 24 + h_idx))
@@ -3779,14 +3907,17 @@ impl CalendarView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, ev_mouse: &gpui::MouseDownEvent, _w, cx| {
-                                this.active_field = ActiveField::None;
-                                this.search_dropdown_open = false;
-                                this.context_menu = None;
-                                if ev_mouse.click_count >= 2 {
-                                    this.open_new_event_modal_at(d, slot_hour, cx);
-                                } else {
-                                    cx.notify();
-                                }
+                                let mx: f32 = ev_mouse.position.x.into();
+                                let my: f32 = ev_mouse.position.y.into();
+                                this.begin_create_timed_drag(
+                                    d,
+                                    wk_rect.get(),
+                                    mx,
+                                    my,
+                                    ev_mouse.click_count,
+                                    slot_hour,
+                                    cx,
+                                );
                             }),
                         ),
                 );
@@ -3832,9 +3963,12 @@ impl CalendarView {
                 ));
             }
 
-            // Live drop preview ghost in target column
+            // Live drop / drag-to-create preview ghost in target column
             if let Some(dr) = active_drag
-                && matches!(dr.kind, DragKind::MoveTimed | DragKind::ResizeEnd)
+                && matches!(
+                    dr.kind,
+                    DragKind::MoveTimed | DragKind::ResizeEnd | DragKind::CreateTimed
+                )
                 && !dr.over_mini_cal
                 && dr.target_date == d
                 && let Some(ghost) = self.render_timed_drag_ghost(
@@ -4069,6 +4203,7 @@ impl CalendarView {
 
         for h_idx in 0..total_hours {
             let slot_hour = (start_hour as usize + h_idx) as u8;
+            let day_rect = self.day_grid_rect.clone();
             col = col.child(
                 div()
                     .id(("day-slot", h_idx))
@@ -4082,14 +4217,17 @@ impl CalendarView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev_mouse: &gpui::MouseDownEvent, _w, cx| {
-                            this.active_field = ActiveField::None;
-                            this.search_dropdown_open = false;
-                            this.context_menu = None;
-                            if ev_mouse.click_count >= 2 {
-                                this.open_new_event_modal_at(d, slot_hour, cx);
-                            } else {
-                                cx.notify();
-                            }
+                            let mx: f32 = ev_mouse.position.x.into();
+                            let my: f32 = ev_mouse.position.y.into();
+                            this.begin_create_timed_drag(
+                                d,
+                                day_rect.get(),
+                                mx,
+                                my,
+                                ev_mouse.click_count,
+                                slot_hour,
+                                cx,
+                            );
                         }),
                     ),
             );
@@ -4133,7 +4271,10 @@ impl CalendarView {
         }
 
         if let Some(dr) = active_drag
-            && matches!(dr.kind, DragKind::MoveTimed | DragKind::ResizeEnd)
+            && matches!(
+                dr.kind,
+                DragKind::MoveTimed | DragKind::ResizeEnd | DragKind::CreateTimed
+            )
             && !dr.over_mini_cal
             && dr.target_date == d
             && let Some(ghost) = self.render_timed_drag_ghost(
@@ -6979,6 +7120,151 @@ mod tests {
         assert_eq!(persisted.start_date, thu);
         assert_eq!(persisted.start_time, CivilTime { hour: 13, minute: 0 });
         assert_eq!(persisted.end_time, CivilTime { hour: 15, minute: 30 });
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn real_mouse_drag_create_down_and_up_opens_prefilled_modal_and_persists() {
+        let tmp = std::env::temp_dir().join(format!(
+            "renku_cal_mouse_drag_create_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = CalendarStore::new(tmp.clone());
+        let ws = CalendarWorkspace::new_default();
+        store.save_workspace(&ws).unwrap();
+
+        let tue = CivilDate::new(2026, 12, 29).unwrap();
+        let wed = CivilDate::new(2026, 12, 30).unwrap();
+        let thu = CivilDate::new(2026, 12, 31).unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let data_dir = tmp.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1080.0), px(660.0)), cx);
+            let cfg = CalendarLaunchConfig {
+                data_dir: Some(data_dir),
+                e2e_actions_path: None,
+                initial_date: Some(tue),
+                initial_view: CalendarViewMode::Week,
+                demo_mode: false,
+            };
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| CalendarView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                draw(cx);
+                let (grid, start_h, end_h) = handle
+                    .update(cx, |view, _, _| {
+                        (
+                            view.week_grid_rect.get(),
+                            view.grid_start_hour(),
+                            view.grid_end_hour(),
+                        )
+                    })
+                    .unwrap();
+                let col_w = grid.width / 7.0;
+                let total_h = (end_h - start_h + 1) as f32;
+                let hour_h = grid.height / total_h;
+
+                // 1. Hold mouse down on Wednesday 10:00 and slide DOWN to 11:30 -> release opens prefilled modal
+                let wed_x = grid.x + col_w * 2.5;
+                let y_1000 = grid.y + (10.0 - start_h as f32) * hour_h;
+                let y_1130 = grid.y + (11.5 - start_h as f32) * hour_h;
+                dispatch(cx, mouse_down(MouseButton::Left, wed_x, y_1000));
+                dispatch(cx, mouse_move(Some(MouseButton::Left), wed_x, y_1130));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    let dr = view.active_drag().expect("live create drag active");
+                    assert_eq!(dr.kind, DragKind::CreateTimed);
+                    assert_eq!(dr.target_date, wed);
+                    assert_eq!(dr.target_start_time, CivilTime { hour: 10, minute: 0 });
+                    assert_eq!(dr.target_end_time, CivilTime { hour: 11, minute: 30 });
+                });
+                dispatch(cx, mouse_up(MouseButton::Left, wed_x, y_1130));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(view.modal, ActiveModal::EditEvent { editing_uid: None });
+                    assert_eq!(view.event_draft.date_str, "2026-12-30");
+                    assert_eq!(view.event_draft.start_str, "10:00");
+                    assert_eq!(view.event_draft.end_str, "11:30");
+                    view.event_draft.title = "Drag Down Created".to_string();
+                    view.commit_event_draft(cx);
+                });
+                draw(cx);
+
+                // 2. Hold mouse down on Thursday 15:00 and slide UP to 13:45 -> release opens prefilled modal
+                let thu_x = grid.x + col_w * 3.5;
+                let y_1500 = grid.y + (15.0 - start_h as f32) * hour_h;
+                let y_1345 = grid.y + (13.75 - start_h as f32) * hour_h;
+                dispatch(cx, mouse_down(MouseButton::Left, thu_x, y_1500));
+                dispatch(cx, mouse_move(Some(MouseButton::Left), thu_x, y_1345));
+                dispatch(cx, mouse_up(MouseButton::Left, thu_x, y_1345));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(view.modal, ActiveModal::EditEvent { editing_uid: None });
+                    assert_eq!(view.event_draft.date_str, "2026-12-31");
+                    assert_eq!(view.event_draft.start_str, "13:45");
+                    assert_eq!(view.event_draft.end_str, "15:00");
+                    view.event_draft.title = "Drag Up Created".to_string();
+                    view.commit_event_draft(cx);
+                });
+                draw(cx);
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "real mouse drag-to-create test must finish");
+        let reloaded = store.load_workspace().unwrap();
+        let ev1 = reloaded
+            .events
+            .iter()
+            .find(|e| e.title == "Drag Down Created")
+            .expect("downward drag-created event persisted");
+        assert_eq!(ev1.start_date, wed);
+        assert_eq!(ev1.start_time, CivilTime { hour: 10, minute: 0 });
+        assert_eq!(ev1.end_time, CivilTime { hour: 11, minute: 30 });
+
+        let ev2 = reloaded
+            .events
+            .iter()
+            .find(|e| e.title == "Drag Up Created")
+            .expect("upward drag-created event persisted");
+        assert_eq!(ev2.start_date, thu);
+        assert_eq!(ev2.start_time, CivilTime { hour: 13, minute: 45 });
+        assert_eq!(ev2.end_time, CivilTime { hour: 15, minute: 0 });
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -255,6 +255,58 @@ pub fn compute_timed_resize_target(
     Some(CivilTime::from_minutes(snapped_end))
 }
 
+/// Converts a window-relative `mouse_y` inside a timed grid into a 15-minute-snapped `CivilTime`.
+pub fn time_for_grid_y(
+    grid: LayoutRect,
+    start_hour: u16,
+    end_hour: u16,
+    mouse_y: f32,
+) -> Option<CivilTime> {
+    if !grid.is_valid() || end_hour < start_hour || !mouse_y.is_finite() {
+        return None;
+    }
+    let total_hours = u32::from(end_hour - start_hour + 1);
+    let hour_h = grid.height / (total_hours as f32);
+    if !hour_h.is_finite() || hour_h <= 0.0 {
+        return None;
+    }
+    let grid_min_start = start_hour * 60;
+    let grid_max_end = ((end_hour + 1) * 60).min(23 * 60 + 59);
+    let rel_y = mouse_y - grid.y;
+    let raw_min = f32::from(grid_min_start) + (rel_y / hour_h) * 60.0;
+    let snapped = snap_minutes(raw_min, SNAP_MINUTES).clamp(grid_min_start, grid_max_end);
+    Some(CivilTime::from_minutes(snapped))
+}
+
+/// Computes the snapped `(start_time, end_time)` range while holding the mouse down and sliding
+/// either downward or upward from `anchor_time` in a timed day column (enforcing a 15-min floor).
+pub fn compute_timed_create_range(
+    grid: LayoutRect,
+    start_hour: u16,
+    end_hour: u16,
+    anchor_time: CivilTime,
+    mouse_y: f32,
+) -> Option<(CivilTime, CivilTime)> {
+    let cur = time_for_grid_y(grid, start_hour, end_hour, mouse_y)?;
+    let anchor_m = anchor_time.minutes_since_midnight();
+    let cur_m = cur.minutes_since_midnight();
+    let max_m = ((end_hour + 1) * 60).min(23 * 60 + 59);
+    let (start_m, end_m) = if cur_m >= anchor_m {
+        let e = cur_m
+            .max(anchor_m.saturating_add(MIN_EVENT_DURATION_MINUTES))
+            .min(max_m);
+        let s = anchor_m.min(e.saturating_sub(MIN_EVENT_DURATION_MINUTES));
+        (s, e)
+    } else {
+        let s = cur_m;
+        let e = anchor_m
+            .max(s.saturating_add(MIN_EVENT_DURATION_MINUTES))
+            .min(max_m);
+        (s, e)
+    };
+    Some((CivilTime::from_minutes(start_m), CivilTime::from_minutes(end_m)))
+}
+
 /// Computes the target start date while dragging an all-day event horizontally across the Week strip.
 pub fn compute_allday_move_target(
     strip: LayoutRect,
@@ -314,6 +366,38 @@ mod tests {
         assert_eq!(date, CivilDate::new(2026, 12, 31).unwrap());
         assert_eq!(st, CivilTime { hour: 10, minute: 30 });
         assert_eq!(et, CivilTime { hour: 12, minute: 0 });
+    }
+
+    #[test]
+    fn compute_timed_create_range_handles_downward_upward_and_clamping() {
+        let grid = LayoutRect {
+            x: 100.0,
+            y: 200.0,
+            width: 700.0,
+            height: 440.0, // 11 hours (08:00..19:00) -> 40px/hour
+        };
+        let anchor = CivilTime { hour: 11, minute: 0 };
+
+        // Dragging downward to 12:30 (4.5h after 08:00 -> y = 200 + 180 = 380)
+        let (s_down, e_down) =
+            compute_timed_create_range(grid, GRID_START_HOUR, GRID_END_HOUR, anchor, 380.0)
+                .unwrap();
+        assert_eq!(s_down, CivilTime { hour: 11, minute: 0 });
+        assert_eq!(e_down, CivilTime { hour: 12, minute: 30 });
+
+        // Dragging upward to 09:45 (1.75h after 08:00 -> y = 200 + 70 = 270)
+        let (s_up, e_up) =
+            compute_timed_create_range(grid, GRID_START_HOUR, GRID_END_HOUR, anchor, 270.0)
+                .unwrap();
+        assert_eq!(s_up, CivilTime { hour: 9, minute: 45 });
+        assert_eq!(e_up, CivilTime { hour: 11, minute: 0 });
+
+        // Zero movement still yields minimum 15-min duration
+        let (s_min, e_min) =
+            compute_timed_create_range(grid, GRID_START_HOUR, GRID_END_HOUR, anchor, 320.0)
+                .unwrap();
+        assert_eq!(s_min, CivilTime { hour: 11, minute: 0 });
+        assert_eq!(e_min, CivilTime { hour: 11, minute: 15 });
     }
 
     #[test]

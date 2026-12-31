@@ -299,6 +299,13 @@ marker $WORK/markers/m_drag_moved.txt
 cmd drag-resize-selected 12:15
 sleep 300
 marker $WORK/markers/m_drag_resized.txt
+cmd drag-create 2026-12-30 13:30 15:00
+sleep 300
+type Drag Created Entry
+sleep 200
+key enter
+sleep 400
+marker $WORK/markers/m_drag_created.txt
 sleep 400
 cmd quit
 EOF
@@ -313,6 +320,9 @@ EOF
 
   wait_marker "$WORK/markers/m_drag_resized.txt" 20
   grep -q "selected=2026-12-31 10:30..12:15" "$WORK/markers/m_drag_resized.txt"
+
+  wait_marker "$WORK/markers/m_drag_created.txt" 20
+  grep -q "selected=2026-12-30 13:30..15:00" "$WORK/markers/m_drag_created.txt"
   wait "$PID" 2>/dev/null || true
 
   local LIST_JSON
@@ -321,6 +331,10 @@ EOF
   echo "$LIST_JSON" | grep -q '"2026-12-31"'
   echo "$LIST_JSON" | grep -q '"10:30"'
   echo "$LIST_JSON" | grep -q '"12:15"'
+  echo "$LIST_JSON" | grep -q '"Drag Created Entry"'
+  echo "$LIST_JSON" | grep -q '"2026-12-30"'
+  echo "$LIST_JSON" | grep -q '"13:30"'
+  echo "$LIST_JSON" | grep -q '"15:00"'
 }
 
 case_calendar_edit_and_delete_with_confirmation() {
