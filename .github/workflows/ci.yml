@@ -140,7 +140,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           LATEST_TAG="$(git tag -l --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
           EXACT_TAG="$(git tag --points-at HEAD --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
-          if [[ -n "$EXACT_TAG" ]]; then
+          if [[ -n "$EXACT_TAG" && "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]]; then
             VERSION="${EXACT_TAG#v}"
           elif [[ -z "$LATEST_TAG" ]]; then
             VERSION="0.1.0"
