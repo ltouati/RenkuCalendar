@@ -8077,9 +8077,10 @@ impl CalendarView {
                     .min_h(px(0.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.modal_scroll)
+                    .pb(px(s(4.0)))
                     .flex()
                     .flex_col()
-                    .gap(px(s(10.0)))
+                    .gap(px(s(7.0)))
                     .child(input_row(
                         "ev-in-title",
                         self.tr("Title").to_string(),
@@ -8857,14 +8858,14 @@ impl CalendarView {
                 div()
                     .w(px(s(476.0)))
                     .max_h(px(max_modal_h))
-                    .p(px(s(18.0)))
+                    .p(px(s(16.0)))
                     .rounded(px(9.0))
                     .bg(rgb(bg_card))
                     .border_1()
                     .border_color(rgb(border))
                     .flex()
                     .flex_col()
-                    .gap(px(s(10.0)))
+                    .gap(px(s(8.0)))
                     .child(header_bar)
                     .child(body_col)
                     .child(
