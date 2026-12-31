@@ -42,8 +42,8 @@ use renku_calendar_core::rrule::{Frequency, RecurrenceRule};
 use renku_calendar_core::secret::{SecretString, random_uuid_v4};
 use renku_calendar_core::store::CalendarStore;
 use renku_calendar_core::sync::{
-    ParsedUrl, apply_remote_outcome, sync_account_with_store, sync_event_delete, sync_event_move,
-    sync_event_upsert,
+    ParsedUrl, apply_remote_outcome, merge_synced_workspace, sync_account_with_store,
+    sync_event_delete, sync_event_move, sync_event_upsert,
 };
 use renku_calendar_core::ui_common::{
     E2eAction, lerp_rgb, parse_e2e_actions, soft_tint_rgb, write_e2e_marker,
@@ -381,6 +381,24 @@ impl CalendarView {
                     }
                     cx.background_executor()
                         .timer(Duration::from_secs(30))
+                        .await;
+                }
+            })
+            .detach();
+
+            // Automatic background remote sync: initial quiet refresh 2s after launch, then
+            // every 2 minutes so edits/deletions from other devices appear automatically.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                loop {
+                    let keep = this
+                        .update(cx, |v, cx| v.trigger_sync_all_inner(true, cx))
+                        .is_ok();
+                    if !keep {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_secs(120))
                         .await;
                 }
             })
@@ -1256,6 +1274,10 @@ impl CalendarView {
     }
 
     fn trigger_sync_all(&mut self, cx: &mut Context<Self>) {
+        self.trigger_sync_all_inner(false, cx);
+    }
+
+    fn trigger_sync_all_inner(&mut self, quiet: bool, cx: &mut Context<Self>) {
         if self.demo_mode || self.syncing {
             return;
         }
@@ -1267,15 +1289,24 @@ impl CalendarView {
             .map(|a| a.id.clone())
             .collect();
         if remote_ids.is_empty() {
-            let msg = self.tr("No remote accounts configured.").to_string();
-            self.show_toast(msg);
-            cx.notify();
+            if !quiet {
+                let msg = self.tr("No remote accounts configured.").to_string();
+                self.show_toast(msg);
+                cx.notify();
+            }
+            return;
+        }
+        if quiet
+            && matches!(
+                renku_calendar_core::keychain::probe_keychain_quiet(Some(self.store.root())),
+                renku_calendar_core::keychain::KeychainState::Locked(_)
+            )
+        {
             return;
         }
         self.syncing = true;
         let root = self.store.root().to_path_buf();
         let mut ws_clone = self.workspace.clone();
-        let remote_ids_copy = remote_ids.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -1284,11 +1315,13 @@ impl CalendarView {
                     let mut total_ev = 0usize;
                     let mut total_tasks = 0usize;
                     let mut last_err: Option<String> = None;
+                    let mut succeeded_ids: Vec<String> = Vec::new();
                     for aid in &remote_ids {
                         match sync_account_with_store(&mut ws_clone, &st, aid) {
                             Ok(rep) => {
                                 total_ev += rep.events_synced;
                                 total_tasks += rep.tasks_synced;
+                                succeeded_ids.push(aid.clone());
                             }
                             Err(e) => {
                                 if let Some(acc) =
@@ -1300,104 +1333,34 @@ impl CalendarView {
                             }
                         }
                     }
-                    (ws_clone, total_ev, total_tasks, last_err)
+                    (ws_clone, succeeded_ids, total_ev, total_tasks, last_err)
                 })
                 .await;
 
             let _ = this.update(cx, |v, cx| {
                 v.syncing = false;
-                let synced_ws = result.0;
-                // Merge only synced remote accounts' calendars, events, and tasks so live local UI edits are never clobbered.
-                for aid in &remote_ids_copy {
-                    if let Some(src_acc) = synced_ws.account_by_id(aid)
-                        && let Some(dst_acc) = v.workspace.accounts.iter_mut().find(|a| a.id == *aid)
-                    {
-                        dst_acc.last_sync_unix = src_acc.last_sync_unix;
-                        dst_acc.last_sync_error = src_acc.last_sync_error.clone();
-                    }
-                    for cal in synced_ws.calendars.iter().filter(|c| c.account_id == *aid) {
-                        if let Some(dst) = v.workspace.calendars.iter_mut().find(|c| c.id == cal.id)
-                        {
-                            dst.name = cal.name.clone();
-                            dst.color_rgb = cal.color_rgb;
-                            dst.remote_href = cal.remote_href.clone();
-                        } else {
-                            v.workspace.calendars.push(cal.clone());
-                        }
-                    }
-                    for list in synced_ws.task_lists.iter().filter(|l| l.account_id == *aid) {
-                        if let Some(dst) =
-                            v.workspace.task_lists.iter_mut().find(|l| l.id == list.id)
-                        {
-                            dst.name = list.name.clone();
-                            dst.color_rgb = list.color_rgb;
-                            dst.remote_href = list.remote_href.clone();
-                        } else {
-                            v.workspace.task_lists.push(list.clone());
-                        }
-                    }
-                }
-                let remote_cal_ids: Vec<String> = v
-                    .workspace
-                    .calendars
-                    .iter()
-                    .filter(|c| remote_ids_copy.contains(&c.account_id))
-                    .map(|c| c.id.clone())
-                    .collect();
-                for ev in synced_ws
-                    .events
-                    .into_iter()
-                    .filter(|e| remote_cal_ids.contains(&e.calendar_id))
-                {
-                    if let Some(dst) = v
-                        .workspace
-                        .events
-                        .iter_mut()
-                        .find(|e| e.calendar_id == ev.calendar_id && e.uid == ev.uid)
-                    {
-                        *dst = ev;
-                    } else {
-                        v.workspace.events.push(ev);
-                    }
-                }
-                let remote_list_ids: Vec<String> = v
-                    .workspace
-                    .task_lists
-                    .iter()
-                    .filter(|l| remote_ids_copy.contains(&l.account_id))
-                    .map(|l| l.id.clone())
-                    .collect();
-                for tk in synced_ws
-                    .tasks
-                    .into_iter()
-                    .filter(|t| remote_list_ids.contains(&t.list_id))
-                {
-                    if let Some(dst) = v
-                        .workspace
-                        .tasks
-                        .iter_mut()
-                        .find(|t| t.list_id == tk.list_id && t.uid == tk.uid)
-                    {
-                        *dst = tk;
-                    } else {
-                        v.workspace.tasks.push(tk);
-                    }
-                }
+                let (synced_ws, succeeded_ids, total_ev, total_tasks, last_err) = result;
+                merge_synced_workspace(&mut v.workspace, synced_ws, &succeeded_ids);
                 if let Err(save_err) = v.store.save_workspace(&v.workspace) {
                     v.show_toast(save_err);
-                } else if let Some(err) = result.3 {
-                    v.show_toast(err);
-                } else {
-                    let msg = v.tr_fmt(
-                        "Synced {events} events, {tasks} tasks.",
-                        &[
-                            ("{events}", &result.1.to_string()),
-                            ("{tasks}", &result.2.to_string()),
-                        ],
-                    );
-                    v.show_toast(msg);
+                } else if !quiet {
+                    if let Some(err) = last_err {
+                        v.show_toast(err);
+                    } else {
+                        let msg = v.tr_fmt(
+                            "Synced {events} events, {tasks} tasks.",
+                            &[
+                                ("{events}", &total_ev.to_string()),
+                                ("{tasks}", &total_tasks.to_string()),
+                            ],
+                        );
+                        v.show_toast(msg);
+                    }
                 }
-                if v.selected_event_uid.is_none() {
+                if v.selected_event_uid
+                    .as_deref()
+                    .is_none_or(|uid| v.workspace.event_by_uid(uid).is_none())
+                {
                     v.selected_event_uid = v.workspace.events.first().map(|e| e.uid.clone());
                 }
                 v.rebuild_menus();
@@ -1900,6 +1863,7 @@ impl CalendarView {
                     self.close_modal();
                     cx.notify();
                 }
+                "sync-now" => self.trigger_sync_all(cx),
                 "quit" => self.dispatch_cmd(CalCmd::Quit, cx),
                 other => {
                     if let Some(rest) = other.strip_prefix("drag-move-selected ") {

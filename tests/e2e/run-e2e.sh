@@ -135,6 +135,35 @@ case_live_mock_google_icloud_caldav_sync() {
   EV_AFTER_DEL="$(/boot/system/bin/renku-calendar list --data-dir "$WORK/data" --from 2026-12-28 --to 2027-01-05 --json)"
   ! echo "$EV_AFTER_DEL" | grep -q '"Google Standup Edited"'
 
+  # 4. Simulate remote deletion on another iCloud device while GUI holds stale event -> GUI sync-now must remove it!
+  local SYNC_GUI_DIR="$WORK/gui_remote_del"
+  rm -rf "$SYNC_GUI_DIR" && mkdir -p "$SYNC_GUI_DIR"
+  chmod 0700 "$SYNC_GUI_DIR"
+  /boot/system/bin/renku-calendar icloud-auth --data-dir "$SYNC_GUI_DIR" \
+    --name "Apple iCloud" --email "alex@icloud.com" \
+    --url "http://127.0.0.1:18443/icloud/" --password-env MOCK_ICLOUD_PASS
+  /boot/system/bin/renku-calendar sync --data-dir "$SYNC_GUI_DIR" --json > /dev/null
+  # Delete dav-ev-1 directly on the mock server (via CLI on $WORK/data) so $SYNC_GUI_DIR still has it cached locally
+  /boot/system/bin/renku-calendar delete --data-dir "$WORK/data" --uid "dav-ev-1"
+  local SYNC_ACT="$WORK/markers/cal_remote_del.actions"
+  rm -f "$WORK/markers/m_remote_del.txt"
+  cat > "$SYNC_ACT" <<EOF
+sleep 800
+cmd sync-now
+sleep 1200
+marker $WORK/markers/m_remote_del.txt
+cmd quit
+EOF
+  /boot/system/apps/Calendar --data-dir "$SYNC_GUI_DIR" --date 2026-12-29 --view week --light --locale en \
+    --e2e-actions "$SYNC_ACT" < /dev/null > /tmp/cal_remote_del.log 2>&1 &
+  local GUI_PID=$!
+  e2e_wait_proc "apps/Calendar" 15
+  wait_marker "$WORK/markers/m_remote_del.txt" 20
+  wait "$GUI_PID" 2>/dev/null || true
+  local AFTER_GUI_SYNC
+  AFTER_GUI_SYNC="$(/boot/system/bin/renku-calendar list --data-dir "$SYNC_GUI_DIR" --from 2026-12-28 --to 2027-01-05 --json)"
+  ! echo "$AFTER_GUI_SYNC" | grep -q '"Release Sync (CalDAV)"'
+
   TASK_JSON="$(/boot/system/bin/renku-tasks list --data-dir "$WORK/data" --filter all --json)"
   echo "$TASK_JSON" | grep -q 'Verify iCloud & CalDAV VTODO sync'
 

@@ -1262,10 +1262,17 @@ fn sync_icloud_account(
                 });
             }
             if let Some((_, tasks)) = tasks_by_cal.iter().find(|(u, _)| u == &full_col_url) {
+                let mut seen_task_uids = std::collections::HashSet::new();
                 for task in tasks.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
+                    seen_task_uids.insert(task.uid.clone());
                     upsert_task(ws, task);
                     report.tasks_synced += 1;
                 }
+                ws.tasks.retain(|t| {
+                    t.list_id != list_id
+                        || seen_task_uids.contains(&t.uid)
+                        || t.remote_href.is_empty()
+                });
             }
         }
     }
@@ -1461,6 +1468,7 @@ fn sync_caldav_account(
             if !(200..300).contains(&r.status) {
                 return Err(format!("CalDAV VTODO REPORT failed (HTTP {})", r.status));
             }
+            let mut seen_task_uids = std::collections::HashSet::new();
             for res in parse_dav_resources(&r.body_text())
                 .into_iter()
                 .take(MAX_RESOURCES_PER_COLLECTION)
@@ -1469,10 +1477,16 @@ fn sync_caldav_account(
                 for mut task in parsed.tasks {
                     task.etag = sanitize_display_text(&res.etag, false);
                     task.remote_href = sanitize_display_text(&res.href, false);
+                    seen_task_uids.insert(task.uid.clone());
                     upsert_task(ws, task);
                     report.tasks_synced += 1;
                 }
             }
+            ws.tasks.retain(|t| {
+                t.list_id != list_id
+                    || seen_task_uids.contains(&t.uid)
+                    || t.remote_href.is_empty()
+            });
         }
     }
 
@@ -1662,6 +1676,152 @@ fn sync_ics_subscription(
 }
 
 /// Upserts strictly scoped to `(calendar_id, uid)` so one calendar cannot overwrite another.
+/// Merges synced remote account state from `synced` into the live `live` workspace:
+/// - Updates account metadata, calendars, task lists, events, and tasks for every account
+///   in `succeeded_accounts`.
+/// - **Removes** remote events and tasks (as well as deleted remote calendars/lists) that
+///   disappeared from `synced` on the server, while preserving local-only accounts, accounts
+///   whose sync failed, and unsynced brand-new local drafts (`remote_href.is_empty()`).
+pub fn merge_synced_workspace(
+    live: &mut CalendarWorkspace,
+    synced: CalendarWorkspace,
+    succeeded_accounts: &[String],
+) {
+    use std::collections::HashSet;
+
+    // Always mirror last_sync_unix / last_sync_error for all accounts (including failed ones)
+    for src_acc in &synced.accounts {
+        if let Some(dst_acc) = live.accounts.iter_mut().find(|a| a.id == src_acc.id) {
+            dst_acc.last_sync_unix = src_acc.last_sync_unix;
+            dst_acc.last_sync_error = src_acc.last_sync_error.clone();
+        }
+    }
+
+    if succeeded_accounts.is_empty() {
+        return;
+    }
+    let ok_set: HashSet<&str> = succeeded_accounts.iter().map(String::as_str).collect();
+
+    // 1. Reconcile calendars & task lists for succeeded accounts (upsert + prune deleted collections)
+    let synced_cal_ids: HashSet<String> = synced
+        .calendars
+        .iter()
+        .filter(|c| ok_set.contains(c.account_id.as_str()))
+        .map(|c| c.id.clone())
+        .collect();
+    for cal in synced
+        .calendars
+        .iter()
+        .filter(|c| ok_set.contains(c.account_id.as_str()))
+    {
+        if let Some(dst) = live.calendars.iter_mut().find(|c| c.id == cal.id) {
+            dst.name = cal.name.clone();
+            dst.color_rgb = cal.color_rgb;
+            dst.read_only = cal.read_only;
+            dst.remote_href = cal.remote_href.clone();
+        } else {
+            live.calendars.push(cal.clone());
+        }
+    }
+    live.calendars
+        .retain(|c| !ok_set.contains(c.account_id.as_str()) || synced_cal_ids.contains(&c.id));
+
+    let synced_list_ids: HashSet<String> = synced
+        .task_lists
+        .iter()
+        .filter(|l| ok_set.contains(l.account_id.as_str()))
+        .map(|l| l.id.clone())
+        .collect();
+    for list in synced
+        .task_lists
+        .iter()
+        .filter(|l| ok_set.contains(l.account_id.as_str()))
+    {
+        if let Some(dst) = live.task_lists.iter_mut().find(|l| l.id == list.id) {
+            dst.name = list.name.clone();
+            dst.color_rgb = list.color_rgb;
+            dst.remote_href = list.remote_href.clone();
+        } else {
+            live.task_lists.push(list.clone());
+        }
+    }
+    live.task_lists
+        .retain(|l| !ok_set.contains(l.account_id.as_str()) || synced_list_ids.contains(&l.id));
+
+    // 2. Reconcile events for succeeded accounts: PRUNE remote deletions + UPSERT remote changes
+    let all_live_succeeded_cals: HashSet<String> = live
+        .calendars
+        .iter()
+        .filter(|c| ok_set.contains(c.account_id.as_str()))
+        .map(|c| c.id.clone())
+        .collect();
+    let synced_ev_keys: HashSet<(String, String)> = synced
+        .events
+        .iter()
+        .filter(|e| synced_cal_ids.contains(&e.calendar_id))
+        .map(|e| (e.calendar_id.clone(), e.uid.clone()))
+        .collect();
+    live.events.retain(|e| {
+        if !all_live_succeeded_cals.contains(&e.calendar_id) {
+            // Also drop events orphaned from a deleted remote calendar of a succeeded account
+            return live.calendars.iter().any(|c| c.id == e.calendar_id);
+        }
+        synced_ev_keys.contains(&(e.calendar_id.clone(), e.uid.clone()))
+            || e.remote_href.is_empty()
+    });
+    for ev in synced
+        .events
+        .into_iter()
+        .filter(|e| synced_cal_ids.contains(&e.calendar_id))
+    {
+        if let Some(dst) = live
+            .events
+            .iter_mut()
+            .find(|e| e.calendar_id == ev.calendar_id && e.uid == ev.uid)
+        {
+            *dst = ev;
+        } else {
+            live.events.push(ev);
+        }
+    }
+
+    // 3. Reconcile tasks for succeeded accounts: PRUNE remote deletions + UPSERT remote changes
+    let all_live_succeeded_lists: HashSet<String> = live
+        .task_lists
+        .iter()
+        .filter(|l| ok_set.contains(l.account_id.as_str()))
+        .map(|l| l.id.clone())
+        .collect();
+    let synced_task_keys: HashSet<(String, String)> = synced
+        .tasks
+        .iter()
+        .filter(|t| synced_list_ids.contains(&t.list_id))
+        .map(|t| (t.list_id.clone(), t.uid.clone()))
+        .collect();
+    live.tasks.retain(|t| {
+        if !all_live_succeeded_lists.contains(&t.list_id) {
+            return live.task_lists.iter().any(|l| l.id == t.list_id);
+        }
+        synced_task_keys.contains(&(t.list_id.clone(), t.uid.clone()))
+            || t.remote_href.is_empty()
+    });
+    for tk in synced
+        .tasks
+        .into_iter()
+        .filter(|t| synced_list_ids.contains(&t.list_id))
+    {
+        if let Some(dst) = live
+            .tasks
+            .iter_mut()
+            .find(|t| t.list_id == tk.list_id && t.uid == tk.uid)
+        {
+            *dst = tk;
+        } else {
+            live.tasks.push(tk);
+        }
+    }
+}
+
 fn upsert_event(ws: &mut CalendarWorkspace, ev: CalendarEvent) {
     if let Some(existing) = ws
         .events
@@ -2559,5 +2719,121 @@ mod tests {
 
         server.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_synced_workspace_propagates_remote_icloud_deletions_and_edits() {
+        let day = CivilDate::new(2026, 12, 31).unwrap();
+        let mut live = CalendarWorkspace::new_default();
+        live.accounts.push(CalendarAccount {
+            id: "acc-ic".to_string(),
+            provider: AccountProvider::AppleIcloud,
+            display_name: "iCloud".to_string(),
+            username: "alex@icloud.com".to_string(),
+            server_url: "https://caldav.icloud.com/".to_string(),
+            oauth_client_id: String::new(),
+            sync_tasks: true,
+            last_sync_unix: 0,
+            last_sync_error: None,
+        });
+        live.calendars.push(CalendarSource {
+            id: "dav-ic-home".to_string(),
+            account_id: "acc-ic".to_string(),
+            name: "Home".to_string(),
+            color_rgb: COLOR_GREEN,
+            visible: true,
+            remote_href: "https://p72-caldav.icloud.com/1/calendars/personal/".to_string(),
+            sync_token: String::new(),
+            read_only: false,
+        });
+        live.task_lists.push(TaskList {
+            id: "davlist-ic-home".to_string(),
+            account_id: "acc-ic".to_string(),
+            name: "Home".to_string(),
+            color_rgb: COLOR_GREEN,
+            remote_href: "https://p72-caldav.icloud.com/1/calendars/personal/".to_string(),
+        });
+
+        // Local-only event (must stay untouched)
+        let local_ev = CalendarEvent::new(
+            "cal-personal",
+            "Local Keep",
+            day,
+            crate::datetime::CivilTime::new(9, 0).unwrap(),
+            day,
+            crate::datetime::CivilTime::new(10, 0).unwrap(),
+        )
+        .unwrap();
+        live.events.push(local_ev);
+
+        // Two synced iCloud events + one unsynced draft
+        let mut ic_keep = CalendarEvent::new(
+            "dav-ic-home",
+            "Original Title",
+            day,
+            crate::datetime::CivilTime::new(11, 0).unwrap(),
+            day,
+            crate::datetime::CivilTime::new(12, 0).unwrap(),
+        )
+        .unwrap();
+        ic_keep.uid = "ic-ev-edit".to_string();
+        ic_keep.remote_href = "/1/calendars/personal/ic-ev-edit.ics".to_string();
+
+        let mut ic_del = CalendarEvent::new(
+            "dav-ic-home",
+            "Deleted On iPhone",
+            day,
+            crate::datetime::CivilTime::new(14, 0).unwrap(),
+            day,
+            crate::datetime::CivilTime::new(15, 0).unwrap(),
+        )
+        .unwrap();
+        ic_del.uid = "ic-ev-deleted".to_string();
+        ic_del.remote_href = "/1/calendars/personal/ic-ev-deleted.ics".to_string();
+
+        let mut ic_draft = CalendarEvent::new(
+            "dav-ic-home",
+            "Unsynced Draft",
+            day,
+            crate::datetime::CivilTime::new(16, 0).unwrap(),
+            day,
+            crate::datetime::CivilTime::new(17, 0).unwrap(),
+        )
+        .unwrap();
+        ic_draft.uid = "ic-ev-draft".to_string();
+
+        live.events.push(ic_keep.clone());
+        live.events.push(ic_del);
+        live.events.push(ic_draft);
+
+        let mut ic_task_del = TaskItem::new("davlist-ic-home", "Deleted Remote Task").unwrap();
+        ic_task_del.uid = "ic-task-del".to_string();
+        ic_task_del.remote_href = "/1/calendars/personal/ic-task-del.ics".to_string();
+        live.tasks.push(ic_task_del);
+
+        // Simulate synced workspace after another device edited ic-ev-edit and deleted ic-ev-deleted + ic-task-del
+        let mut synced = live.clone();
+        synced.events.retain(|e| e.uid != "ic-ev-deleted");
+        if let Some(e) = synced.event_by_uid_mut("ic-ev-edit") {
+            e.title = "Edited On iPhone".to_string();
+        }
+        synced.tasks.retain(|t| t.uid != "ic-task-del");
+
+        merge_synced_workspace(&mut live, synced, &["acc-ic".to_string()]);
+
+        assert!(live.events.iter().any(|e| e.title == "Local Keep"));
+        assert!(live.events.iter().any(|e| e.title == "Unsynced Draft"));
+        assert_eq!(
+            live.event_by_uid("ic-ev-edit").unwrap().title,
+            "Edited On iPhone"
+        );
+        assert!(
+            live.event_by_uid("ic-ev-deleted").is_none(),
+            "remotely deleted iCloud event must be removed on refresh!"
+        );
+        assert!(
+            live.task_by_uid("ic-task-del").is_none(),
+            "remotely deleted iCloud task must be removed on refresh!"
+        );
     }
 }

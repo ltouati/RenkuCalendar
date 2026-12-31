@@ -569,6 +569,15 @@ pub fn probe_keychain(data_dir: Option<&Path>) -> KeychainState {
     probe_keychain_with(&sock, require_vault, request_interactive_unlock_or_approval)
 }
 
+/// Non-interactive probe used by silent background auto-sync so it never pops an
+/// unsolicited unlock prompt while the user is working in another app.
+pub fn probe_keychain_quiet(data_dir: Option<&Path>) -> KeychainState {
+    let sock = default_passwords_socket_path();
+    let require_vault = std::env::var("RENKU_PASSWORDS_REQUIRE").ok().as_deref() == Some("1")
+        || data_dir.is_some_and(is_vault_storage_active);
+    probe_keychain_with(&sock, require_vault, |_app, _sock| false)
+}
+
 fn probe_keychain_with<F>(sock: &Path, require_vault: bool, mut prompt: F) -> KeychainState
 where
     F: FnMut(&str, &Path) -> bool,
