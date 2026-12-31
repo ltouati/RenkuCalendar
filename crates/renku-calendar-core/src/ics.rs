@@ -9,7 +9,7 @@ use crate::datetime::{CivilDate, CivilDateTime, CivilTime, now_unix_secs};
 use crate::fs_util::sanitize_display_text;
 use crate::model::{
     AttendeeStatus, CalendarEvent, EventAttendee, Subtask, TaskItem, TaskPriority,
-    extract_meeting_url,
+    extract_meeting_url, merge_attendee_into, normalize_attendee_name,
 };
 use crate::rrule::RecurrenceRule;
 use crate::secret::random_uuid_v4;
@@ -392,14 +392,8 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
                         }
                     }
                     "ATTENDEE" => {
-                        if ev.attendees.len() < 128
-                            && let Some(att) = parse_ics_attendee(params_raw, val)
-                            && !ev
-                                .attendees
-                                .iter()
-                                .any(|a| a.email.eq_ignore_ascii_case(&att.email))
-                        {
-                            ev.attendees.push(att);
+                        if let Some(att) = parse_ics_attendee(params_raw, val) {
+                            merge_attendee_into(&mut ev.attendees, att);
                         }
                     }
                     "ORGANIZER" => {
@@ -544,12 +538,23 @@ fn extract_ics_param(params_raw: &str, key_upper: &str) -> Option<String> {
 }
 
 fn parse_ics_attendee(params_raw: &str, val: &str) -> Option<EventAttendee> {
-    let email = strip_mailto(val);
-    if email.is_empty() || !email.contains('@') {
+    let raw_val_email = strip_mailto(val);
+    let email = if raw_val_email.contains('@') {
+        raw_val_email
+    } else {
+        let param_email = extract_ics_param(params_raw, "EMAIL")?;
+        let stripped = strip_mailto(&param_email);
+        if stripped.contains('@') {
+            stripped
+        } else {
+            return None;
+        }
+    };
+    if email.is_empty() {
         return None;
     }
     let name = extract_ics_param(params_raw, "CN")
-        .map(|s| sanitize_display_text(&s, false))
+        .map(|s| normalize_attendee_name(&s, &email))
         .unwrap_or_default();
     let status = extract_ics_param(params_raw, "PARTSTAT")
         .map(|s| AttendeeStatus::parse(&s))
@@ -985,5 +990,26 @@ END:VCALENDAR\r\n";
             .unwrap();
         assert_eq!(ov.title, "Moved Standup");
         assert!(ov.rrule.is_none());
+    }
+
+    #[test]
+    fn merges_duplicate_email_attendees_preferring_full_name_and_explicit_status() {
+        let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:dup-att-1\r\nSUMMARY:Team Sync\r\nDTSTART:20261229T100000Z\r\nDTEND:20261229T110000Z\r\n\
+ATTENDEE;PARTSTAT=ACCEPTED;X-RENKU-SELF=1:mailto:lionel@example.com\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=\"Lionel Touati\":mailto:LIONEL@example.com\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=\"'sylvie@example.com'\":mailto:sylvie@example.com\r\n\
+ATTENDEE;PARTSTAT=TENTATIVE;CN=\"'Leveau Sylvie'\";EMAIL=\"sylvie@example.com\":urn:uuid:12345\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let parsed = parse_ics(raw, "cal-work", "list-work");
+        assert_eq!(parsed.events.len(), 1);
+        let atts = &parsed.events[0].attendees;
+        assert_eq!(atts.len(), 2);
+        assert_eq!(atts[0].email, "lionel@example.com");
+        assert_eq!(atts[0].name, "Lionel Touati");
+        assert_eq!(atts[0].status, AttendeeStatus::Accepted);
+        assert!(atts[0].is_self);
+        assert_eq!(atts[1].email, "sylvie@example.com");
+        assert_eq!(atts[1].name, "Leveau Sylvie");
+        assert_eq!(atts[1].status, AttendeeStatus::Tentative);
     }
 }

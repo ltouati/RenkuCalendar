@@ -209,6 +209,74 @@ impl AttendeeStatus {
     }
 }
 
+/// Cleans an attendee display name (stripping control chars and Outlook/Exchange
+/// outer quotes) and returns an empty string when the name is blank or merely
+/// repeats the attendee's email address.
+pub fn normalize_attendee_name(name: &str, email: &str) -> String {
+    let mut clean = sanitize_display_text(name.trim(), false);
+    loop {
+        let trimmed = clean.trim();
+        let stripped = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')));
+        match stripped {
+            Some(inner) if inner.len() < trimmed.len() => clean = inner.trim().to_string(),
+            _ => {
+                clean = trimmed.to_string();
+                break;
+            }
+        }
+    }
+    if clean.is_empty() || clean.eq_ignore_ascii_case(email.trim()) {
+        String::new()
+    } else {
+        clean
+    }
+}
+
+/// Inserts `incoming` into `list`, merging entries that share the same email
+/// address (case-insensitively) so only one participant is kept: prefers the
+/// real human full name over an empty or email-only name, preserves `is_self`,
+/// and prefers an explicit RSVP (`Accepted` / `Tentative` / `Declined`) over
+/// `NeedsAction`.
+pub fn merge_attendee_into(list: &mut Vec<EventAttendee>, mut incoming: EventAttendee) {
+    incoming.email = sanitize_display_text(incoming.email.trim(), false);
+    if incoming.email.is_empty() {
+        return;
+    }
+    incoming.name = normalize_attendee_name(&incoming.name, &incoming.email);
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|a| a.email.eq_ignore_ascii_case(&incoming.email))
+    {
+        existing.name = normalize_attendee_name(&existing.name, &existing.email);
+        if existing.name.is_empty() && !incoming.name.is_empty() {
+            existing.name = incoming.name;
+        }
+        existing.is_self |= incoming.is_self;
+        if existing.status == AttendeeStatus::NeedsAction
+            && incoming.status != AttendeeStatus::NeedsAction
+        {
+            existing.status = incoming.status;
+        }
+        return;
+    }
+    if list.len() < 128 {
+        list.push(incoming);
+    }
+}
+
+/// Deduplicates an attendee list by case-insensitive email address, keeping the
+/// entry with the real human full name and merging `is_self` and RSVP status.
+pub fn deduplicate_attendees(attendees: Vec<EventAttendee>) -> Vec<EventAttendee> {
+    let mut out = Vec::with_capacity(attendees.len());
+    for att in attendees {
+        merge_attendee_into(&mut out, att);
+    }
+    out
+}
+
 /// Validates and normalizes an attendee email address (rejects whitespace, control chars,
 /// angle brackets, separators, or malformed domains).
 pub fn validate_attendee_email(raw: &str) -> Option<String> {
@@ -1035,10 +1103,15 @@ impl CalendarWorkspace {
         if self.is_event_read_only(uid) {
             return Err(EventEditError::ReadOnlyCalendar);
         }
-        let ev = self.event_by_uid_mut(uid).ok_or(EventEditError::NotFound)?;
         let email_lc = self_email
             .map(|e| e.trim().to_ascii_lowercase())
             .filter(|e| !e.is_empty());
+        let known_name = email_lc
+            .as_deref()
+            .and_then(|e| self.known_name_for_email(e))
+            .unwrap_or_default();
+        let ev = self.event_by_uid_mut(uid).ok_or(EventEditError::NotFound)?;
+        ev.attendees = deduplicate_attendees(std::mem::take(&mut ev.attendees));
         if let Some(att) = ev.attendees.iter_mut().find(|a| {
             a.is_self
                 || email_lc
@@ -1047,10 +1120,13 @@ impl CalendarWorkspace {
         }) {
             att.status = status;
             att.is_self = true;
+            if att.name.is_empty() && !known_name.is_empty() {
+                att.name = known_name;
+            }
         } else if let Some(email) = email_lc {
             ev.attendees.push(EventAttendee {
                 email,
-                name: String::new(),
+                name: known_name,
                 status,
                 is_self: true,
             });
@@ -1064,6 +1140,39 @@ impl CalendarWorkspace {
         }
         ev.modified_unix = now_unix_secs();
         Ok(ev.clone())
+    }
+
+    /// Looks up a clean human display name for `email` from any attendee across the workspace.
+    pub fn known_name_for_email(&self, email: &str) -> Option<String> {
+        let target = email.trim();
+        if target.is_empty() {
+            return None;
+        }
+        for ev in &self.events {
+            for att in &ev.attendees {
+                if att.email.eq_ignore_ascii_case(target) {
+                    let clean = normalize_attendee_name(&att.name, &att.email);
+                    if !clean.is_empty() {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the preferred display label for an attendee: uses the human full name
+    /// (cleaning Outlook quotes and ignoring email-as-name), falling back to any known
+    /// full name for that matching email in the workspace, and finally the email address.
+    pub fn attendee_display_label(&self, att: &EventAttendee) -> String {
+        let clean = normalize_attendee_name(&att.name, &att.email);
+        if !clean.is_empty() {
+            return clean;
+        }
+        if let Some(known) = self.known_name_for_email(&att.email) {
+            return known;
+        }
+        att.email.clone()
     }
 
     /// Resolves the current user's RSVP status for an event using the event's owning account email.
@@ -2222,6 +2331,54 @@ mod tests {
         assert!(validate_attendee_email("alice@localhost").is_none());
         assert!(validate_attendee_email("alice@bad domain.com").is_none());
         assert!(validate_attendee_email("alice@a..b.com").is_none());
+
+        // Attendee deduplication & name normalization: merge matching emails, prefer full name & explicit RSVP
+        assert_eq!(
+            normalize_attendee_name("'Leveau Sylvie'", "sylvie@example.com"),
+            "Leveau Sylvie"
+        );
+        assert_eq!(
+            normalize_attendee_name("'alice@example.com'", "alice@example.com"),
+            ""
+        );
+        let merged = deduplicate_attendees(vec![
+            EventAttendee {
+                email: "alice@example.com".to_string(),
+                name: "'alice@example.com'".to_string(),
+                status: AttendeeStatus::Accepted,
+                is_self: true,
+            },
+            EventAttendee {
+                email: "ALICE@example.com".to_string(),
+                name: "'Alice Smith'".to_string(),
+                status: AttendeeStatus::NeedsAction,
+                is_self: false,
+            },
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "Alice Smith");
+        assert_eq!(merged[0].status, AttendeeStatus::Accepted);
+        assert!(merged[0].is_self);
+
+        // Workspace resolves display label from another event sharing the same email
+        let mut named_ev = CalendarEvent::new(
+            "cal-personal",
+            "Named Source",
+            start,
+            CivilTime::new(15, 0).unwrap(),
+            start,
+            CivilTime::new(16, 0).unwrap(),
+        )
+        .unwrap();
+        named_ev.attendees = merged;
+        ws.events.push(named_ev);
+        let bare_att = EventAttendee {
+            email: "alice@example.com".to_string(),
+            name: String::new(),
+            status: AttendeeStatus::Accepted,
+            is_self: false,
+        };
+        assert_eq!(ws.attendee_display_label(&bare_att), "Alice Smith");
 
         // Meeting URL validation: allow trusted HTTPS video links, reject unsafe schemes/hosts
         assert_eq!(

@@ -38,8 +38,8 @@ use renku_calendar_core::i18n::Catalog;
 use renku_calendar_core::ics::parse_ics;
 use renku_calendar_core::model::{
     AccountCredential, AccountProvider, AttendeeStatus, COLOR_BLUE, CalendarAccount, CalendarEvent,
-    CalendarWorkspace, EventAttendee, EventEditError, PALETTE_COLORS, TaskItem, default_data_dir,
-    validate_attendee_email,
+    CalendarWorkspace, EventAttendee, EventEditError, PALETTE_COLORS, TaskItem,
+    deduplicate_attendees, default_data_dir, validate_attendee_email,
 };
 use renku_calendar_core::offline_queue::{
     OfflineOpKind, OfflineQueue, enqueue_offline_op, flush_offline_queue,
@@ -1229,7 +1229,7 @@ impl CalendarView {
             },
             alert_minutes: ev.alert_minutes,
             tzid: ev.tzid,
-            attendees: ev.attendees,
+            attendees: deduplicate_attendees(ev.attendees),
             attendee_input: String::new(),
             attendee_error: None,
         };
@@ -1310,9 +1310,13 @@ impl CalendarView {
             let is_self = self_email
                 .as_deref()
                 .is_some_and(|me| email.eq_ignore_ascii_case(me));
+            let known_name = self
+                .workspace
+                .known_name_for_email(&email)
+                .unwrap_or_default();
             self.event_draft.attendees.push(EventAttendee {
                 email,
-                name: String::new(),
+                name: known_name,
                 status: if is_self {
                     AttendeeStatus::Accepted
                 } else {
@@ -1946,7 +1950,7 @@ impl CalendarView {
         let clean_title = sanitize_display_text(&title, false);
         let clean_loc = sanitize_display_text(self.event_draft.location.trim(), false);
         let clean_notes = sanitize_display_text(&self.event_draft.notes, true);
-        let draft_attendees = self.event_draft.attendees.clone();
+        let draft_attendees = deduplicate_attendees(self.event_draft.attendees.clone());
         let rrule = self.event_draft.repeat.map(|f| match f {
             Frequency::Daily => RecurrenceRule::daily(),
             Frequency::Weekly => RecurrenceRule::weekly_on(date.weekday_mon0()),
@@ -7293,11 +7297,7 @@ impl CalendarView {
                     AttendeeStatus::Declined => (danger, danger),
                     AttendeeStatus::NeedsAction => (muted, muted),
                 };
-                let label = if !att.name.is_empty() {
-                    att.name.clone()
-                } else {
-                    att.email.clone()
-                };
+                let label = self.workspace.attendee_display_label(att);
                 let is_declined = att.status == AttendeeStatus::Declined;
                 att_box = att_box.child(
                     div()
@@ -8778,12 +8778,24 @@ impl CalendarView {
                                 AttendeeStatus::Declined => danger,
                                 AttendeeStatus::NeedsAction => muted,
                             };
-                            let chip_lbl = if att.email.eq_ignore_ascii_case("me@local")
-                                && !att.name.is_empty()
+                            let resolved_name = self.workspace.attendee_display_label(att);
+                            let name_ambiguous = self
+                                .event_draft
+                                .attendees
+                                .iter()
+                                .filter(|other| {
+                                    self.workspace
+                                        .attendee_display_label(other)
+                                        .eq_ignore_ascii_case(&resolved_name)
+                                })
+                                .count()
+                                > 1;
+                            let chip_lbl = if name_ambiguous
+                                && !resolved_name.eq_ignore_ascii_case(&att.email)
                             {
-                                att.name.clone()
+                                format!("{resolved_name} ({})", att.email)
                             } else {
-                                att.email.clone()
+                                resolved_name
                             };
                             chips_wrap = chips_wrap.child(
                                 div()

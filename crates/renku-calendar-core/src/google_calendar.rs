@@ -1045,18 +1045,21 @@ pub fn google_event_to_shared(calendar_id: &str, item: GoogleCalendarEvent) -> O
             }
         }
     }
-    let attendees: Vec<EventAttendee> = item
-        .attendees
-        .into_iter()
-        .filter(|a| !a.email.trim().is_empty())
-        .take(128)
-        .map(|a| EventAttendee {
-            email: sanitize_display_text(&a.email, false),
-            name: sanitize_display_text(a.display_name.as_deref().unwrap_or(""), false),
-            status: AttendeeStatus::parse(a.response_status.as_deref().unwrap_or("needsAction")),
-            is_self: a.is_self,
-        })
-        .collect();
+    let attendees: Vec<EventAttendee> = crate::model::deduplicate_attendees(
+        item.attendees
+            .into_iter()
+            .filter(|a| !a.email.trim().is_empty())
+            .take(128)
+            .map(|a| EventAttendee {
+                email: sanitize_display_text(&a.email, false),
+                name: sanitize_display_text(a.display_name.as_deref().unwrap_or(""), false),
+                status: AttendeeStatus::parse(
+                    a.response_status.as_deref().unwrap_or("needsAction"),
+                ),
+                is_self: a.is_self,
+            })
+            .collect(),
+    );
     let organizer = item
         .organizer
         .and_then(|o| o.email.or(o.display_name))
@@ -1837,7 +1840,8 @@ mod tests {
             "hangoutLink": "https://meet.google.com/xyz-abcd-efg",
             "organizer": { "email": "lead@example.com" },
             "attendees": [
-                { "email": "me@example.com", "displayName": "Me", "responseStatus": "accepted", "self": true },
+                { "email": "me@example.com", "responseStatus": "accepted", "self": true },
+                { "email": "ME@example.com", "displayName": "Me", "responseStatus": "needsAction" },
                 { "email": "dev@example.com", "responseStatus": "needsAction" }
             ],
             "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=TH", "EXDATE;VALUE=DATE:20270107"]
