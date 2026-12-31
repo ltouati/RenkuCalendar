@@ -20,6 +20,7 @@ TOOLS_DIR="$HAIKU_BUILD/objects/linux/x86_64/release/tools"
 CAL_BINARY="${CAL_BINARY:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-calendar}"
 TASKS_BINARY="${TASKS_BINARY:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-tasks}"
 SPOTLIGHT_BINARY="${SPOTLIGHT_BINARY:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-calendar-plugin}"
+WIDGET_BINARY="${WIDGET_BINARY:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-calendar-widget}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 PACKAGE_TOOL="${PACKAGE_TOOL:-}"
 
@@ -38,7 +39,7 @@ if [[ -d "$HAIKU_BUILD/objects/linux/lib" ]]; then
   export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-for bin in "$CAL_BINARY" "$TASKS_BINARY" "$SPOTLIGHT_BINARY"; do
+for bin in "$CAL_BINARY" "$TASKS_BINARY" "$SPOTLIGHT_BINARY" "$WIDGET_BINARY"; do
   if [[ ! -f "$bin" || -L "$bin" ]]; then
     echo "Error: required regular binary not found at $bin." >&2
     exit 1
@@ -58,6 +59,7 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 mkdir -p "$STAGE_DIR/apps"
 mkdir -p "$STAGE_DIR/bin"
 mkdir -p "$STAGE_DIR/add-ons/RenkuSpotLight"
+mkdir -p "$STAGE_DIR/add-ons/RenkuShell/ControlCenter"
 mkdir -p "$STAGE_DIR/data/licenses"
 mkdir -p "$STAGE_DIR/data/deskbar/menu/Applications"
 mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Calendar"
@@ -71,6 +73,9 @@ chmod 0755 "$STAGE_DIR/apps/Tasks"
 
 cp "$SPOTLIGHT_BINARY" "$STAGE_DIR/add-ons/RenkuSpotLight/renku-calendar-plugin"
 chmod 0755 "$STAGE_DIR/add-ons/RenkuSpotLight/renku-calendar-plugin"
+
+cp "$WIDGET_BINARY" "$STAGE_DIR/add-ons/RenkuShell/ControlCenter/renku-calendar-widget"
+chmod 0755 "$STAGE_DIR/add-ons/RenkuShell/ControlCenter/renku-calendar-widget"
 
 RC_TOOL="${RC_TOOL:-$TOOLS_DIR/rc/rc}"; [[ -x "$RC_TOOL" ]] || RC_TOOL="$(command -v rc 2>/dev/null || true)"
 XRES_TOOL="${XRES_TOOL:-$TOOLS_DIR/xres}"; [[ -x "$XRES_TOOL" ]] || XRES_TOOL="$(command -v xres 2>/dev/null || true)"
@@ -124,6 +129,7 @@ for required in \
   "bin/renku-calendar" \
   "bin/renku-tasks" \
   "add-ons/RenkuSpotLight/renku-calendar-plugin" \
+  "add-ons/RenkuShell/ControlCenter/renku-calendar-widget" \
   "data/deskbar/menu/Applications/Calendar" \
   "data/deskbar/menu/Applications/Tasks" \
   "data/licenses/MIT" \

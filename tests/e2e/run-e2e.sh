@@ -798,6 +798,144 @@ EOF
     --data-dir "$RDATA" --interval-secs 1 --duration-secs 2
 }
 
+case_pillars_1_2_3_gui_and_widget_e2e() {
+  local PDATA="$WORK/pillars_data"
+  rm -rf "$PDATA"
+  mkdir -p "$PDATA"
+
+  # 1. Verify Control Center "Up Next" widget binary is installed & renders live upcoming JSON
+  local WIDGET_BIN="/boot/system/add-ons/RenkuShell/ControlCenter/renku-calendar-widget"
+  test -x "$WIDGET_BIN"
+
+  # Seed recurring event (with attendee + meeting URL) and a dated task via CLI
+  /boot/system/bin/renku-calendar add --data-dir "$PDATA" \
+    --title "Daily Standup" --date 2026-12-29 --start 10:00 --end 10:30 \
+    --rrule FREQ=DAILY --location "https://meet.google.com/abc-defg-hij"
+  local TASK_OUT TASK_UID
+  TASK_OUT="$(/boot/system/bin/renku-tasks add --data-dir "$PDATA" \
+    --title "Grid Task Pill" --due 2026-12-29 --time 11:00)"
+  TASK_UID="$(echo "$TASK_OUT" | sed -n 's/.*uid=\([^)]*\)).*/\1/p')"
+  test -n "$TASK_UID"
+
+  # Add a self attendee to the seeded recurring event so RSVP buttons appear in Inspector
+  python3 - "$PDATA" << 'PY'
+import glob, sys
+root = sys.argv[1]
+for p in glob.glob(f"{root}/calendars/*.ics"):
+    txt = open(p, encoding="utf-8").read()
+    if "Daily Standup" in txt:
+        txt = txt.replace(
+            "END:VEVENT",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=\"Alex\";X-RENKU-SELF=1:mailto:alex@renku.dev\r\n"
+            "X-RENKU-MEETING-URL:https://meet.google.com/abc-defg-hij\r\nEND:VEVENT",
+            1,
+        )
+        open(p, "w", encoding="utf-8").write(txt)
+PY
+
+  local WIDGET_JSON
+  WIDGET_JSON="$(RENKU_CALENDAR_NO_LAUNCH=1 "$WIDGET_BIN" --data-dir "$PDATA" --render)"
+  echo "$WIDGET_JSON" | grep -q '"id":"renku-calendar"'
+  echo "$WIDGET_JSON" | grep -q '"surface":"both"'
+
+  # Prepare external .ics file for Import Preview modal
+  local INVITE_ICS="$WORK/external_invite.ics"
+  cat > "$INVITE_ICS" << 'EOF'
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:e2e-ext-invite-1
+DTSTART;TZID=Europe/Paris:20261230T150000
+DTEND;TZID=Europe/Paris:20261230T160000
+SUMMARY:Partner Sync Invite
+LOCATION:https://acme.zoom.us/j/987654321
+END:VEVENT
+END:VCALENDAR
+EOF
+
+  # 2. Drive GUI flows: multi-day + TZ + Undo/Redo, recurring EXDATE + RSVP, local cal, Manage Accounts, .ics import, Tasks on grid
+  local ACT="$WORK/pillars_actions.txt"
+  local M1="$WORK/pillars_m1.txt"
+  local M2="$WORK/pillars_m2.txt"
+  local M3="$WORK/pillars_m3.txt"
+  rm -f "$M1" "$M2" "$M3"
+  cat > "$ACT" << EOF
+sleep 900
+cmd rsvp-accept
+cmd delete
+sleep 250
+cmd confirm-delete-this-only
+sleep 250
+cmd new
+sleep 250
+type Multi-Day Trip
+cmd set-end-date 2026-12-31
+cmd set-tz Europe/Paris
+key enter
+sleep 300
+cmd undo
+sleep 200
+marker $M1
+cmd redo
+sleep 250
+cmd new-local-calendar
+sleep 250
+type Side Projects
+cmd save-local-calendar
+sleep 250
+cmd open-ics $INVITE_ICS
+sleep 350
+marker $M2
+cmd confirm-import
+sleep 300
+cmd toggle-task $TASK_UID
+sleep 250
+cmd manage-accounts
+sleep 350
+marker $M3
+cmd close-modal
+sleep 200
+cmd quit
+EOF
+
+  /boot/system/apps/Calendar \
+    --data-dir "$PDATA" --date 2026-12-29 --view week \
+    --e2e-actions "$ACT" > "$WORK/pillars_gui.log" 2>&1 &
+  local PID=$!
+  wait_marker "$M3" 35
+  e2e_screenshot "calendar_pillars_active" || true
+  wait "$PID" 2>/dev/null || true
+
+  # Verify markers & on-disk persistence across all 3 pillars
+  test -f "$M1" && grep -q "events=1 " "$M1"
+  test -f "$M2" && grep -q "modal=import_ics" "$M2"
+  test -f "$M3" && grep -q "modal=manage_accounts" "$M3"
+  grep -rq "Multi-Day Trip" "$PDATA/calendars"
+  grep -rq "TZID=Europe/Paris" "$PDATA/calendars"
+  grep -rq "EXDATE:20261229T100000" "$PDATA/calendars"
+  grep -rq "PARTSTAT=ACCEPTED" "$PDATA/calendars"
+  grep -rq "Partner Sync Invite" "$PDATA/calendars"
+  grep -q "Side Projects" "$PDATA/index.json"
+  grep -rq "STATUS:COMPLETED" "$PDATA/tasks"
+
+  # 3. Verify opening Calendar directly with a positional .ics file opens Import Preview modal
+  local ACT2="$WORK/pillars_cli_ics.txt"
+  local M4="$WORK/pillars_m4.txt"
+  rm -f "$M4"
+  cat > "$ACT2" << EOF
+sleep 700
+marker $M4
+cmd quit
+EOF
+  /boot/system/apps/Calendar \
+    --data-dir "$PDATA" --date 2026-12-29 --view week \
+    --e2e-actions "$ACT2" "$INVITE_ICS" > "$WORK/pillars_cli_ics.log" 2>&1 &
+  PID=$!
+  wait_marker "$M4" 25
+  wait "$PID" 2>/dev/null || true
+  test -f "$M4" && grep -q "modal=import_ics" "$M4"
+}
+
 e2e_run "Binaries, CLI --help, raw-secret rejection & SpotLight plugin" case_binaries_cli_and_spotlight
 e2e_run "Calendar CRUD, RRULE recurrence & RFC 5545 .ics import/export" case_calendar_crud_rrule_and_ics
 e2e_run "Live mock Google Calendar, Apple iCloud CalDAV (VEVENT+VTODO) & ICS sync" case_live_mock_google_icloud_caldav_sync
@@ -812,3 +950,4 @@ e2e_run "Tasks GUI Today (Light EN & Dark FR) & interactive Quick-Add persistenc
 e2e_run "Tasks interactive New/Edit, Subtasks, Priority, Complete, Add List & Confirm-Delete VTODO persistence" case_tasks_interactive_crud_lists_subtasks_and_confirm_delete
 e2e_run "RenkuPasswords on-demand --unlock-prompt, vault-only iCloud sync & locked-vault guard" case_passwords_vault_on_demand_unlock_prompt_and_sync
 e2e_run "Calendar & Tasks VALARM reminders, native Haiku notify delivery, dedup, re-arm & daemon" case_calendar_and_tasks_reminders_daemon_and_notify
+e2e_run "Pillars 1-3: Manage Accounts, Local Cal CRUD, Multi-Day/TZ/EXDATE/RSVP, Undo/Redo, .ics Import, Grid Tasks & CC Widget" case_pillars_1_2_3_gui_and_widget_e2e

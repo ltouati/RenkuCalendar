@@ -14,7 +14,8 @@
 
 use crate::datetime::{CivilDate, CivilTime, now_unix_secs};
 use crate::fs_util::{
-    atomic_write_file, read_regular_text_bounded, sanitize_display_text, stable_hash_hex,
+    atomic_write_file, read_regular_text_bounded, read_reqwest_bytes_bounded, sanitize_display_text,
+    stable_hash_hex,
 };
 use crate::google_calendar::build_http_client;
 use crate::ics::{parse_ics, serialize_ics};
@@ -22,7 +23,7 @@ use crate::keychain::{
     KeychainState, PasswordsKeychain, SecretPutParams, mark_vault_storage_active, probe_keychain,
     secure_delete_file,
 };
-use crate::model::{CalendarEvent, TaskItem};
+use crate::model::{CalendarEvent, EventAttendee, TaskItem, extract_meeting_url};
 use crate::rrule::RecurrenceRule;
 use crate::secret::SecretString;
 use base64::Engine;
@@ -102,6 +103,19 @@ pub struct IcloudCalendarInfo {
     pub color_rgb: Option<u32>,
     pub supports_vevent: bool,
     pub supports_vtodo: bool,
+    pub ctag: Option<String>,
+    pub sync_token: Option<String>,
+}
+
+/// Outcome of an RFC 6578 `REPORT sync-collection` query against an iCloud/CalDAV calendar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncCollectionResult {
+    Delta {
+        changed_hrefs: Vec<String>,
+        deleted_hrefs: Vec<String>,
+        next_sync_token: Option<String>,
+    },
+    UnsupportedOrExpired,
 }
 
 /// Raw CalDAV `REPORT` resource containing an `.ics` payload and ETag.
@@ -127,6 +141,11 @@ pub struct IcloudEvent {
     pub rrule: Option<RecurrenceRule>,
     pub etag: String,
     pub href: String,
+    pub tzid: Option<String>,
+    pub exdates: Vec<CivilDate>,
+    pub attendees: Vec<EventAttendee>,
+    pub meeting_url: Option<String>,
+    pub organizer: Option<String>,
 }
 
 /// Returns Haiku's user settings iCloud config path:
@@ -292,10 +311,14 @@ fn is_loopback_host(host: &str) -> bool {
     )
 }
 
-/// Parses and validates an iCloud CalDAV URL (enforcing HTTPS for all non-loopback hosts).
+/// Parses and validates an iCloud CalDAV URL (enforcing HTTPS for all non-loopback hosts
+/// and rejecting embedded URL credentials).
 pub fn validate_icloud_url(raw: &str) -> Result<Url, String> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).map_err(|e| format!("invalid iCloud CalDAV URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("iCloud CalDAV URL must not contain embedded credentials".to_string());
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| "iCloud CalDAV URL missing host".to_string())?;
@@ -309,7 +332,8 @@ pub fn validate_icloud_url(raw: &str) -> Result<Url, String> {
 }
 
 /// Safely resolves a relative or absolute CalDAV `href` / redirect `Location` against `base`,
-/// permitting sharded `pNN-caldav.icloud.com` hosts over HTTPS while blocking downgrades & SSRF.
+/// permitting sharded `pNN-caldav.icloud.com` hosts over HTTPS while blocking downgrades,
+/// embedded credentials, and SSRF.
 pub fn resolve_icloud_href(base: &Url, href: &str) -> Result<Url, String> {
     let h = href.trim();
     if h.is_empty() || h.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#') {
@@ -318,6 +342,9 @@ pub fn resolve_icloud_href(base: &Url, href: &str) -> Result<Url, String> {
     let target = base
         .join(h)
         .map_err(|e| format!("failed to resolve CalDAV href '{h}': {e}"))?;
+    if !target.username().is_empty() || target.password().is_some() {
+        return Err("refusing iCloud CalDAV href with embedded credentials".to_string());
+    }
     if target.scheme() != base.scheme() {
         return Err("refusing cross-scheme iCloud CalDAV redirect/href".to_string());
     }
@@ -334,6 +361,21 @@ pub fn resolve_icloud_href(base: &Url, href: &str) -> Result<Url, String> {
         ));
     }
     Ok(target)
+}
+
+/// Verifies that `target`'s path is strictly inside `calendar_url`'s collection directory.
+pub fn verify_url_within_collection(calendar_url: &Url, target: &Url) -> Result<(), String> {
+    let mut prefix = calendar_url.path().to_string();
+    if !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    let target_path = target.path();
+    if !target_path.starts_with(&prefix) || target_path == prefix {
+        return Err(format!(
+            "refusing CalDAV resource outside target calendar collection: {target_path}"
+        ));
+    }
+    Ok(())
 }
 
 /// Builds an HTTP Basic Auth header for iCloud (`Apple ID` + App-Specific Password).
@@ -424,6 +466,8 @@ struct RawDavCol {
     is_calendar: bool,
     supports_vevent: bool,
     supports_vtodo: bool,
+    ctag: Option<String>,
+    sync_token: Option<String>,
 }
 
 fn apply_comp_tag(col: &mut RawDavCol, elem: &quick_xml::events::BytesStart<'_>) {
@@ -498,6 +542,12 @@ pub fn parse_calendar_list_xml(base: &Url, xml: &str) -> Vec<IcloudCalendarInfo>
                         "href" if parent.map(String::as_str) == Some("response") => c.href = val,
                         "displayname" => c.display_name = sanitize_display_text(&val, false),
                         "calendar-color" => c.color_rgb = parse_hex_rgb(&val),
+                        "getctag" if !val.is_empty() => {
+                            c.ctag = Some(sanitize_display_text(&val, false));
+                        }
+                        "sync-token" if !val.is_empty() => {
+                            c.sync_token = Some(sanitize_display_text(&val, false));
+                        }
                         _ => {}
                     }
                 }
@@ -530,6 +580,8 @@ pub fn parse_calendar_list_xml(base: &Url, xml: &str) -> Vec<IcloudCalendarInfo>
                 color_rgb: c.color_rgb,
                 supports_vevent: c.supports_vevent || !c.supports_vtodo,
                 supports_vtodo: c.supports_vtodo,
+                ctag: c.ctag,
+                sync_token: c.sync_token,
             })
         })
         .collect()
@@ -650,19 +702,28 @@ pub fn parse_vevents_from_ics(ics_text: &str, href: &str, etag: &str) -> Vec<Icl
     parsed
         .events
         .into_iter()
-        .map(|ev| IcloudEvent {
-            uid: ev.uid,
-            summary: ev.title,
-            description: ev.notes,
-            location: ev.location,
-            start_date: ev.start_date,
-            start_time: ev.start_time,
-            end_date: ev.end_date,
-            end_time: ev.end_time,
-            all_day: ev.all_day,
-            rrule: ev.rrule,
-            etag: sanitize_display_text(etag, false),
-            href: sanitize_display_text(href, false),
+        .map(|ev| {
+            let meeting_url =
+                extract_meeting_url(ev.meeting_url.as_deref(), &ev.location, &ev.notes);
+            IcloudEvent {
+                uid: ev.uid,
+                summary: ev.title,
+                description: ev.notes,
+                location: ev.location,
+                start_date: ev.start_date,
+                start_time: ev.start_time,
+                end_date: ev.end_date,
+                end_time: ev.end_time,
+                all_day: ev.all_day,
+                rrule: ev.rrule,
+                etag: sanitize_display_text(etag, false),
+                href: sanitize_display_text(href, false),
+                tzid: ev.tzid,
+                exdates: ev.exdates,
+                attendees: ev.attendees,
+                meeting_url,
+                organizer: ev.organizer,
+            }
         })
         .collect()
 }
@@ -686,13 +747,147 @@ pub fn icloud_event_to_shared(calendar_id: &str, ev: IcloudEvent) -> CalendarEve
         etag: ev.etag,
         remote_href: ev.href,
         modified_unix: now_unix_secs(),
+        tzid: ev.tzid,
+        exdates: ev.exdates,
+        attendees: ev.attendees,
+        meeting_url: ev.meeting_url,
+        organizer: ev.organizer,
     }
 }
 
-/// Builds the `<calendar_url>/<safe_uid>.ics` (or existing `remote_href`) URL for PUT/DELETE.
+/// Escapes text for safe inclusion inside an XML element body.
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if !c.is_control() => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Builds an RFC 6578 `REPORT sync-collection` XML body for incremental CalDAV deltas.
+pub fn build_sync_collection_xml(sync_token: &str) -> String {
+    let tok = xml_escape(sync_token.trim());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<d:sync-collection xmlns:d="DAV:">
+  <d:sync-token>{tok}</d:sync-token>
+  <d:sync-level>1</d:sync-level>
+  <d:prop><d:getetag/></d:prop>
+</d:sync-collection>"#
+    )
+}
+
+/// Builds an RFC 4791 `REPORT calendar-multiget` XML body to fetch only specific changed `.ics` hrefs.
+pub fn build_calendar_multiget_xml(hrefs: &[String]) -> String {
+    let mut items = String::new();
+    for h in hrefs.iter().take(MAX_RESOURCES) {
+        items.push_str("  <d:href>");
+        items.push_str(&xml_escape(h));
+        items.push_str("</d:href>\n");
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop><d:getetag/><c:calendar-data/></d:prop>
+{items}</c:calendar-multiget>"#
+    )
+}
+
+/// Parses an RFC 6578 `sync-collection` `multistatus` XML response into changed hrefs,
+/// deleted hrefs (`404`/`410`), and the next `sync-token`.
+pub fn parse_sync_collection_xml(xml: &str) -> (Vec<String>, Vec<String>, Option<String>) {
+    let mut reader = Reader::from_str(xml);
+    let mut changed = Vec::new();
+    let mut deleted = Vec::new();
+    let mut next_token: Option<String> = None;
+    let mut in_response = false;
+    let mut propstat_depth = 0usize;
+    let mut cur_href = String::new();
+    let mut cur_deleted = false;
+    let mut depth = 0usize;
+    let mut text_buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(e)) => {
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    break;
+                }
+                let tag = local_name_of(e.name().as_ref());
+                if tag == "response" {
+                    in_response = true;
+                    propstat_depth = 0;
+                    cur_href.clear();
+                    cur_deleted = false;
+                } else if in_response && tag == "propstat" {
+                    propstat_depth += 1;
+                }
+                text_buf.clear();
+            }
+            Ok(XmlEvent::Text(t)) => {
+                if text_buf.len() < 4096
+                    && let Ok(decoded) = t.unescape()
+                {
+                    text_buf.push_str(&decoded);
+                }
+            }
+            Ok(XmlEvent::End(e)) => {
+                depth = depth.saturating_sub(1);
+                let name = local_name_of(e.name().as_ref());
+                let val = text_buf.trim();
+                if in_response {
+                    if name == "propstat" {
+                        propstat_depth = propstat_depth.saturating_sub(1);
+                    } else if name == "href"
+                        && propstat_depth == 0
+                        && cur_href.is_empty()
+                        && !val.is_empty()
+                    {
+                        cur_href = sanitize_display_text(val, false);
+                    } else if name == "status"
+                        && propstat_depth == 0
+                        && (val.contains(" 404 ") || val.contains(" 410 "))
+                    {
+                        cur_deleted = true;
+                    } else if name == "response" {
+                        if !cur_href.is_empty() && (changed.len() + deleted.len()) < MAX_RESOURCES {
+                            if cur_deleted {
+                                deleted.push(cur_href.clone());
+                            } else {
+                                changed.push(cur_href.clone());
+                            }
+                        }
+                        in_response = false;
+                        propstat_depth = 0;
+                    }
+                } else if name == "sync-token" && !val.is_empty() {
+                    next_token = Some(sanitize_display_text(val, false));
+                }
+                text_buf.clear();
+            }
+            Ok(XmlEvent::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    (changed, deleted, next_token)
+}
+
+/// Builds the `<calendar_url>/<safe_uid>.ics` (or existing `remote_href`) URL for PUT/DELETE,
+/// strictly confined within `calendar_url`'s collection directory.
 pub fn resolve_event_resource_url(calendar_url: &Url, event: &CalendarEvent) -> Result<Url, String> {
     if !event.remote_href.trim().is_empty() {
-        return resolve_icloud_href(calendar_url, &event.remote_href);
+        let resolved = resolve_icloud_href(calendar_url, &event.remote_href)?;
+        verify_url_within_collection(calendar_url, &resolved)?;
+        return Ok(resolved);
     }
     let mut base = calendar_url.clone();
     if !base.path().ends_with('/') {
@@ -793,7 +988,7 @@ impl IcloudCalendarClient {
             let resp = req
                 .send()
                 .await
-                .map_err(|e| format!("iCloud CalDAV request failed: {e}"))?;
+                .map_err(|e| format!("iCloud CalDAV request failed: {}", e.without_url()))?;
             let status = resp.status();
             if matches!(
                 status,
@@ -814,11 +1009,7 @@ impl IcloudCalendarClient {
                 .get(ETAG)
                 .and_then(|v| v.to_str().ok())
                 .map(|s| sanitize_display_text(s.trim_matches('"'), false));
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("failed reading iCloud CalDAV response: {e}"))?
-                .to_vec();
+            let bytes = read_reqwest_bytes_bounded(resp, 8 * 1024 * 1024).await?;
             return Ok((status, etag, bytes));
         }
         Err("iCloud CalDAV exceeded maximum redirects".to_string())
@@ -891,12 +1082,14 @@ impl IcloudCalendarClient {
     pub async fn list_calendars(&mut self) -> Result<Vec<IcloudCalendarInfo>, String> {
         let home = self.discover_calendar_home().await?;
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/">
+<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/" xmlns:cs="http://calendarserver.org/ns/">
   <d:prop>
     <d:displayname/>
     <d:resourcetype/>
     <a:calendar-color/>
     <c:supported-calendar-component-set/>
+    <cs:getctag/>
+    <d:sync-token/>
   </d:prop>
 </d:propfind>"#;
         let (status, _, bytes) = self
@@ -930,6 +1123,91 @@ impl IcloudCalendarClient {
             return Err(format!("iCloud calendar list failed (HTTP {status})"));
         }
         Ok(parse_calendar_list_xml(&home, &String::from_utf8_lossy(&bytes)))
+    }
+
+    /// Runs an RFC 6578 `REPORT sync-collection` against `calendar_url` using a prior `sync_token`.
+    /// Returns `SyncCollectionResult::UnsupportedOrExpired` on HTTP 400/403/405/410/501 so
+    /// callers seamlessly fall back to a full `list_events` `REPORT`.
+    pub async fn sync_collection(
+        &self,
+        calendar_url: &Url,
+        sync_token: &str,
+    ) -> Result<SyncCollectionResult, String> {
+        let query = build_sync_collection_xml(sync_token);
+        let (status, _, bytes) = self
+            .send_dav(
+                dav_method(b"REPORT")?,
+                calendar_url,
+                None,
+                Some("application/xml; charset=utf-8"),
+                query.as_bytes(),
+            )
+            .await?;
+        if matches!(
+            status,
+            StatusCode::BAD_REQUEST
+                | StatusCode::FORBIDDEN
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::GONE
+                | StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Ok(SyncCollectionResult::UnsupportedOrExpired);
+        }
+        if !status.is_success() {
+            return Err(format!("iCloud sync-collection failed (HTTP {status})"));
+        }
+        let body = String::from_utf8_lossy(&bytes);
+        let (raw_changed, raw_deleted, next_sync_token) = parse_sync_collection_xml(&body);
+        let filter_hrefs = |list: Vec<String>| -> Vec<String> {
+            list.into_iter()
+                .filter_map(|h| {
+                    let resolved = resolve_icloud_href(calendar_url, &h).ok()?;
+                    verify_url_within_collection(calendar_url, &resolved).ok()?;
+                    Some(resolved.path().to_string())
+                })
+                .collect()
+        };
+        Ok(SyncCollectionResult::Delta {
+            changed_hrefs: filter_hrefs(raw_changed),
+            deleted_hrefs: filter_hrefs(raw_deleted),
+            next_sync_token,
+        })
+    }
+
+    /// Fetches only the specified `.ics` resource `hrefs` via RFC 4791 `REPORT calendar-multiget`.
+    pub async fn multiget_events(
+        &self,
+        calendar_url: &Url,
+        hrefs: &[String],
+    ) -> Result<Vec<IcloudEvent>, String> {
+        if hrefs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut events = Vec::new();
+        for chunk in hrefs.chunks(64) {
+            let query = build_calendar_multiget_xml(chunk);
+            let (status, _, bytes) = self
+                .send_dav(
+                    dav_method(b"REPORT")?,
+                    calendar_url,
+                    Some("1"),
+                    Some("application/xml; charset=utf-8"),
+                    query.as_bytes(),
+                )
+                .await?;
+            if !status.is_success() {
+                return Err(format!("iCloud calendar-multiget failed (HTTP {status})"));
+            }
+            let body = String::from_utf8_lossy(&bytes);
+            for res in parse_report_resources_xml(&body) {
+                events.extend(parse_vevents_from_ics(
+                    &res.calendar_data,
+                    &res.href,
+                    &res.etag,
+                ));
+            }
+        }
+        Ok(events)
     }
 
     /// Queries `VEVENT`s from `calendar_url` using CalDAV `REPORT` (`Depth: 1`) with an optional
@@ -1364,5 +1642,66 @@ END:VCALENDAR]]></c:calendar-data></d:prop></d:propstat></d:response></d:multist
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_ctag_sync_token_and_rfc6578_sync_collection_deltas() {
+        let base = Url::parse("https://p72-caldav.icloud.com/123/calendars/").unwrap();
+        let prop_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/">
+  <d:response>
+    <d:href>/123/calendars/work/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:displayname>Work</d:displayname>
+        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+        <cs:getctag>FT=-@RU=abc@S=42</cs:getctag>
+        <d:sync-token>https://p72-caldav.icloud.com/sync/tok-1</d:sync-token>
+      </d:prop>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        let cals = parse_calendar_list_xml(&base, prop_xml);
+        assert_eq!(cals.len(), 1);
+        assert_eq!(cals[0].ctag.as_deref(), Some("FT=-@RU=abc@S=42"));
+        assert_eq!(
+            cals[0].sync_token.as_deref(),
+            Some("https://p72-caldav.icloud.com/sync/tok-1")
+        );
+
+        let sync_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/123/calendars/work/updated.ics</d:href>
+    <d:propstat><d:prop><d:getetag>"e2"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+    <d:propstat><d:prop><d:missing-prop/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/123/calendars/work/removed.ics</d:href>
+    <d:status>HTTP/1.1 404 Not Found</d:status>
+  </d:response>
+  <d:sync-token>https://p72-caldav.icloud.com/sync/tok-2</d:sync-token>
+</d:multistatus>"#;
+        let (changed, deleted, next_tok) = parse_sync_collection_xml(sync_xml);
+        assert_eq!(changed, vec!["/123/calendars/work/updated.ics"]);
+        assert_eq!(deleted, vec!["/123/calendars/work/removed.ics"]);
+        assert_eq!(
+            next_tok.as_deref(),
+            Some("https://p72-caldav.icloud.com/sync/tok-2")
+        );
+
+        // Security checks: reject embedded credentials & cross-collection escape
+        assert!(validate_icloud_url("https://user:pass@caldav.icloud.com/").is_err());
+        let cal_url = Url::parse("https://p72-caldav.icloud.com/123/calendars/work/").unwrap();
+        let outside = Url::parse("https://p72-caldav.icloud.com/123/calendars/other/ev.ics").unwrap();
+        assert!(verify_url_within_collection(&cal_url, &outside).is_err());
+        assert!(verify_url_within_collection(&cal_url, &cal_url).is_err());
+        let inside = Url::parse("https://p72-caldav.icloud.com/123/calendars/work/ev.ics").unwrap();
+        assert!(verify_url_within_collection(&cal_url, &inside).is_ok());
+
+        let q = build_sync_collection_xml("tok<&>1");
+        assert!(q.contains("tok&lt;&amp;&gt;1"));
+        let mg = build_calendar_multiget_xml(&["/123/calendars/work/updated.ics".into()]);
+        assert!(mg.contains("<d:href>/123/calendars/work/updated.ics</d:href>"));
     }
 }

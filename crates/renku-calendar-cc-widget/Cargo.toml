@@ -1,0 +1,18 @@
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "renku-calendar-cc-widget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RenkuShell Control Center & Today 'Up Next' widget for RenkuCalendar and RenkuTasks"
+
+[[bin]]
+name = "renku-calendar-widget"
+path = "src/main.rs"
+
+[dependencies]
+renku-calendar-core = { path = "../renku-calendar-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

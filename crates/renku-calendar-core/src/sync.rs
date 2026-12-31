@@ -22,12 +22,13 @@ use crate::datetime::now_unix_secs;
 use crate::fs_util::{sanitize_display_text, stable_hash_hex};
 use crate::google_calendar::{
     self, DEFAULT_API_BASE, DEFAULT_APP_NAME, DEFAULT_TOKEN_ENDPOINT, GoogleCalendarClient,
-    GoogleOAuthConfig, StoredTokens, default_tokens_path, google_event_to_shared, load_tokens,
-    run_async, tokens_path_in_dir,
+    GoogleIncrementalResult, GoogleOAuthConfig, StoredTokens, default_tokens_path,
+    google_event_to_shared, load_tokens, run_async, tokens_path_in_dir,
 };
 use crate::icloud_calendar::{
-    IcloudCalendarClient, IcloudCredentials, default_icloud_config_path, icloud_config_path_in_dir,
-    icloud_event_to_shared, load_icloud_credentials, resolve_icloud_href, validate_icloud_url,
+    IcloudCalendarClient, IcloudCredentials, SyncCollectionResult, default_icloud_config_path,
+    icloud_config_path_in_dir, icloud_event_to_shared, load_icloud_credentials,
+    resolve_icloud_href, validate_icloud_url,
 };
 use crate::ics::{parse_ics, serialize_ics};
 use crate::model::{
@@ -208,8 +209,7 @@ impl ParsedUrl {
 }
 
 fn is_icloud_caldav_host(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    h == "caldav.icloud.com" || h.ends_with("-caldav.icloud.com")
+    crate::icloud_calendar::is_icloud_caldav_host(host)
 }
 
 #[derive(Debug, Clone)]
@@ -635,6 +635,12 @@ fn resolve_google_config_and_tokens(
         account.server_url.trim_end_matches('/').to_string()
     };
     let parsed_api = ParsedUrl::parse(&api_base)?;
+    if parsed_api.https && !parsed_api.host.eq_ignore_ascii_case("www.googleapis.com") {
+        return Err(format!(
+            "refusing non-Google API host '{}' for Google Calendar account",
+            parsed_api.host
+        ));
+    }
     let token_endpoint = if !parsed_api.https {
         format!("{api_base}/oauth2/token")
     } else {
@@ -731,14 +737,31 @@ fn sync_google_calendar(
 ) -> Result<SyncReport, String> {
     let (cfg, tokens, tok_path) =
         resolve_google_config_and_tokens(account, credential, store.map(CalendarStore::root))?;
+    let acc_id = account.id.clone();
+    let existing_tokens: std::collections::HashMap<String, String> = ws
+        .calendars
+        .iter()
+        .filter(|c| c.account_id == account.id && !c.sync_token.trim().is_empty())
+        .map(|c| (c.id.clone(), c.sync_token.clone()))
+        .collect();
 
     let (calendars, events_by_cal, final_tokens) = run_async(async move {
         let mut client = GoogleCalendarClient::new(cfg, tokens, tok_path)?;
         let cals = client.list_calendars().await?;
         let mut fetched = Vec::new();
         for gcal in cals.iter().take(MAX_COLLECTIONS_PER_ACCOUNT) {
-            let items = client.list_events(&gcal.id, Some("")).await?;
-            fetched.push((gcal.id.clone(), items));
+            let cal_id = format!("gcal-{acc_id}-{}", stable_hash_hex(&gcal.id));
+            let prior_tok = existing_tokens.get(&cal_id).map(String::as_str);
+            let res = match client
+                .list_events_incremental(&gcal.id, prior_tok, Some(""))
+                .await?
+            {
+                GoogleIncrementalResult::SyncTokenExpired => {
+                    client.list_events_incremental(&gcal.id, None, Some("")).await?
+                }
+                other => other,
+            };
+            fetched.push((gcal.id.clone(), res));
         }
         Ok((cals, fetched, client.tokens().clone()))
     })?;
@@ -787,23 +810,60 @@ fn sync_google_calendar(
         }
         report.calendars_discovered += 1;
 
-        if let Some((_, items)) = events_by_cal.iter().find(|(id, _)| id == &gcal.id) {
-            let mut seen_uids = std::collections::HashSet::new();
-            for item in items.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
-                if item.status.as_deref() == Some("cancelled") {
-                    ws.events
-                        .retain(|e| !(e.calendar_id == cal_id && e.uid == item.id));
-                    continue;
+        if let Some((_, res)) = events_by_cal.iter().find(|(id, _)| id == &gcal.id) {
+            match res {
+                GoogleIncrementalResult::Delta {
+                    items,
+                    next_sync_token,
+                } => {
+                    for item in items.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
+                        if item.status.as_deref() == Some("cancelled") {
+                            ws.events
+                                .retain(|e| !(e.calendar_id == cal_id && e.uid == item.id));
+                            continue;
+                        }
+                        if let Some(ev) = google_event_to_shared(&cal_id, item) {
+                            upsert_event(ws, ev);
+                            report.events_synced += 1;
+                        }
+                    }
+                    if let Some(tok) = next_sync_token
+                        && let Some(c) = ws.calendars.iter_mut().find(|c| c.id == cal_id)
+                    {
+                        c.sync_token = tok.clone();
+                    }
                 }
-                if let Some(ev) = google_event_to_shared(&cal_id, item) {
-                    seen_uids.insert(ev.uid.clone());
-                    upsert_event(ws, ev);
-                    report.events_synced += 1;
+                GoogleIncrementalResult::Full {
+                    items,
+                    next_sync_token,
+                    truncated,
+                } => {
+                    let mut seen_uids = std::collections::HashSet::new();
+                    for item in items.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
+                        if item.status.as_deref() == Some("cancelled") {
+                            ws.events
+                                .retain(|e| !(e.calendar_id == cal_id && e.uid == item.id));
+                            continue;
+                        }
+                        if let Some(ev) = google_event_to_shared(&cal_id, item) {
+                            seen_uids.insert(ev.uid.clone());
+                            upsert_event(ws, ev);
+                            report.events_synced += 1;
+                        }
+                    }
+                    if !truncated {
+                        ws.events.retain(|e| {
+                            e.calendar_id != cal_id
+                                || seen_uids.contains(&e.uid)
+                                || e.remote_href.is_empty()
+                        });
+                    }
+                    if let Some(c) = ws.calendars.iter_mut().find(|c| c.id == cal_id) {
+                        c.sync_token = next_sync_token.clone().unwrap_or_default();
+                    }
                 }
+                GoogleIncrementalResult::SyncTokenExpired => {}
             }
-            ws.events.retain(|e| {
-                e.calendar_id != cal_id || seen_uids.contains(&e.uid) || e.remote_href.is_empty()
-            });
         }
     }
 
@@ -1151,6 +1211,58 @@ fn resolve_icloud_calendar_url(server_url: &str, cal_href: &str) -> Result<url::
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct CalDavSyncCursor {
+    ctag: Option<String>,
+    sync_token: Option<String>,
+}
+
+impl CalDavSyncCursor {
+    fn parse(raw: &str) -> Self {
+        let mut out = Self::default();
+        for part in raw.split('|') {
+            if let Some(v) = part.strip_prefix("ctag:")
+                && !v.trim().is_empty()
+            {
+                out.ctag = Some(v.trim().to_string());
+            } else if let Some(v) = part.strip_prefix("tok:")
+                && !v.trim().is_empty()
+            {
+                out.sync_token = Some(v.trim().to_string());
+            }
+        }
+        out
+    }
+
+    fn encode(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref c) = self.ctag
+            && !c.is_empty()
+        {
+            parts.push(format!("ctag:{}", c.replace('|', "")));
+        }
+        if let Some(ref t) = self.sync_token
+            && !t.is_empty()
+        {
+            parts.push(format!("tok:{}", t.replace('|', "")));
+        }
+        parts.join("|")
+    }
+}
+
+enum IcloudEventsFetch {
+    Unchanged,
+    Delta {
+        upserts: Vec<crate::icloud_calendar::IcloudEvent>,
+        deleted_hrefs: Vec<String>,
+        next_cursor: String,
+    },
+    Full {
+        items: Vec<crate::icloud_calendar::IcloudEvent>,
+        next_cursor: String,
+    },
+}
+
 fn sync_icloud_account(
     ws: &mut CalendarWorkspace,
     account: &CalendarAccount,
@@ -1161,6 +1273,12 @@ fn sync_icloud_account(
         resolve_icloud_credentials(account, credential, store.map(CalendarStore::root))?;
     let sync_tasks = account.sync_tasks;
     let acc_id = account.id.clone();
+    let existing_cursors: std::collections::HashMap<String, CalDavSyncCursor> = ws
+        .calendars
+        .iter()
+        .filter(|c| c.account_id == account.id && !c.sync_token.trim().is_empty())
+        .map(|c| (c.id.clone(), CalDavSyncCursor::parse(&c.sync_token)))
+        .collect();
 
     let (calendars, events_by_cal, tasks_by_cal) = run_async(async move {
         let mut client = IcloudCalendarClient::new(ic_creds, cfg_path)?;
@@ -1172,11 +1290,55 @@ fn sync_icloud_account(
             let hash_key = stable_hash_hex(&col.url);
             let cal_id = format!("dav-{acc_id}-{hash_key}");
             let list_id = format!("davlist-{acc_id}-{hash_key}");
+            let prior = existing_cursors.get(&cal_id).cloned().unwrap_or_default();
+            let ctag_unchanged = prior.ctag.is_some()
+                && col.ctag.is_some()
+                && prior.ctag.as_deref() == col.ctag.as_deref();
+
             if col.supports_vevent {
-                let col_events = client.list_events(&col_url, None, None).await?;
-                evs.push((col.url.clone(), col_events));
+                if ctag_unchanged {
+                    evs.push((col.url.clone(), IcloudEventsFetch::Unchanged));
+                } else {
+                    let mut fetched_delta = None;
+                    if let Some(ref tok) = prior.sync_token
+                        && let Ok(SyncCollectionResult::Delta {
+                            changed_hrefs,
+                            deleted_hrefs,
+                            next_sync_token,
+                        }) = client.sync_collection(&col_url, tok).await
+                    {
+                        let upserts = client.multiget_events(&col_url, &changed_hrefs).await?;
+                        let next_cursor = CalDavSyncCursor {
+                            ctag: col.ctag.clone(),
+                            sync_token: next_sync_token.or_else(|| col.sync_token.clone()),
+                        }
+                        .encode();
+                        fetched_delta = Some(IcloudEventsFetch::Delta {
+                            upserts,
+                            deleted_hrefs,
+                            next_cursor,
+                        });
+                    }
+                    if let Some(delta) = fetched_delta {
+                        evs.push((col.url.clone(), delta));
+                    } else {
+                        let col_events = client.list_events(&col_url, None, None).await?;
+                        let next_cursor = CalDavSyncCursor {
+                            ctag: col.ctag.clone(),
+                            sync_token: col.sync_token.clone(),
+                        }
+                        .encode();
+                        evs.push((
+                            col.url.clone(),
+                            IcloudEventsFetch::Full {
+                                items: col_events,
+                                next_cursor,
+                            },
+                        ));
+                    }
+                }
             }
-            if sync_tasks && col.supports_vtodo {
+            if sync_tasks && col.supports_vtodo && !ctag_unchanged {
                 let col_tasks = client.list_tasks(&col_url, &cal_id, &list_id).await?;
                 tks.push((col.url.clone(), col_tasks));
             }
@@ -1231,19 +1393,86 @@ fn sync_icloud_account(
             }
             report.calendars_discovered += 1;
 
-            if let Some((_, items)) = events_by_cal.iter().find(|(u, _)| u == &full_col_url) {
-                let mut seen_uids = std::collections::HashSet::new();
-                for item in items.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
-                    let ev = icloud_event_to_shared(&cal_id, item);
-                    seen_uids.insert(ev.uid.clone());
-                    upsert_event(ws, ev);
-                    report.events_synced += 1;
+            if let Some((_, fetch)) = events_by_cal.iter().find(|(u, _)| u == &full_col_url) {
+                let col_parsed = validate_icloud_url(&full_col_url).ok();
+                let self_email = account.username.trim();
+                let mark_self_attendee = |ev: &mut CalendarEvent| {
+                    if !self_email.is_empty() {
+                        for att in &mut ev.attendees {
+                            if att.email.eq_ignore_ascii_case(self_email) {
+                                att.is_self = true;
+                            }
+                        }
+                    }
+                };
+                match fetch {
+                    IcloudEventsFetch::Unchanged => {}
+                    IcloudEventsFetch::Delta {
+                        upserts,
+                        deleted_hrefs,
+                        next_cursor,
+                    } => {
+                        let norm_deleted: std::collections::HashSet<String> = deleted_hrefs
+                            .iter()
+                            .filter_map(|dh| {
+                                let col_u = col_parsed.as_ref()?;
+                                let resolved =
+                                    crate::icloud_calendar::resolve_icloud_href(col_u, dh).ok()?;
+                                crate::icloud_calendar::verify_url_within_collection(
+                                    col_u, &resolved,
+                                )
+                                .ok()?;
+                                Some(resolved.path().to_string())
+                            })
+                            .collect();
+                        if !norm_deleted.is_empty() {
+                            ws.events.retain(|e| {
+                                if e.calendar_id != cal_id || e.remote_href.is_empty() {
+                                    return true;
+                                }
+                                let ev_path = col_parsed
+                                    .as_ref()
+                                    .and_then(|cu| {
+                                        crate::icloud_calendar::resolve_icloud_href(
+                                            cu,
+                                            &e.remote_href,
+                                        )
+                                        .ok()
+                                    })
+                                    .map(|u| u.path().to_string())
+                                    .unwrap_or_else(|| e.remote_href.clone());
+                                !norm_deleted.contains(&ev_path)
+                            });
+                        }
+                        for item in upserts.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
+                            let mut ev = icloud_event_to_shared(&cal_id, item);
+                            mark_self_attendee(&mut ev);
+                            upsert_event(ws, ev);
+                            report.events_synced += 1;
+                        }
+                        if let Some(c) = ws.calendars.iter_mut().find(|c| c.id == cal_id) {
+                            c.sync_token = next_cursor.clone();
+                        }
+                    }
+                    IcloudEventsFetch::Full { items, next_cursor } => {
+                        let mut seen_uids = std::collections::HashSet::new();
+                        for item in items.iter().take(MAX_RESOURCES_PER_COLLECTION).cloned() {
+                            let mut ev = icloud_event_to_shared(&cal_id, item);
+                            mark_self_attendee(&mut ev);
+                            seen_uids.insert(ev.uid.clone());
+                            upsert_event(ws, ev);
+                            report.events_synced += 1;
+                        }
+                        ws.events.retain(|e| {
+                            e.calendar_id != cal_id
+                                || seen_uids.contains(&e.uid)
+                                || e.remote_href.is_empty()
+                        });
+                        if let Some(c) = ws.calendars.iter_mut().find(|c| c.id == cal_id) {
+                            c.sync_token = next_cursor.clone();
+                        }
+                    }
                 }
-                ws.events.retain(|e| {
-                    e.calendar_id != cal_id
-                        || seen_uids.contains(&e.uid)
-                        || e.remote_href.is_empty()
-                });
             }
         }
 
@@ -1557,12 +1786,26 @@ fn resolve_caldav_event_url(
     } else {
         ParsedUrl::parse(&account.server_url)?.resolve_href(&calendar.remote_href)?
     };
-    if !event.remote_href.trim().is_empty() {
-        return base.resolve_href(&event.remote_href);
-    }
     let mut base_path = base.path_and_query.clone();
+    if let Some(q_idx) = base_path.find('?') {
+        base_path.truncate(q_idx);
+    }
     if !base_path.ends_with('/') {
         base_path.push('/');
+    }
+    if !event.remote_href.trim().is_empty() {
+        let resolved = base.resolve_href(&event.remote_href)?;
+        let res_path = resolved
+            .path_and_query
+            .split('?')
+            .next()
+            .unwrap_or(&resolved.path_and_query);
+        if !res_path.starts_with(&base_path) || res_path == base_path {
+            return Err(format!(
+                "refusing CalDAV event href outside target calendar collection: {res_path}"
+            ));
+        }
+        return Ok(resolved);
     }
     let safe_uid: String = event
         .uid
@@ -1687,6 +1930,19 @@ pub fn merge_synced_workspace(
     synced: CalendarWorkspace,
     succeeded_accounts: &[String],
 ) {
+    let empty = std::collections::HashSet::new();
+    merge_synced_workspace_preserving(live, synced, succeeded_accounts, &empty);
+}
+
+/// Like [`merge_synced_workspace`], except events whose `uid` is in `protected_uids`
+/// (e.g., edited or created locally while an async background sync was in flight) are
+/// never overwritten or pruned by stale in-flight sync results.
+pub fn merge_synced_workspace_preserving(
+    live: &mut CalendarWorkspace,
+    synced: CalendarWorkspace,
+    succeeded_accounts: &[String],
+    protected_uids: &std::collections::HashSet<String>,
+) {
     use std::collections::HashSet;
 
     // Always mirror last_sync_unix / last_sync_error for all accounts (including failed ones)
@@ -1719,6 +1975,7 @@ pub fn merge_synced_workspace(
             dst.color_rgb = cal.color_rgb;
             dst.read_only = cal.read_only;
             dst.remote_href = cal.remote_href.clone();
+            dst.sync_token = cal.sync_token.clone();
         } else {
             live.calendars.push(cal.clone());
         }
@@ -1762,6 +2019,9 @@ pub fn merge_synced_workspace(
         .map(|e| (e.calendar_id.clone(), e.uid.clone()))
         .collect();
     live.events.retain(|e| {
+        if protected_uids.contains(&e.uid) {
+            return true;
+        }
         if !all_live_succeeded_cals.contains(&e.calendar_id) {
             // Also drop events orphaned from a deleted remote calendar of a succeeded account
             return live.calendars.iter().any(|c| c.id == e.calendar_id);
@@ -1772,7 +2032,7 @@ pub fn merge_synced_workspace(
     for ev in synced
         .events
         .into_iter()
-        .filter(|e| synced_cal_ids.contains(&e.calendar_id))
+        .filter(|e| synced_cal_ids.contains(&e.calendar_id) && !protected_uids.contains(&e.uid))
     {
         if let Some(dst) = live
             .events

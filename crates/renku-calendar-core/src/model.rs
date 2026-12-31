@@ -161,6 +161,131 @@ pub struct CalendarSource {
     pub read_only: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttendeeStatus {
+    #[default]
+    NeedsAction,
+    Accepted,
+    Tentative,
+    Declined,
+}
+
+impl AttendeeStatus {
+    pub fn as_ics_partstat(self) -> &'static str {
+        match self {
+            Self::NeedsAction => "NEEDS-ACTION",
+            Self::Accepted => "ACCEPTED",
+            Self::Tentative => "TENTATIVE",
+            Self::Declined => "DECLINED",
+        }
+    }
+
+    pub fn as_google_status(self) -> &'static str {
+        match self {
+            Self::NeedsAction => "needsAction",
+            Self::Accepted => "accepted",
+            Self::Tentative => "tentative",
+            Self::Declined => "declined",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "accepted" => Self::Accepted,
+            "tentative" | "maybe" => Self::Tentative,
+            "declined" => Self::Declined,
+            _ => Self::NeedsAction,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::NeedsAction => "Awaiting Reply",
+            Self::Accepted => "Accepted",
+            Self::Tentative => "Maybe",
+            Self::Declined => "Declined",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventAttendee {
+    pub email: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: AttendeeStatus,
+    #[serde(default)]
+    pub is_self: bool,
+}
+
+/// Extracts and strictly validates an `https://` video-conference URL (Google Meet, Zoom,
+/// Microsoft Teams, Jitsi, Webex, Whereby, Element) from explicit conference metadata,
+/// location, or notes. Rejects non-HTTPS schemes and untrusted hosts.
+pub fn extract_meeting_url(
+    explicit: Option<&str>,
+    location: &str,
+    notes: &str,
+) -> Option<String> {
+    const ALLOWED_EXACT: &[&str] = &[
+        "meet.google.com",
+        "teams.microsoft.com",
+        "teams.live.com",
+        "meet.jit.si",
+        "whereby.com",
+        "meet.element.io",
+    ];
+    const ALLOWED_SUFFIXES: &[&str] = &[".zoom.us", ".webex.com"];
+
+    let is_meeting_url = |raw: &str| -> Option<String> {
+        let trimmed = raw
+            .trim()
+            .trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | ',' | '.' | ';'));
+        if !trimmed.starts_with("https://") || trimmed.len() > 512 {
+            return None;
+        }
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return None;
+        }
+        let parsed = url::Url::parse(trimmed).ok()?;
+        if parsed.scheme() != "https"
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || !matches!(parsed.port(), None | Some(443))
+        {
+            return None;
+        }
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        let allowed = ALLOWED_EXACT.iter().any(|&h| h == host)
+            || host == "zoom.us"
+            || host == "webex.com"
+            || ALLOWED_SUFFIXES.iter().any(|&suf| {
+                host.strip_suffix(suf)
+                    .is_some_and(|prefix| !prefix.is_empty() && !prefix.starts_with('.') && !prefix.ends_with('.'))
+            });
+        if allowed {
+            Some(parsed.to_string())
+        } else {
+            None
+        }
+    };
+
+    if let Some(raw) = explicit
+        && let Some(valid) = is_meeting_url(raw)
+    {
+        return Some(valid);
+    }
+    for hay in [location, notes] {
+        for token in hay.split_whitespace() {
+            if let Some(valid) = is_meeting_url(token) {
+                return Some(valid);
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarEvent {
     pub uid: String,
@@ -187,6 +312,16 @@ pub struct CalendarEvent {
     pub remote_href: String,
     #[serde(default)]
     pub modified_unix: u64,
+    #[serde(default)]
+    pub tzid: Option<String>,
+    #[serde(default)]
+    pub exdates: Vec<CivilDate>,
+    #[serde(default)]
+    pub attendees: Vec<EventAttendee>,
+    #[serde(default)]
+    pub meeting_url: Option<String>,
+    #[serde(default)]
+    pub organizer: Option<String>,
 }
 
 impl CalendarEvent {
@@ -215,7 +350,29 @@ impl CalendarEvent {
             etag: String::new(),
             remote_href: String::new(),
             modified_unix: now_unix_secs(),
+            tzid: None,
+            exdates: Vec::new(),
+            attendees: Vec::new(),
+            meeting_url: None,
+            organizer: None,
         })
+    }
+
+    /// Returns the resolved validated `https://` meeting URL (from `meeting_url`, `location`, or `notes`).
+    pub fn resolved_meeting_url(&self) -> Option<String> {
+        extract_meeting_url(self.meeting_url.as_deref(), &self.location, &self.notes)
+    }
+
+    /// Returns this event's display `(start_date, start_time, end_date, end_time)` converted into
+    /// the current system local timezone when `tzid` is set and `!all_day`.
+    pub fn display_local_bounds(&self) -> (CivilDate, CivilTime, CivilDate, CivilTime) {
+        if self.all_day || self.tzid.is_none() {
+            return (self.start_date, self.start_time, self.end_date, self.end_time);
+        }
+        let tz = self.tzid.as_deref();
+        let (sd, st) = crate::tz::to_display_local(self.start_date, self.start_time, tz);
+        let (ed, et) = crate::tz::to_display_local(self.end_date, self.end_time, tz);
+        (sd, st, ed, et)
     }
 
     pub fn duration_minutes(&self) -> u16 {
@@ -642,6 +799,246 @@ impl CalendarWorkspace {
         Ok(true)
     }
 
+    /// Removes a connected remote account and all of its calendars, task lists, events, and tasks.
+    /// Refuses to remove the built-in `local` account.
+    pub fn remove_account(&mut self, account_id: &str) -> Result<(), String> {
+        if account_id == "local"
+            || self
+                .account_by_id(account_id)
+                .is_some_and(|a| a.provider == AccountProvider::Local)
+        {
+            return Err("cannot remove the local 'On This Computer' account".to_string());
+        }
+        if self.account_by_id(account_id).is_none() {
+            return Err(format!("account '{account_id}' not found"));
+        }
+        let cal_ids: std::collections::HashSet<String> = self
+            .calendars
+            .iter()
+            .filter(|c| c.account_id == account_id)
+            .map(|c| c.id.clone())
+            .collect();
+        let list_ids: std::collections::HashSet<String> = self
+            .task_lists
+            .iter()
+            .filter(|l| l.account_id == account_id)
+            .map(|l| l.id.clone())
+            .collect();
+        self.events.retain(|e| !cal_ids.contains(&e.calendar_id));
+        self.tasks.retain(|t| !list_ids.contains(&t.list_id));
+        self.calendars.retain(|c| c.account_id != account_id);
+        self.task_lists.retain(|l| l.account_id != account_id);
+        self.accounts.retain(|a| a.id != account_id);
+        Ok(())
+    }
+
+    /// Creates a new local calendar under `On This Computer`.
+    pub fn create_local_calendar(
+        &mut self,
+        name: &str,
+        color_rgb: u32,
+    ) -> Result<CalendarSource, String> {
+        let clean = sanitize_display_text(name.trim(), false);
+        if clean.is_empty() {
+            return Err("calendar name is required".to_string());
+        }
+        let local_acc_id = self
+            .accounts
+            .iter()
+            .find(|a| a.provider == AccountProvider::Local)
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| "local".to_string());
+        let id = format!(
+            "cal-local-{}",
+            random_uuid_v4()?
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(10)
+                .collect::<String>()
+        );
+        let cal = CalendarSource {
+            id,
+            account_id: local_acc_id,
+            name: clean,
+            color_rgb,
+            visible: true,
+            remote_href: String::new(),
+            sync_token: String::new(),
+            read_only: false,
+        };
+        self.calendars.push(cal.clone());
+        Ok(cal)
+    }
+
+    pub fn is_local_calendar(&self, calendar_id: &str) -> bool {
+        self.calendar_by_id(calendar_id)
+            .and_then(|c| self.account_by_id(&c.account_id))
+            .is_some_and(|a| a.provider == AccountProvider::Local)
+    }
+
+    pub fn rename_local_calendar(
+        &mut self,
+        calendar_id: &str,
+        new_name: &str,
+    ) -> Result<(), String> {
+        if !self.is_local_calendar(calendar_id) {
+            return Err("only local calendars can be renamed".to_string());
+        }
+        let clean = sanitize_display_text(new_name.trim(), false);
+        if clean.is_empty() {
+            return Err("calendar name is required".to_string());
+        }
+        let cal = self
+            .calendars
+            .iter_mut()
+            .find(|c| c.id == calendar_id)
+            .ok_or_else(|| "calendar not found".to_string())?;
+        cal.name = clean;
+        Ok(())
+    }
+
+    pub fn recolor_local_calendar(
+        &mut self,
+        calendar_id: &str,
+        color_rgb: u32,
+    ) -> Result<(), String> {
+        if !self.is_local_calendar(calendar_id) {
+            return Err("only local calendars can be recolored".to_string());
+        }
+        let cal = self
+            .calendars
+            .iter_mut()
+            .find(|c| c.id == calendar_id)
+            .ok_or_else(|| "calendar not found".to_string())?;
+        cal.color_rgb = color_rgb;
+        Ok(())
+    }
+
+    /// Deletes a local calendar and its events, keeping at least one local calendar.
+    pub fn delete_local_calendar(&mut self, calendar_id: &str) -> Result<(), String> {
+        if !self.is_local_calendar(calendar_id) {
+            return Err("only local calendars can be deleted".to_string());
+        }
+        let local_count = self
+            .calendars
+            .iter()
+            .filter(|c| self.is_local_calendar(&c.id))
+            .count();
+        if local_count <= 1 {
+            return Err("cannot delete the last local calendar".to_string());
+        }
+        self.events.retain(|e| e.calendar_id != calendar_id);
+        self.calendars.retain(|c| c.id != calendar_id);
+        Ok(())
+    }
+
+    /// Excludes a single `occurrence_date` from a recurring event (`EXDATE`) and returns
+    /// the updated parent event for remote sync.
+    pub fn exclude_occurrence(
+        &mut self,
+        uid: &str,
+        occurrence_date: CivilDate,
+    ) -> Result<CalendarEvent, EventEditError> {
+        if self.event_by_uid(uid).is_none() {
+            return Err(EventEditError::NotFound);
+        }
+        if self.is_event_read_only(uid) {
+            return Err(EventEditError::ReadOnlyCalendar);
+        }
+        let ev = self.event_by_uid_mut(uid).ok_or(EventEditError::NotFound)?;
+        if !ev.exdates.contains(&occurrence_date) {
+            ev.exdates.push(occurrence_date);
+            ev.exdates.sort();
+        }
+        ev.modified_unix = now_unix_secs();
+        Ok(ev.clone())
+    }
+
+    /// Detaches a single occurrence of a recurring event: records `occurrence_date` in the
+    /// parent's `exdates` and inserts a standalone non-recurring `override_event`.
+    pub fn detach_occurrence_override(
+        &mut self,
+        uid: &str,
+        occurrence_date: CivilDate,
+        mut override_event: CalendarEvent,
+    ) -> Result<(CalendarEvent, CalendarEvent), EventEditError> {
+        let parent = self.exclude_occurrence(uid, occurrence_date)?;
+        override_event.rrule = None;
+        override_event.exdates.clear();
+        override_event.remote_href.clear();
+        override_event.etag.clear();
+        override_event.modified_unix = now_unix_secs();
+        if override_event.uid.is_empty() || override_event.uid == uid {
+            override_event.uid =
+                random_uuid_v4().unwrap_or_else(|_| format!("{uid}-ex-{}", occurrence_date.to_iso()));
+        }
+        self.events.push(override_event.clone());
+        Ok((parent, override_event))
+    }
+
+    /// Updates the current user's RSVP status on an event's attendee list and returns the updated event.
+    pub fn set_self_rsvp(
+        &mut self,
+        uid: &str,
+        self_email: Option<&str>,
+        status: AttendeeStatus,
+    ) -> Result<CalendarEvent, EventEditError> {
+        if self.event_by_uid(uid).is_none() {
+            return Err(EventEditError::NotFound);
+        }
+        if self.is_event_read_only(uid) {
+            return Err(EventEditError::ReadOnlyCalendar);
+        }
+        let ev = self.event_by_uid_mut(uid).ok_or(EventEditError::NotFound)?;
+        let email_lc = self_email
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty());
+        if let Some(att) = ev.attendees.iter_mut().find(|a| {
+            a.is_self
+                || email_lc
+                    .as_deref()
+                    .is_some_and(|e| a.email.eq_ignore_ascii_case(e))
+        }) {
+            att.status = status;
+            att.is_self = true;
+        } else if let Some(email) = email_lc {
+            ev.attendees.push(EventAttendee {
+                email,
+                name: String::new(),
+                status,
+                is_self: true,
+            });
+        } else {
+            return Err(EventEditError::NotFound);
+        }
+        ev.modified_unix = now_unix_secs();
+        Ok(ev.clone())
+    }
+
+    /// Returns tasks with a `due_date` falling inside `[range_start, range_end]`.
+    pub fn dated_tasks_in_range(
+        &self,
+        range_start: CivilDate,
+        range_end: CivilDate,
+    ) -> Vec<&TaskItem> {
+        let mut out: Vec<&TaskItem> = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.due_date
+                    .is_some_and(|d| d >= range_start && d <= range_end)
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.due_date
+                .cmp(&b.due_date)
+                .then_with(|| a.completed.cmp(&b.completed))
+                .then_with(|| a.due_time.cmp(&b.due_time))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        out
+    }
+
     pub fn task_list_by_id(&self, id: &str) -> Option<&TaskList> {
         self.task_lists.iter().find(|l| l.id == id)
     }
@@ -726,25 +1123,63 @@ impl CalendarWorkspace {
                 .saturating_sub(ev.start_date.days_since_epoch())
                 + 1)
             .clamp(1, 31) as u32;
+            let tz_pad = if !ev.all_day && ev.tzid.is_some() { 1 } else { 0 };
 
             if let Some(ref rule) = ev.rrule {
-                let lookback = range_start.add_days(-(i64::from(span_days) - 1));
-                for occ_date in rule.expand_dates(ev.start_date, lookback, range_end) {
-                    out.push(EventOccurrence {
-                        event_uid: ev.uid.clone(),
-                        calendar_id: ev.calendar_id.clone(),
-                        occurrence_date: occ_date,
-                        span_days,
-                    });
+                let lookback = range_start.add_days(-(i64::from(span_days) - 1) - tz_pad);
+                let expand_end = range_end.add_days(tz_pad);
+                for orig_date in rule.expand_dates(ev.start_date, lookback, expand_end) {
+                    if ev.exdates.contains(&orig_date) {
+                        continue;
+                    }
+                    let (disp_date, disp_span) = if !ev.all_day && ev.tzid.is_some() {
+                        let (ds, _) = crate::tz::to_display_local(
+                            orig_date,
+                            ev.start_time,
+                            ev.tzid.as_deref(),
+                        );
+                        let (de, _) = crate::tz::to_display_local(
+                            orig_date.add_days(i64::from(span_days) - 1),
+                            ev.end_time,
+                            ev.tzid.as_deref(),
+                        );
+                        let sp = (de
+                            .days_since_epoch()
+                            .saturating_sub(ds.days_since_epoch())
+                            + 1)
+                        .clamp(1, 31) as u32;
+                        (ds, sp)
+                    } else {
+                        (orig_date, span_days)
+                    };
+                    let disp_end = disp_date.add_days(i64::from(disp_span) - 1);
+                    if disp_date <= range_end && disp_end >= range_start {
+                        out.push(EventOccurrence {
+                            event_uid: ev.uid.clone(),
+                            calendar_id: ev.calendar_id.clone(),
+                            occurrence_date: disp_date,
+                            span_days: disp_span,
+                        });
+                    }
                 }
             } else {
-                let ev_end = ev.end_date.max(ev.start_date);
-                if ev.start_date <= range_end && ev_end >= range_start {
+                let (disp_start, disp_end) = if !ev.all_day && ev.tzid.is_some() {
+                    let (ds, _, de, _) = ev.display_local_bounds();
+                    (ds, de.max(ds))
+                } else {
+                    (ev.start_date, ev.end_date.max(ev.start_date))
+                };
+                let disp_span = (disp_end
+                    .days_since_epoch()
+                    .saturating_sub(disp_start.days_since_epoch())
+                    + 1)
+                .clamp(1, 31) as u32;
+                if disp_start <= range_end && disp_end >= range_start {
                     out.push(EventOccurrence {
                         event_uid: ev.uid.clone(),
                         calendar_id: ev.calendar_id.clone(),
-                        occurrence_date: ev.start_date,
-                        span_days,
+                        occurrence_date: disp_start,
+                        span_days: disp_span,
                     });
                 }
             }
@@ -755,8 +1190,8 @@ impl CalendarWorkspace {
             a.occurrence_date
                 .cmp(&b.occurrence_date)
                 .then_with(|| {
-                    let ta = ea.map(|e| (!e.all_day, e.start_time));
-                    let tb = eb.map(|e| (!e.all_day, e.start_time));
+                    let ta = ea.map(|e| (!e.all_day, e.display_local_bounds().1));
+                    let tb = eb.map(|e| (!e.all_day, e.display_local_bounds().1));
                     ta.cmp(&tb)
                 })
                 .then_with(|| a.event_uid.cmp(&b.event_uid))
@@ -976,6 +1411,11 @@ impl CalendarWorkspace {
                 etag: String::new(),
                 remote_href: String::new(),
                 modified_unix: now_unix_secs(),
+                tzid: None,
+                exdates: Vec::new(),
+                attendees: Vec::new(),
+                meeting_url: None,
+                organizer: None,
             },
             CalendarEvent {
                 uid: "demo-ev-gpui".to_string(),
@@ -994,6 +1434,11 @@ impl CalendarWorkspace {
                 etag: String::new(),
                 remote_href: String::new(),
                 modified_unix: now_unix_secs(),
+                tzid: None,
+                exdates: Vec::new(),
+                attendees: Vec::new(),
+                meeting_url: Some("https://meet.google.com/ren-kuos-gpui".to_string()),
+                organizer: Some("alex@renku.dev".to_string()),
             },
             CalendarEvent {
                 uid: "demo-ev-triage".to_string(),
@@ -1012,6 +1457,11 @@ impl CalendarWorkspace {
                 etag: String::new(),
                 remote_href: String::new(),
                 modified_unix: now_unix_secs(),
+                tzid: None,
+                exdates: Vec::new(),
+                attendees: Vec::new(),
+                meeting_url: None,
+                organizer: None,
             },
             CalendarEvent {
                 uid: "demo-ev-lunch".to_string(),
@@ -1030,6 +1480,11 @@ impl CalendarWorkspace {
                 etag: String::new(),
                 remote_href: String::new(),
                 modified_unix: now_unix_secs(),
+                tzid: None,
+                exdates: Vec::new(),
+                attendees: Vec::new(),
+                meeting_url: None,
+                organizer: None,
             },
             CalendarEvent {
                 uid: "demo-ev-kickoff".to_string(),
@@ -1048,6 +1503,24 @@ impl CalendarWorkspace {
                 etag: String::new(),
                 remote_href: String::new(),
                 modified_unix: now_unix_secs(),
+                tzid: None,
+                exdates: Vec::new(),
+                attendees: vec![
+                    EventAttendee {
+                        email: "alex@renku.dev".to_string(),
+                        name: "Alex".to_string(),
+                        status: AttendeeStatus::Accepted,
+                        is_self: true,
+                    },
+                    EventAttendee {
+                        email: "maya@renku.dev".to_string(),
+                        name: "Maya".to_string(),
+                        status: AttendeeStatus::Tentative,
+                        is_self: false,
+                    },
+                ],
+                meeting_url: Some("https://meet.google.com/abc-defg-hij".to_string()),
+                organizer: Some("maya@renku.dev".to_string()),
             },
             CalendarEvent {
                 uid: "demo-ev-release-sync".to_string(),
@@ -1066,6 +1539,11 @@ impl CalendarWorkspace {
                 etag: String::new(),
                 remote_href: String::new(),
                 modified_unix: now_unix_secs(),
+                tzid: None,
+                exdates: Vec::new(),
+                attendees: Vec::new(),
+                meeting_url: None,
+                organizer: None,
             },
             CalendarEvent {
                 uid: "demo-ev-demo".to_string(),
@@ -1084,6 +1562,11 @@ impl CalendarWorkspace {
                 etag: String::new(),
                 remote_href: String::new(),
                 modified_unix: now_unix_secs(),
+                tzid: None,
+                exdates: Vec::new(),
+                attendees: Vec::new(),
+                meeting_url: None,
+                organizer: None,
             },
         ];
 
@@ -1558,5 +2041,76 @@ mod tests {
             ws.move_event_to_calendar("missing-uid", "cal-personal"),
             Err(EventEditError::NotFound)
         );
+    }
+
+    #[test]
+    fn local_calendar_account_crud_exdates_rsvp_and_meeting_urls() {
+        let mut ws = CalendarWorkspace::new_default();
+        // Local account cannot be removed
+        assert!(ws.remove_account("local").is_err());
+        // Create, rename, recolor, and delete local calendar
+        let created = ws.create_local_calendar("Projects", COLOR_PURPLE).unwrap();
+        assert_eq!(created.name, "Projects");
+        ws.rename_local_calendar(&created.id, "Side Projects").unwrap();
+        ws.recolor_local_calendar(&created.id, COLOR_TEAL).unwrap();
+        let cal = ws.calendar_by_id(&created.id).unwrap();
+        assert_eq!(cal.name, "Side Projects");
+        assert_eq!(cal.color_rgb, COLOR_TEAL);
+        ws.delete_local_calendar(&created.id).unwrap();
+        assert!(ws.calendar_by_id(&created.id).is_none());
+
+        // EXDATE single-occurrence exclusion & detach override
+        let start = CivilDate::new(2026, 12, 28).unwrap();
+        let mut rec = CalendarEvent::new(
+            "cal-personal",
+            "Daily Standup",
+            start,
+            CivilTime::new(9, 0).unwrap(),
+            start,
+            CivilTime::new(9, 30).unwrap(),
+        )
+        .unwrap();
+        rec.uid = "rec-1".into();
+        rec.rrule = Some(RecurrenceRule::daily());
+        ws.events.push(rec);
+
+        let dec29 = start.add_days(1);
+        let dec30 = start.add_days(2);
+        ws.exclude_occurrence("rec-1", dec29).unwrap();
+        let occs = ws.occurrences_in_range(start, dec30, "");
+        let dates: Vec<CivilDate> = occs.iter().map(|o| o.occurrence_date).collect();
+        assert_eq!(dates, vec![start, dec30]);
+
+        let mut ov = ws.event_by_uid("rec-1").unwrap().clone();
+        ov.title = "Moved Standup".into();
+        ov.start_date = dec30;
+        ov.end_date = dec30;
+        ov.start_time = CivilTime::new(11, 0).unwrap();
+        ov.end_time = CivilTime::new(11, 30).unwrap();
+        let (parent, detached) = ws.detach_occurrence_override("rec-1", dec30, ov).unwrap();
+        assert!(parent.exdates.contains(&dec30));
+        assert!(detached.rrule.is_none());
+        assert_ne!(detached.uid, "rec-1");
+
+        // RSVP update
+        ws.set_self_rsvp(&detached.uid, Some("me@example.com"), AttendeeStatus::Accepted)
+            .unwrap();
+        assert_eq!(
+            ws.event_by_uid(&detached.uid).unwrap().attendees[0].status,
+            AttendeeStatus::Accepted
+        );
+
+        // Meeting URL validation: allow trusted HTTPS video links, reject unsafe schemes/hosts
+        assert_eq!(
+            extract_meeting_url(None, "Join https://meet.google.com/abc-defg-hij now", "").as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+        assert_eq!(
+            extract_meeting_url(None, "", "Link: https://acme.zoom.us/j/123456789").as_deref(),
+            Some("https://acme.zoom.us/j/123456789")
+        );
+        assert!(extract_meeting_url(Some("javascript:alert(1)"), "", "").is_none());
+        assert!(extract_meeting_url(Some("http://meet.google.com/abc"), "", "").is_none());
+        assert!(extract_meeting_url(Some("https://evil.example.com/meet.google.com"), "", "").is_none());
     }
 }

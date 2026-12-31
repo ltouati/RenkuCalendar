@@ -225,7 +225,7 @@ impl TasksView {
                 loop {
                     let fired = renku_calendar_core::reminders::check_and_fire_reminders(
                         &rem_dir,
-                        renku_calendar_core::datetime::now_civil_utc(),
+                        renku_calendar_core::tz::now_civil_local(),
                         false,
                     )
                     .unwrap_or_default();

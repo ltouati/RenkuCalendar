@@ -11,7 +11,7 @@ New Event	Calendar		新規予定
 + New Event	Calendar		+ 新規予定
 New Task	Tasks		新規タスク
 + New Task	Tasks		+ 新規タスク
-Edit Event	Calendar		編集
+Edit Event	Calendar		予定を編集
 Edit Task	Tasks		編集
 Delete	Calendar		削除
 Cancel	Calendar		キャンセル
@@ -42,10 +42,10 @@ ICS Subscription	Calendar		ICS 照会
 Add Account…	Calendar		アカウントを追加…
 Add Calendar Account	Calendar		カレンダーアカウントを追加
 Connect Google Calendar, Apple iCloud, or any CalDAV server.	Calendar		Google カレンダー、Apple iCloud、または CalDAV サーバーに接続します。
-Sign in with Google (OAuth 2.0) for events & calendars	Calendar		Google (OAuth 2.0) でサインインして予定を同期
-Connect via iCloud CalDAV with an app-specific password	Calendar		App用パスワードで iCloud CalDAV に接続
+Sign in with Google (OAuth 2.0) for events & calendars	Calendar		Google でサインインしてカレンダーと予定を同期
+Connect via iCloud CalDAV with an app-specific password	Calendar		Apple Account と App 用パスワードで接続
 Nextcloud, Fastmail, Radicale, Baïkal, or any CalDAV URL	Calendar		Nextcloud・Fastmail・Radicale・Baïkal などの CalDAV URL
-Read-only webcal:// or https:// .ics feed URL	Calendar		読み取り専用の webcal:// または https:// .ics フィード
+Read-only webcal:// or https:// .ics feed URL	Calendar		読み取り専用のカレンダーリンク（.ics / webcal）
 Sync All Now	Calendar		今すぐ同期
 Synced	Calendar		同期済み
 Syncing…	Calendar		同期中…
@@ -64,11 +64,11 @@ Google Client ID is required for browser sign-in.	Calendar		ブラウザサイ�
 Google sign-in is not configured for this build.	Calendar		このビルドでは Google サインインが設定されていません。
 OAuth Client ID	Calendar		OAuth クライアント ID
 OAuth Client Secret	Calendar		OAuth クライアントシークレット
-Opens your browser to sign in securely with Google (OAuth 2.0).	Calendar		ブラウザを開いて Google (OAuth 2.0) で安全にサインインします。
+Opens your browser to sign in securely with Google (OAuth 2.0).	Calendar		ブラウザを開いて Google で安全にサインインします。
 App-Specific Password	Calendar		アプリ用パスワード
 Generate an app-specific password at account.apple.com.	Calendar		account.apple.com でアプリ用パスワードを作成してください。
 Credentials are stored privately on this computer.	Calendar		認証情報はこのコンピュータ上にプライベート保存されます。
-Also sync Tasks (VTODO) with Tasks app	Calendar		タスク (VTODO) もタスクアプリと同期する
+Also sync Tasks (VTODO) with Tasks app	Calendar		タスクアプリとタスクも同期する
 Connect Account	Calendar		アカウントを接続
 Remove Account	Calendar		アカウントを削除
 Date	Calendar		日付
@@ -145,7 +145,7 @@ Event deleted.	Calendar		予定を削除しました。
 Task deleted.	Tasks		タスクを削除しました。
 List name is required.	Tasks		リスト名は必須です。
 No matching events.	Calendar		一致する予定はありません。
-No remote accounts configured.	Calendar		リモートアカウントが設定されていません。
+No remote accounts configured.	Calendar		オンラインアカウントはまだ追加されていません。
 January	Calendar		1月
 February	Calendar		2月
 March	Calendar		3月
@@ -191,3 +191,86 @@ F	Calendar		金
 S	Calendar		土
 Su	Calendar		日
 At time	Calendar		時刻通り
+"{title}" is a recurring event. Delete only this occurrence or all events in the series?	Calendar		「{title}」は繰り返しの予定です。この予定のみ削除しますか、それともすべて削除しますか？
+"{title}" is a recurring event. Do you want to edit only this occurrence or all events in the series?	Calendar		「{title}」は繰り返しの予定です。この予定のみ編集しますか、それともすべて編集しますか？
+Accept	Calendar		承諾
+Accepted	Calendar		承諾済み
+Account removed.	Calendar		アカウントを削除しました。
+Accounts…	Calendar		アカウント…
+All Events	Calendar		すべての予定
+Attendees	Calendar		参加者
+Awaiting Reply	Calendar		返信待ち
+Calendar Name	Calendar		カレンダー名
+Calendar deleted.	Calendar		カレンダーを削除しました。
+Calendar saved.	Calendar		カレンダーを保存しました。
+Color	Calendar		カラー
+Decline	Calendar		辞退
+Declined	Calendar		辞退済み
+Delete Calendar?	Calendar		カレンダーを削除しますか？
+Delete Calendar…	Calendar		カレンダーを削除…
+Delete local calendar "{name}" and all of its events?	Calendar		ローカルカレンダー「{name}」とすべての予定を削除しますか？
+Done	Calendar		完了
+Edit Local Calendar	Calendar		ローカルカレンダーを編集
+Edit Recurring Event	Calendar		繰り返しの予定を編集
+Edit This Occurrence	Calendar		この予定のみ編集
+End Date	Calendar		終了日
+Hide Tasks on Grid	Calendar		グリッド上のタスクを非表示
+Import	Calendar		インポート
+Import Calendar File	Calendar		カレンダーファイルをインポート
+Import Into Calendar	Calendar		インポート先カレンダー
+Imported {count} event(s).	Calendar		{count} 件の予定をインポートしました。
+Join Meeting	Calendar		会議に参加
+Local	Calendar		ローカル
+Manage Accounts	Calendar		アカウント管理
+Manage Accounts…	Calendar		アカウント管理…
+Maybe	Calendar		未定
+New Local Calendar	Calendar		新規ローカルカレンダー
+New Local Calendar…	Calendar		新規ローカルカレンダー…
+No events found in file.	Calendar		ファイルに予定が見つかりませんでした。
+No upcoming events	Calendar		今後の予定はありません
+Not synced yet	Calendar		未同期
+Occurrence removed.	Calendar		この予定を削除しました。
+Opening meeting link…	Calendar		会議リンクを開いています…
+RSVP: {status}	Calendar		出欠: {status}
+Reconnect	Calendar		再接続
+Redo	Calendar		やり直す
+Redone.	Calendar		やり直しました。
+Remove	Calendar		削除
+Remove "{name}" and delete its stored credentials from this computer?	Calendar		「{name}」を削除し、保存された認証情報をこのコンピュータから消去しますか？
+Remove Account?	Calendar		アカウントを削除しますか？
+Rename / Change Color…	Calendar		名前・カラーを変更…
+Saved locally — will sync when online.	Calendar		ローカルに保存しました — オンライン時に同期します。
+Show Tasks	Calendar		タスクを表示
+Show Tasks on Grid	Calendar		グリッドにタスクを表示
+Task completed.	Calendar		タスクを完了しました。
+Task reopened.	Calendar		タスクを再開しました。
+This Event Only	Calendar		この予定のみ
+Timezone	Calendar		タイムゾーン
+Undo	Calendar		元に戻す
+Undone.	Calendar		元に戻しました。
+Up Next	Calendar		次の予定
+{count} pending	Calendar		未同期 {count} 件
++{count} more	Calendar		ほか {count} 件
+Account reconnected.	Calendar		アカウントを再接続しました。
+Are you sure you want to delete "{title}"?	Calendar		「{title}」を削除してもよろしいですか？
+Calendar name is required.	Calendar		カレンダー名を入力してください。
+Could not reach the server. Check your internet connection.	Calendar		サーバーに接続できません。インターネット接続を確認してください。
+End date must be on or after start date.	Calendar		終了日は開始日以降にしてください。
+End time must be after start time.	Calendar		終了時刻は開始時刻より後にしてください。
+Enter a valid server address (https://…).	Calendar		有効なサーバーアドレス（https://…）を入力してください。
+Imported 1 event.	Calendar		1 件の予定を読み込みました。
+Imported 1 task.	Calendar		1 件のタスクを読み込みました。
+Imported {count} events.	Calendar		{count} 件の予定を読み込みました。
+Imported {count} tasks.	Calendar		{count} 件のタスクを読み込みました。
+Imported {events} events and {tasks} tasks.	Calendar		予定 {events} 件とタスク {tasks} 件を読み込みました。
+Invalid date (use YYYY-MM-DD)	Calendar		日付が無効です（YYYY-MM-DD 形式）
+Invalid end date (use YYYY-MM-DD)	Calendar		終了日が無効です（YYYY-MM-DD 形式）
+Invalid end time (use HH:MM)	Calendar		終了時刻が無効です（HH:MM 形式）
+Invalid start time (use HH:MM)	Calendar		開始時刻が無効です（HH:MM 形式）
+No matching attendee email found for this calendar.	Calendar		このカレンダーに一致する参加者のメールアドレスが見つかりません。
+Passwords vault is locked. Unlock Passwords to remove credentials.	Calendar		パスワード保管庫がロックされています。認証情報を削除するにはロックを解除してください。
+Read-only	Calendar		読み取り専用
+Sign-in expired — click Reconnect.	Calendar		サインインの有効期限が切れました。「再接続」をクリックしてください。
+Sync failed — click Reconnect or try again later.	Calendar		同期に失敗しました。再接続するか、後でもう一度お試しください。
+You must keep at least one local calendar.	Calendar		少なくとも 1 つのローカルカレンダーを残す必要があります。
+Personal	Calendar		個人

@@ -51,6 +51,33 @@ pub fn format_duration_compact(start: CivilTime, end: CivilTime) -> String {
     }
 }
 
+pub fn format_duration_compact_dates(
+    start_date: CivilDate,
+    start: CivilTime,
+    end_date: CivilDate,
+    end: CivilTime,
+) -> String {
+    if end_date <= start_date {
+        return format_duration_compact(start, end);
+    }
+    let day_diff = (end_date.days_since_epoch() - start_date.days_since_epoch()).max(0);
+    let total_mins = (day_diff * 24 * 60 + i64::from(end.minutes_since_midnight())
+        - i64::from(start.minutes_since_midnight()))
+    .max(0);
+    let d = total_mins / (24 * 60);
+    let rem = total_mins % (24 * 60);
+    let h = rem / 60;
+    let m = rem % 60;
+    match (d, h, m) {
+        (0, 0, m) => format!("{m}m"),
+        (0, h, 0) => format!("{h}h"),
+        (0, h, m) => format!("{h}h {m:02}m"),
+        (d, 0, 0) => format!("{d}d"),
+        (d, h, 0) => format!("{d}d {h}h"),
+        (d, h, m) => format!("{d}d {h}h {m:02}m"),
+    }
+}
+
 pub fn step_picker_month(year: i32, month: u8, delta_months: i32) -> (i32, u8) {
     let base = CivilDate::new(year, month, 1).unwrap_or(CivilDate {
         year: 2026,

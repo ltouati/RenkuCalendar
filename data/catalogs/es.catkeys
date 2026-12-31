@@ -11,7 +11,7 @@ New Event	Calendar		Nuevo evento
 + New Event	Calendar		+ Nuevo evento
 New Task	Tasks		Nueva tarea
 + New Task	Tasks		+ Nueva tarea
-Edit Event	Calendar		Editar
+Edit Event	Calendar		Editar evento
 Edit Task	Tasks		Editar
 Delete	Calendar		Eliminar
 Cancel	Calendar		Cancelar
@@ -42,10 +42,10 @@ ICS Subscription	Calendar		Suscripción ICS
 Add Account…	Calendar		Añadir cuenta…
 Add Calendar Account	Calendar		Añadir cuenta de calendario
 Connect Google Calendar, Apple iCloud, or any CalDAV server.	Calendar		Conecta Google Calendar, Apple iCloud o un servidor CalDAV.
-Sign in with Google (OAuth 2.0) for events & calendars	Calendar		Inicia sesión con Google (OAuth 2.0) para eventos y calendarios
-Connect via iCloud CalDAV with an app-specific password	Calendar		Conecta vía iCloud CalDAV con contraseña de aplicación
+Sign in with Google (OAuth 2.0) for events & calendars	Calendar		Inicia sesión con Google para tus calendarios y eventos
+Connect via iCloud CalDAV with an app-specific password	Calendar		Conecta tu cuenta de Apple con una contraseña específica
 Nextcloud, Fastmail, Radicale, Baïkal, or any CalDAV URL	Calendar		Nextcloud, Fastmail, Radicale, Baïkal o cualquier URL CalDAV
-Read-only webcal:// or https:// .ics feed URL	Calendar		URL webcal:// o https:// .ics de solo lectura
+Read-only webcal:// or https:// .ics feed URL	Calendar		Enlace de calendario de solo lectura (.ics o webcal)
 Sync All Now	Calendar		Sincronizar todo
 Synced	Calendar		Sincronizado
 Syncing…	Calendar		Sincronizando…
@@ -64,11 +64,11 @@ Google Client ID is required for browser sign-in.	Calendar		Se requiere un ID de
 Google sign-in is not configured for this build.	Calendar		El inicio de sesión con Google no está configurado en esta compilación.
 OAuth Client ID	Calendar		ID de cliente OAuth
 OAuth Client Secret	Calendar		Secreto de cliente OAuth
-Opens your browser to sign in securely with Google (OAuth 2.0).	Calendar		Abre tu navegador para iniciar sesión de forma segura con Google (OAuth 2.0).
+Opens your browser to sign in securely with Google (OAuth 2.0).	Calendar		Abre tu navegador para iniciar sesión de forma segura con Google.
 App-Specific Password	Calendar		Contraseña específica de app
 Generate an app-specific password at account.apple.com.	Calendar		Genera una contraseña específica de app en account.apple.com.
 Credentials are stored privately on this computer.	Calendar		Las credenciales se guardan de forma privada en este equipo.
-Also sync Tasks (VTODO) with Tasks app	Calendar		Sincronizar también tareas (VTODO) con Tareas
+Also sync Tasks (VTODO) with Tasks app	Calendar		Sincronizar también las tareas con la app Tareas
 Connect Account	Calendar		Conectar cuenta
 Remove Account	Calendar		Quitar cuenta
 Date	Calendar		Fecha
@@ -145,7 +145,7 @@ Event deleted.	Calendar		Evento eliminado.
 Task deleted.	Tasks		Tarea eliminada.
 List name is required.	Tasks		El nombre de la lista es obligatorio.
 No matching events.	Calendar		No hay eventos coincidentes.
-No remote accounts configured.	Calendar		No hay cuentas remotas configuradas.
+No remote accounts configured.	Calendar		Aún no hay cuentas en línea configuradas.
 January	Calendar		Enero
 February	Calendar		Febrero
 March	Calendar		Marzo
@@ -191,3 +191,86 @@ F	Calendar		V
 S	Calendar		S
 Su	Calendar		D
 At time	Calendar		A la hora
+"{title}" is a recurring event. Delete only this occurrence or all events in the series?	Calendar		«{title}» es un evento recurrente. ¿Eliminar solo esta ocurrencia o toda la serie?
+"{title}" is a recurring event. Do you want to edit only this occurrence or all events in the series?	Calendar		«{title}» es un evento recurrente. ¿Editar solo esta ocurrencia o toda la serie?
+Accept	Calendar		Aceptar
+Accepted	Calendar		Aceptado
+Account removed.	Calendar		Cuenta eliminada.
+Accounts…	Calendar		Cuentas…
+All Events	Calendar		Todos los eventos
+Attendees	Calendar		Asistentes
+Awaiting Reply	Calendar		Sin respuesta
+Calendar Name	Calendar		Nombre del calendario
+Calendar deleted.	Calendar		Calendario eliminado.
+Calendar saved.	Calendar		Calendario guardado.
+Color	Calendar		Color
+Decline	Calendar		Rechazar
+Declined	Calendar		Rechazado
+Delete Calendar?	Calendar		¿Eliminar calendario?
+Delete Calendar…	Calendar		Eliminar calendario…
+Delete local calendar "{name}" and all of its events?	Calendar		¿Eliminar el calendario local «{name}» y todos sus eventos?
+Done	Calendar		Listo
+Edit Local Calendar	Calendar		Editar calendario local
+Edit Recurring Event	Calendar		Editar evento recurrente
+Edit This Occurrence	Calendar		Editar esta ocurrencia
+End Date	Calendar		Fecha de fin
+Hide Tasks on Grid	Calendar		Ocultar tareas en la cuadrícula
+Import	Calendar		Importar
+Import Calendar File	Calendar		Importar archivo de calendario
+Import Into Calendar	Calendar		Importar en calendario
+Imported {count} event(s).	Calendar		{count} evento(s) importado(s).
+Join Meeting	Calendar		Unirse a la reunión
+Local	Calendar		Local
+Manage Accounts	Calendar		Gestionar cuentas
+Manage Accounts…	Calendar		Gestionar cuentas…
+Maybe	Calendar		Quizás
+New Local Calendar	Calendar		Nuevo calendario local
+New Local Calendar…	Calendar		Nuevo calendario local…
+No events found in file.	Calendar		No se encontraron eventos en el archivo.
+No upcoming events	Calendar		Sin próximos eventos
+Not synced yet	Calendar		Aún sin sincronizar
+Occurrence removed.	Calendar		Ocurrencia eliminada.
+Opening meeting link…	Calendar		Abriendo enlace de reunión…
+RSVP: {status}	Calendar		Respuesta: {status}
+Reconnect	Calendar		Reconectar
+Redo	Calendar		Rehacer
+Redone.	Calendar		Rehecho.
+Remove	Calendar		Eliminar
+Remove "{name}" and delete its stored credentials from this computer?	Calendar		¿Eliminar «{name}» y borrar sus credenciales guardadas en este equipo?
+Remove Account?	Calendar		¿Eliminar cuenta?
+Rename / Change Color…	Calendar		Renombrar / Cambiar color…
+Saved locally — will sync when online.	Calendar		Guardado localmente — se sincronizará al conectarse.
+Show Tasks	Calendar		Mostrar tareas
+Show Tasks on Grid	Calendar		Mostrar tareas en la cuadrícula
+Task completed.	Calendar		Tarea completada.
+Task reopened.	Calendar		Tarea reabierta.
+This Event Only	Calendar		Solo este evento
+Timezone	Calendar		Zona horaria
+Undo	Calendar		Deshacer
+Undone.	Calendar		Deshecho.
+Up Next	Calendar		A continuación
+{count} pending	Calendar		{count} por sincronizar
++{count} more	Calendar		+{count} más
+Account reconnected.	Calendar		Cuenta reconectada.
+Are you sure you want to delete "{title}"?	Calendar		¿Seguro que desea eliminar «{title}»?
+Calendar name is required.	Calendar		Se requiere un nombre de calendario.
+Could not reach the server. Check your internet connection.	Calendar		No se pudo conectar con el servidor. Compruebe su conexión.
+End date must be on or after start date.	Calendar		La fecha de fin debe ser igual o posterior a la de inicio.
+End time must be after start time.	Calendar		La hora de fin debe ser posterior a la de inicio.
+Enter a valid server address (https://…).	Calendar		Introduzca una dirección de servidor válida (https://…).
+Imported 1 event.	Calendar		1 evento importado.
+Imported 1 task.	Calendar		1 tarea importada.
+Imported {count} events.	Calendar		{count} eventos importados.
+Imported {count} tasks.	Calendar		{count} tareas importadas.
+Imported {events} events and {tasks} tasks.	Calendar		{events} eventos y {tasks} tareas importados.
+Invalid date (use YYYY-MM-DD)	Calendar		Fecha no válida (use AAAA-MM-DD)
+Invalid end date (use YYYY-MM-DD)	Calendar		Fecha de fin no válida (use AAAA-MM-DD)
+Invalid end time (use HH:MM)	Calendar		Hora de fin no válida (use HH:MM)
+Invalid start time (use HH:MM)	Calendar		Hora de inicio no válida (use HH:MM)
+No matching attendee email found for this calendar.	Calendar		No se encontró un correo de asistente coincidente para este calendario.
+Passwords vault is locked. Unlock Passwords to remove credentials.	Calendar		La bóveda de Contraseñas está bloqueada. Desbloquéela para eliminar las credenciales.
+Read-only	Calendar		Solo lectura
+Sign-in expired — click Reconnect.	Calendar		Sesión expirada — haga clic en Reconectar.
+Sync failed — click Reconnect or try again later.	Calendar		Error de sincronización — haga clic en Reconectar o reintente luego.
+You must keep at least one local calendar.	Calendar		Debe mantener al menos un calendario local.
+Personal	Calendar		Personal

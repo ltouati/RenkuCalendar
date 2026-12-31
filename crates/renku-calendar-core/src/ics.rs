@@ -7,9 +7,13 @@
 
 use crate::datetime::{CivilDate, CivilDateTime, CivilTime, now_unix_secs};
 use crate::fs_util::sanitize_display_text;
-use crate::model::{CalendarEvent, Subtask, TaskItem, TaskPriority};
+use crate::model::{
+    AttendeeStatus, CalendarEvent, EventAttendee, Subtask, TaskItem, TaskPriority,
+    extract_meeting_url,
+};
 use crate::rrule::RecurrenceRule;
 use crate::secret::random_uuid_v4;
+use crate::tz::normalize_tzid;
 
 const MAX_ICS_COMPONENTS: usize = 4096;
 const MAX_ICS_LINES: usize = 100_000;
@@ -138,7 +142,9 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
     let mut state = State::Root;
     let mut cur_event: Option<CalendarEvent> = None;
     let mut cur_event_dtend: Option<(CivilDateTime, bool)> = None;
+    let mut cur_event_rec_id: Option<CivilDate> = None;
     let mut cur_task: Option<TaskItem> = None;
+    let mut overrides: Vec<(String, CivilDate, CalendarEvent)> = Vec::new();
 
     for line in &lines {
         let Some((lhs, val)) = split_ics_property(line) else {
@@ -180,6 +186,11 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
                             etag: String::new(),
                             remote_href: String::new(),
                             modified_unix: now_unix_secs(),
+                            tzid: None,
+                            exdates: Vec::new(),
+                            attendees: Vec::new(),
+                            meeting_url: None,
+                            organizer: None,
                         });
                         state = State::VEvent;
                     }
@@ -265,8 +276,16 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
                         if ev.title.trim().is_empty() {
                             ev.title = "Untitled Event".to_string();
                         }
-                        parsed.events.push(ev);
+                        if let Some(rec_date) = cur_event_rec_id.take() {
+                            let base_uid = ev.uid.clone();
+                            ev.rrule = None;
+                            ev.uid = format!("{base_uid}#{}", rec_date.to_ics_date());
+                            overrides.push((base_uid, rec_date, ev));
+                        } else {
+                            parsed.events.push(ev);
+                        }
                     }
+                    cur_event_rec_id = None;
                     state = State::Root;
                 }
                 (State::VTodo, "VTODO") => {
@@ -309,23 +328,51 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
                 };
                 match name.as_str() {
                     "UID" => {
-                        let clean = sanitize_display_text(val.trim(), false);
+                        let clean: String = sanitize_display_text(val.trim(), false)
+                            .chars()
+                            .take(256)
+                            .collect();
                         if !clean.is_empty() {
                             ev.uid = clean;
                         }
                     }
-                    "SUMMARY" => ev.title = sanitize_display_text(&unescape_ics_text(val), false),
+                    "SUMMARY" => {
+                        ev.title = sanitize_display_text(&unescape_ics_text(val), false)
+                            .chars()
+                            .take(512)
+                            .collect();
+                    }
                     "LOCATION" => {
-                        ev.location = sanitize_display_text(&unescape_ics_text(val), false);
+                        ev.location = sanitize_display_text(&unescape_ics_text(val), false)
+                            .chars()
+                            .take(512)
+                            .collect();
                     }
                     "DESCRIPTION" => {
-                        ev.notes = sanitize_display_text(&unescape_ics_text(val), true);
+                        ev.notes = sanitize_display_text(&unescape_ics_text(val), true)
+                            .chars()
+                            .take(16_384)
+                            .collect();
+                    }
+                    "RECURRENCE-ID" => {
+                        if let Some((dt, _)) = CivilDateTime::parse_flexible(val) {
+                            cur_event_rec_id = Some(dt.date);
+                        }
                     }
                     "DTSTART" => {
                         if let Some((dt, is_date_only)) = CivilDateTime::parse_flexible(val) {
                             ev.start_date = dt.date;
                             ev.start_time = dt.time;
                             ev.all_day = is_date_only || params.contains("VALUE=DATE");
+                            if !ev.all_day {
+                                if let Some(tz) = extract_ics_param(params_raw, "TZID")
+                                    .and_then(|t| normalize_tzid(&t))
+                                {
+                                    ev.tzid = Some(tz);
+                                } else if val.trim().ends_with('Z') && ev.tzid.is_none() {
+                                    ev.tzid = Some("UTC".to_string());
+                                }
+                            }
                         }
                     }
                     "DTEND" => {
@@ -334,6 +381,38 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
                         }
                     }
                     "RRULE" => ev.rrule = RecurrenceRule::parse(val),
+                    "EXDATE" => {
+                        for part in val.split(',') {
+                            if let Some((dt, _)) = CivilDateTime::parse_flexible(part.trim())
+                                && !ev.exdates.contains(&dt.date)
+                                && ev.exdates.len() < 256
+                            {
+                                ev.exdates.push(dt.date);
+                            }
+                        }
+                    }
+                    "ATTENDEE" => {
+                        if ev.attendees.len() < 128
+                            && let Some(att) = parse_ics_attendee(params_raw, val)
+                            && !ev
+                                .attendees
+                                .iter()
+                                .any(|a| a.email.eq_ignore_ascii_case(&att.email))
+                        {
+                            ev.attendees.push(att);
+                        }
+                    }
+                    "ORGANIZER" => {
+                        let org: String = strip_mailto(val).chars().take(256).collect();
+                        if !org.is_empty() {
+                            ev.organizer = Some(org);
+                        }
+                    }
+                    "URL" | "X-GOOGLE-CONFERENCE" | "X-RENKU-MEETING-URL" => {
+                        if ev.meeting_url.is_none() {
+                            ev.meeting_url = extract_meeting_url(Some(val.trim()), "", "");
+                        }
+                    }
                     "X-RENKU-LINKED-TASK" => {
                         let s = sanitize_display_text(val.trim(), false);
                         ev.linked_task_id = (!s.is_empty()).then_some(s);
@@ -409,6 +488,21 @@ pub fn parse_ics(raw: &str, default_calendar_id: &str, default_list_id: &str) ->
         }
     }
 
+    // Preserve master recurring events when RECURRENCE-ID overrides share the same UID:
+    // add each overridden date to the master's EXDATE list and append the override as a distinct event.
+    for (base_uid, rec_date, ov) in overrides {
+        if let Some(master) = parsed
+            .events
+            .iter_mut()
+            .find(|e| e.uid == base_uid && e.rrule.is_some())
+            && !master.exdates.contains(&rec_date)
+            && master.exdates.len() < 256
+        {
+            master.exdates.push(rec_date);
+        }
+        parsed.events.push(ov);
+    }
+
     parsed
 }
 
@@ -427,6 +521,54 @@ fn split_ics_property(line: &str) -> Option<(&str, &str)> {
 
 fn clean_ics_header_val(raw: &str) -> String {
     sanitize_display_text(raw, false)
+}
+
+fn strip_mailto(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("mailto:")
+        .or_else(|| trimmed.strip_prefix("MAILTO:"))
+        .unwrap_or(trimmed);
+    sanitize_display_text(stripped.trim(), false)
+}
+
+fn extract_ics_param(params_raw: &str, key_upper: &str) -> Option<String> {
+    for part in params_raw.split(';') {
+        if let Some((k, v)) = part.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key_upper)
+        {
+            return Some(v.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+fn parse_ics_attendee(params_raw: &str, val: &str) -> Option<EventAttendee> {
+    let email = strip_mailto(val);
+    if email.is_empty() || !email.contains('@') {
+        return None;
+    }
+    let name = extract_ics_param(params_raw, "CN")
+        .map(|s| sanitize_display_text(&s, false))
+        .unwrap_or_default();
+    let status = extract_ics_param(params_raw, "PARTSTAT")
+        .map(|s| AttendeeStatus::parse(&s))
+        .unwrap_or(AttendeeStatus::NeedsAction);
+    let is_self = extract_ics_param(params_raw, "X-RENKU-SELF")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    Some(EventAttendee {
+        email,
+        name,
+        status,
+        is_self,
+    })
+}
+
+fn format_ics_floating(dt: CivilDateTime) -> String {
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}00",
+        dt.date.year, dt.date.month, dt.date.day, dt.time.hour, dt.time.minute
+    )
 }
 
 fn parse_trigger_minutes(raw: &str) -> Option<u32> {
@@ -482,9 +624,28 @@ pub fn serialize_ics(
                 &mut out,
                 &format!("DTEND;VALUE=DATE:{}", excl_end.to_ics_date()),
             );
+        } else if let Some(tz) = ev.tzid.as_deref().and_then(normalize_tzid) {
+            if tz == "UTC" {
+                let dt_s = CivilDateTime::new(ev.start_date, ev.start_time).to_ics_utc();
+                let dt_e =
+                    CivilDateTime::new(ev.end_date.max(ev.start_date), ev.end_time).to_ics_utc();
+                push_folded_line(&mut out, &format!("DTSTART:{dt_s}"));
+                push_folded_line(&mut out, &format!("DTEND:{dt_e}"));
+            } else {
+                let dt_s = format_ics_floating(CivilDateTime::new(ev.start_date, ev.start_time));
+                let dt_e = format_ics_floating(CivilDateTime::new(
+                    ev.end_date.max(ev.start_date),
+                    ev.end_time,
+                ));
+                push_folded_line(&mut out, &format!("DTSTART;TZID={tz}:{dt_s}"));
+                push_folded_line(&mut out, &format!("DTEND;TZID={tz}:{dt_e}"));
+            }
         } else {
-            let dt_s = CivilDateTime::new(ev.start_date, ev.start_time).to_ics_utc();
-            let dt_e = CivilDateTime::new(ev.end_date.max(ev.start_date), ev.end_time).to_ics_utc();
+            let dt_s = format_ics_floating(CivilDateTime::new(ev.start_date, ev.start_time));
+            let dt_e = format_ics_floating(CivilDateTime::new(
+                ev.end_date.max(ev.start_date),
+                ev.end_time,
+            ));
             push_folded_line(&mut out, &format!("DTSTART:{dt_s}"));
             push_folded_line(&mut out, &format!("DTEND:{dt_e}"));
         }
@@ -503,6 +664,70 @@ pub fn serialize_ics(
         }
         if let Some(ref rrule) = ev.rrule {
             push_folded_line(&mut out, &format!("RRULE:{}", rrule.to_ics()));
+        }
+        if !ev.exdates.is_empty() {
+            if ev.all_day {
+                let dates: Vec<String> = ev.exdates.iter().map(|d| d.to_ics_date()).collect();
+                push_folded_line(&mut out, &format!("EXDATE;VALUE=DATE:{}", dates.join(",")));
+            } else if let Some(ref tz) = ev.tzid
+                && let Some(norm_tz) = normalize_tzid(tz)
+            {
+                if norm_tz == "UTC" {
+                    let vals: Vec<String> = ev
+                        .exdates
+                        .iter()
+                        .map(|d| CivilDateTime::new(*d, ev.start_time).to_ics_utc())
+                        .collect();
+                    push_folded_line(&mut out, &format!("EXDATE:{}", vals.join(",")));
+                } else {
+                    let vals: Vec<String> = ev
+                        .exdates
+                        .iter()
+                        .map(|d| format_ics_floating(CivilDateTime::new(*d, ev.start_time)))
+                        .collect();
+                    push_folded_line(
+                        &mut out,
+                        &format!("EXDATE;TZID={norm_tz}:{}", vals.join(",")),
+                    );
+                }
+            } else {
+                let vals: Vec<String> = ev
+                    .exdates
+                    .iter()
+                    .map(|d| format_ics_floating(CivilDateTime::new(*d, ev.start_time)))
+                    .collect();
+                push_folded_line(&mut out, &format!("EXDATE:{}", vals.join(",")));
+            }
+        }
+        if let Some(ref org) = ev.organizer
+            && !org.trim().is_empty()
+        {
+            push_folded_line(
+                &mut out,
+                &format!("ORGANIZER:mailto:{}", clean_ics_header_val(org)),
+            );
+        }
+        for att in ev.attendees.iter().take(128) {
+            let mut params = format!("PARTSTAT={}", att.status.as_ics_partstat());
+            if !att.name.trim().is_empty() {
+                let cn = clean_ics_header_val(&att.name).replace(['"', ';', ':'], "");
+                params.push_str(&format!(";CN=\"{cn}\""));
+            }
+            if att.is_self {
+                params.push_str(";X-RENKU-SELF=1");
+            }
+            push_folded_line(
+                &mut out,
+                &format!("ATTENDEE;{params}:mailto:{}", clean_ics_header_val(&att.email)),
+            );
+        }
+        if let Some(ref url) = ev.meeting_url
+            && !url.trim().is_empty()
+        {
+            push_folded_line(
+                &mut out,
+                &format!("X-RENKU-MEETING-URL:{}", clean_ics_header_val(url)),
+            );
         }
         if let Some(ref tid) = ev.linked_task_id {
             push_folded_line(
@@ -684,5 +909,81 @@ mod tests {
         // DTEND before DTSTART properly adjusts exclusive end date
         assert_eq!(parsed.events[2].start_date, CivilDate::new(2025, 6, 1).unwrap());
         assert_eq!(parsed.events[2].end_date, CivilDate::new(2025, 6, 2).unwrap());
+    }
+
+    #[test]
+    fn round_trips_tzid_exdates_attendees_organizer_and_meeting_url() {
+        let day = CivilDate::new(2026, 12, 29).unwrap();
+        let mut ev = CalendarEvent::new(
+            "cal-work",
+            "Sync Call",
+            day,
+            CivilTime::new(14, 0).unwrap(),
+            day,
+            CivilTime::new(15, 0).unwrap(),
+        )
+        .unwrap();
+        ev.tzid = Some("Europe/Paris".to_string());
+        ev.rrule = Some(RecurrenceRule::daily());
+        ev.exdates = vec![day.add_days(1), day.add_days(3)];
+        ev.organizer = Some("boss@example.com".to_string());
+        ev.meeting_url = Some("https://meet.google.com/abc-defg-hij".to_string());
+        ev.attendees = vec![
+            EventAttendee {
+                email: "me@example.com".to_string(),
+                name: "Me".to_string(),
+                status: AttendeeStatus::Accepted,
+                is_self: true,
+            },
+            EventAttendee {
+                email: "peer@example.com".to_string(),
+                name: "Peer".to_string(),
+                status: AttendeeStatus::Tentative,
+                is_self: false,
+            },
+        ];
+
+        let text = serialize_ics("Work", &[&ev], &[]);
+        assert!(text.contains("DTSTART;TZID=Europe/Paris:"));
+        assert!(
+            text.contains("EXDATE;TZID=Europe/Paris:20261230T140000,20270101T140000"),
+            "timed EXDATE must match DTSTART TZID + start time, got:\n{text}"
+        );
+        assert!(text.contains("ATTENDEE;PARTSTAT=ACCEPTED;CN=\"Me\";X-RENKU-SELF=1:mailto:me@example.com"));
+
+        let reparsed = parse_ics(&text, "cal-work", "list-work");
+        assert_eq!(reparsed.events.len(), 1);
+        let got = &reparsed.events[0];
+        assert_eq!(got.tzid.as_deref(), Some("Europe/Paris"));
+        assert_eq!(got.exdates, vec![day.add_days(1), day.add_days(3)]);
+        assert_eq!(got.organizer.as_deref(), Some("boss@example.com"));
+        assert_eq!(
+            got.meeting_url.as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+        assert_eq!(got.attendees.len(), 2);
+        assert_eq!(got.attendees[0].status, AttendeeStatus::Accepted);
+        assert!(got.attendees[0].is_self);
+        assert_eq!(got.attendees[1].status, AttendeeStatus::Tentative);
+    }
+
+    #[test]
+    fn recurrence_id_override_preserves_master_series_and_adds_exdate() {
+        let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+BEGIN:VEVENT\r\nUID:series-1\r\nSUMMARY:Daily Standup\r\nDTSTART:20261229T090000\r\nDTEND:20261229T093000\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:series-1\r\nRECURRENCE-ID:20261230T090000\r\nSUMMARY:Moved Standup\r\nDTSTART:20261230T110000\r\nDTEND:20261230T113000\r\nEND:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let parsed = parse_ics(raw, "cal-work", "list-work");
+        assert_eq!(parsed.events.len(), 2);
+        let master = parsed.events.iter().find(|e| e.uid == "series-1").unwrap();
+        assert!(master.rrule.is_some());
+        assert_eq!(master.exdates, vec![CivilDate::new(2026, 12, 30).unwrap()]);
+        let ov = parsed
+            .events
+            .iter()
+            .find(|e| e.uid == "series-1#20261230")
+            .unwrap();
+        assert_eq!(ov.title, "Moved Standup");
+        assert!(ov.rrule.is_none());
     }
 }

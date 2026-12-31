@@ -17,14 +17,17 @@
 //! explicit `--data-dir` is used).
 
 use crate::datetime::{CivilDate, CivilDateTime, CivilTime, now_unix_secs};
-use crate::fs_util::{atomic_write_file, read_regular_text_bounded, sanitize_display_text};
+use crate::fs_util::{
+    atomic_write_file, read_regular_text_bounded, read_reqwest_bytes_bounded, sanitize_display_text,
+};
 use crate::keychain::{
     KeychainState, PasswordsKeychain, SecretPutParams, mark_vault_storage_active, probe_keychain,
-    secure_delete_file,
+    secure_delete_file, verify_trusted_executable,
 };
-use crate::model::CalendarEvent;
+use crate::model::{AttendeeStatus, CalendarEvent, EventAttendee, extract_meeting_url};
 use crate::rrule::RecurrenceRule;
 use crate::secret::{PkcePair, SecretString};
+use crate::tz::normalize_tzid;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
@@ -534,11 +537,29 @@ pub fn build_authorization_url(
 
 /// Launches the Google authorization URL in the user's browser via Haiku's native `open` command.
 pub fn launch_browser_haiku(auth_url: &Url) -> Result<(), String> {
-    Command::new("open")
-        .arg(auth_url.as_str())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to launch browser via `open`: {e}"))
+    if auth_url.scheme() != "https" {
+        return Err("refusing non-HTTPS Google OAuth authorization URL".to_string());
+    }
+    let open_path = Path::new("/boot/system/bin/open");
+    if verify_trusted_executable(open_path) {
+        return Command::new(open_path)
+            .arg(auth_url.as_str())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to launch browser via `/boot/system/bin/open`: {e}"));
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        Command::new("open")
+            .arg(auth_url.as_str())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to launch browser via `open`: {e}"))
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        Err("trusted /boot/system/bin/open executable not found".to_string())
+    }
 }
 
 /// Parses an OAuth callback URL path/query (e.g. `/?code=abc&state=xyz`), verifies CSRF `state`,
@@ -679,7 +700,7 @@ pub async fn exchange_code_for_tokens(
         .form(&params)
         .send()
         .await
-        .map_err(|e| format!("OAuth token exchange request failed: {e}"))?;
+        .map_err(|e| format!("OAuth token exchange request failed: {}", e.without_url()))?;
     parse_token_response(resp, cfg, None).await
 }
 
@@ -715,7 +736,7 @@ pub async fn refresh_access_token(
         .form(&params)
         .send()
         .await
-        .map_err(|e| format!("OAuth token refresh request failed: {e}"))?;
+        .map_err(|e| format!("OAuth token refresh request failed: {}", e.without_url()))?;
     parse_token_response(resp, cfg, Some(existing)).await
 }
 
@@ -725,10 +746,7 @@ async fn parse_token_response(
     previous: Option<&StoredTokens>,
 ) -> Result<StoredTokens, String> {
     let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("failed reading OAuth token response: {e}"))?;
+    let bytes = read_reqwest_bytes_bounded(resp, 64 * 1024).await?;
     if !status.is_success() {
         return Err(format!("Google OAuth token endpoint returned HTTP {status}"));
     }
@@ -824,6 +842,44 @@ pub struct EventDateTime {
     pub time_zone: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleAttendee {
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub response_status: Option<String>,
+    #[serde(default, rename = "self")]
+    pub is_self: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleOrganizer {
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleConferenceEntryPoint {
+    #[serde(default)]
+    pub entry_point_type: Option<String>,
+    #[serde(default)]
+    pub uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleConferenceData {
+    #[serde(default)]
+    pub entry_points: Vec<GoogleConferenceEntryPoint>,
+}
+
 /// Google Calendar API v3 event resource.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -846,6 +902,14 @@ pub struct GoogleCalendarEvent {
     pub end: Option<EventDateTime>,
     #[serde(default)]
     pub recurrence: Vec<String>,
+    #[serde(default)]
+    pub attendees: Vec<GoogleAttendee>,
+    #[serde(default)]
+    pub organizer: Option<GoogleOrganizer>,
+    #[serde(default)]
+    pub hangout_link: Option<String>,
+    #[serde(default)]
+    pub conference_data: Option<GoogleConferenceData>,
 }
 
 /// Google Calendar API v3 `events.list` response.
@@ -856,6 +920,23 @@ pub struct GoogleEventListResponse {
     pub items: Vec<GoogleCalendarEvent>,
     #[serde(default)]
     pub next_page_token: Option<String>,
+    #[serde(default)]
+    pub next_sync_token: Option<String>,
+}
+
+/// Result of an incremental (`syncToken`) or full Google Calendar `events.list` fetch.
+#[derive(Debug, Clone)]
+pub enum GoogleIncrementalResult {
+    Full {
+        items: Vec<GoogleCalendarEvent>,
+        next_sync_token: Option<String>,
+        truncated: bool,
+    },
+    Delta {
+        items: Vec<GoogleCalendarEvent>,
+        next_sync_token: Option<String>,
+    },
+    SyncTokenExpired,
 }
 
 /// Google Calendar API v3 `calendarList` entry.
@@ -900,7 +981,24 @@ pub fn google_event_to_shared(calendar_id: &str, item: GoogleCalendarEvent) -> O
         .start
         .as_ref()
         .and_then(|s| s.date_time.as_deref().or(s.date.as_deref()))?;
-    let (start_dt, all_day) = CivilDateTime::parse_flexible(start_raw)?;
+    let (start_dt_raw, all_day) = CivilDateTime::parse_flexible(start_raw)?;
+    let tzid = if all_day {
+        None
+    } else {
+        item.start
+            .as_ref()
+            .and_then(|s| s.time_zone.as_deref())
+            .and_then(normalize_tzid)
+            .or_else(|| start_raw.trim().ends_with('Z').then(|| "UTC".to_string()))
+    };
+    let start_dt = if !all_day
+        && let Some(ref tz) = tzid
+        && tz != "UTC"
+    {
+        crate::tz::utc_to_tz(start_dt_raw, tz)
+    } else {
+        start_dt_raw
+    };
     let (end_date, end_time) = item
         .end
         .as_ref()
@@ -911,16 +1009,21 @@ pub fn google_event_to_shared(calendar_id: &str, item: GoogleCalendarEvent) -> O
                 start_dt.date,
                 CivilTime::from_minutes(start_dt.time.minutes_since_midnight().saturating_add(60)),
             ),
-            |(edt, e_all)| {
+            |(edt_raw, e_all)| {
                 if all_day || e_all {
-                    let incl = if edt.date > start_dt.date {
-                        edt.date.add_days(-1)
+                    let incl = if edt_raw.date > start_dt.date {
+                        edt_raw.date.add_days(-1)
                     } else {
-                        edt.date
+                        edt_raw.date
                     };
                     (incl, CivilTime { hour: 23, minute: 59 })
-                } else {
+                } else if let Some(ref tz) = tzid
+                    && tz != "UTC"
+                {
+                    let edt = crate::tz::utc_to_tz(edt_raw, tz);
                     (edt.date, edt.time)
+                } else {
+                    (edt_raw.date, edt_raw.time)
                 }
             },
         );
@@ -928,6 +1031,51 @@ pub fn google_event_to_shared(calendar_id: &str, item: GoogleCalendarEvent) -> O
         .recurrence
         .iter()
         .find_map(|r| RecurrenceRule::parse(r));
+    let mut exdates = Vec::new();
+    for line in &item.recurrence {
+        if let Some((_, rhs)) = line.split_once(':')
+            && line.to_ascii_uppercase().starts_with("EXDATE")
+        {
+            for part in rhs.split(',') {
+                if let Some((dt, _)) = CivilDateTime::parse_flexible(part.trim())
+                    && !exdates.contains(&dt.date)
+                {
+                    exdates.push(dt.date);
+                }
+            }
+        }
+    }
+    let attendees: Vec<EventAttendee> = item
+        .attendees
+        .into_iter()
+        .filter(|a| !a.email.trim().is_empty())
+        .take(128)
+        .map(|a| EventAttendee {
+            email: sanitize_display_text(&a.email, false),
+            name: sanitize_display_text(a.display_name.as_deref().unwrap_or(""), false),
+            status: AttendeeStatus::parse(a.response_status.as_deref().unwrap_or("needsAction")),
+            is_self: a.is_self,
+        })
+        .collect();
+    let organizer = item
+        .organizer
+        .and_then(|o| o.email.or(o.display_name))
+        .map(|s| sanitize_display_text(&s, false))
+        .filter(|s| !s.is_empty());
+    let conf_uri = item
+        .conference_data
+        .as_ref()
+        .and_then(|cd| {
+            cd.entry_points
+                .iter()
+                .find(|ep| ep.entry_point_type.as_deref() == Some("video"))
+                .or_else(|| cd.entry_points.first())
+                .and_then(|ep| ep.uri.as_deref())
+        })
+        .or(item.hangout_link.as_deref());
+    let loc = sanitize_display_text(item.location.as_deref().unwrap_or(""), false);
+    let notes = sanitize_display_text(item.description.as_deref().unwrap_or(""), true);
+    let meeting_url = extract_meeting_url(conf_uri, &loc, &notes);
     let clean_id = sanitize_display_text(&item.id, false);
     Some(CalendarEvent {
         uid: clean_id.clone(),
@@ -938,14 +1086,19 @@ pub fn google_event_to_shared(calendar_id: &str, item: GoogleCalendarEvent) -> O
         end_date,
         end_time,
         all_day,
-        location: sanitize_display_text(item.location.as_deref().unwrap_or(""), false),
-        notes: sanitize_display_text(item.description.as_deref().unwrap_or(""), true),
+        location: loc,
+        notes,
         rrule,
         alert_minutes: Some(15),
         linked_task_id: None,
         etag: sanitize_display_text(item.etag.as_deref().unwrap_or(""), false),
         remote_href: clean_id,
         modified_unix: now_unix_secs(),
+        tzid,
+        exdates,
+        attendees,
+        meeting_url,
+        organizer,
     })
 }
 
@@ -955,6 +1108,15 @@ pub fn shared_event_to_google_payload(event: &CalendarEvent) -> serde_json::Valu
         (
             serde_json::json!({ "date": event.start_date.to_iso() }),
             serde_json::json!({ "date": event.end_date.add_days(1).to_iso() }),
+        )
+    } else if let Some(ref tz) = event.tzid.as_deref().and_then(normalize_tzid) {
+        let s_dt = CivilDateTime::new(event.start_date, event.start_time);
+        let e_dt = CivilDateTime::new(event.end_date, event.end_time);
+        let s_utc = crate::tz::tz_to_utc(s_dt, tz).to_rfc3339_utc();
+        let e_utc = crate::tz::tz_to_utc(e_dt, tz).to_rfc3339_utc();
+        (
+            serde_json::json!({ "dateTime": s_utc, "timeZone": tz }),
+            serde_json::json!({ "dateTime": e_utc, "timeZone": tz }),
         )
     } else {
         (
@@ -973,8 +1135,65 @@ pub fn shared_event_to_google_payload(event: &CalendarEvent) -> serde_json::Valu
         "start": start,
         "end": end,
     });
+    let mut rec_lines = Vec::new();
     if let Some(ref rr) = event.rrule {
-        payload["recurrence"] = serde_json::json!([format!("RRULE:{}", rr.to_ics())]);
+        rec_lines.push(format!("RRULE:{}", rr.to_ics()));
+    }
+    if !event.exdates.is_empty() {
+        if event.all_day {
+            let ds: Vec<String> = event.exdates.iter().map(|d| d.to_ics_date()).collect();
+            rec_lines.push(format!("EXDATE;VALUE=DATE:{}", ds.join(",")));
+        } else if let Some(ref tz) = event.tzid.as_deref().and_then(normalize_tzid) {
+            if tz == "UTC" {
+                let vals: Vec<String> = event
+                    .exdates
+                    .iter()
+                    .map(|d| CivilDateTime::new(*d, event.start_time).to_ics_utc())
+                    .collect();
+                rec_lines.push(format!("EXDATE:{}", vals.join(",")));
+            } else {
+                let vals: Vec<String> = event
+                    .exdates
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "{}T{:02}{:02}00",
+                            d.to_ics_date(),
+                            event.start_time.hour,
+                            event.start_time.minute
+                        )
+                    })
+                    .collect();
+                rec_lines.push(format!("EXDATE;TZID={tz}:{}", vals.join(",")));
+            }
+        } else {
+            let vals: Vec<String> = event
+                .exdates
+                .iter()
+                .map(|d| CivilDateTime::new(*d, event.start_time).to_ics_utc())
+                .collect();
+            rec_lines.push(format!("EXDATE:{}", vals.join(",")));
+        }
+    }
+    if !rec_lines.is_empty() {
+        payload["recurrence"] = serde_json::json!(rec_lines);
+    }
+    if !event.attendees.is_empty() {
+        let atts: Vec<serde_json::Value> = event
+            .attendees
+            .iter()
+            .map(|a| {
+                let mut o = serde_json::json!({
+                    "email": a.email,
+                    "responseStatus": a.status.as_google_status(),
+                });
+                if !a.name.is_empty() {
+                    o["displayName"] = serde_json::json!(a.name);
+                }
+                o
+            })
+            .collect();
+        payload["attendees"] = serde_json::json!(atts);
     }
     payload
 }
@@ -1057,13 +1276,9 @@ impl GoogleCalendarClient {
             let resp = req
                 .send()
                 .await
-                .map_err(|e| format!("Google Calendar API request failed: {e}"))?;
+                .map_err(|e| format!("Google Calendar API request failed: {}", e.without_url()))?;
             let status = resp.status();
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("failed reading Google Calendar API response: {e}"))?
-                .to_vec();
+            let bytes = read_reqwest_bytes_bounded(resp, 8 * 1024 * 1024).await?;
             if status == StatusCode::UNAUTHORIZED
                 && attempt == 0
                 && !self.tokens.refresh_token.is_empty()
@@ -1127,6 +1342,69 @@ impl GoogleCalendarClient {
             }
         }
         Ok(all)
+    }
+
+    /// Lists events incrementally when `sync_token` is supplied (returning `SyncTokenExpired`
+    /// on HTTP 410 Gone so the caller can fall back to a full sync), or performs a full
+    /// sync-token-capable sync (omitting `singleEvents`/`orderBy` per Google Calendar API v3
+    /// so `nextSyncToken` is returned and master recurring events are preserved cleanly).
+    pub async fn list_events_incremental(
+        &mut self,
+        calendar_id: &str,
+        sync_token: Option<&str>,
+        time_min_rfc3339: Option<&str>,
+    ) -> Result<GoogleIncrementalResult, String> {
+        let is_delta = sync_token.is_some_and(|t| !t.trim().is_empty());
+        let time_min = time_min_rfc3339.unwrap_or("");
+        let mut all = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut next_sync_token: Option<String> = None;
+        for _ in 0..40 {
+            let mut url = calendar_events_url(&self.config.api_base, calendar_id)?;
+            {
+                let mut q = url.query_pairs_mut();
+                q.append_pair("maxResults", "250");
+                if let Some(tok) = sync_token.filter(|t| !t.trim().is_empty()) {
+                    q.append_pair("syncToken", tok.trim());
+                    q.append_pair("showDeleted", "true");
+                } else if !time_min.is_empty() {
+                    q.append_pair("timeMin", time_min);
+                }
+                if let Some(ref pt) = page_token {
+                    q.append_pair("pageToken", pt);
+                }
+            }
+            let (status, bytes) = self.send_authed(Method::GET, url, None).await?;
+            if status == StatusCode::GONE && is_delta {
+                return Ok(GoogleIncrementalResult::SyncTokenExpired);
+            }
+            if !status.is_success() {
+                return Err(format!("Google Calendar events fetch failed (HTTP {status})"));
+            }
+            let parsed: GoogleEventListResponse = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("invalid Google events JSON: {e}"))?;
+            all.extend(parsed.items);
+            if let Some(nst) = parsed.next_sync_token.filter(|s| !s.trim().is_empty()) {
+                next_sync_token = Some(sanitize_display_text(&nst, false));
+            }
+            page_token = parsed.next_page_token.filter(|t| !t.is_empty());
+            if page_token.is_none() {
+                break;
+            }
+        }
+        let truncated = page_token.is_some();
+        if is_delta {
+            Ok(GoogleIncrementalResult::Delta {
+                items: all,
+                next_sync_token: if truncated { None } else { next_sync_token },
+            })
+        } else {
+            Ok(GoogleIncrementalResult::Full {
+                items: all,
+                next_sync_token: if truncated { None } else { next_sync_token },
+                truncated,
+            })
+        }
     }
 
     /// Convenience wrapper listing upcoming events from the user's `"primary"` calendar.
@@ -1199,7 +1477,21 @@ impl GoogleCalendarClient {
     }
 }
 
+fn validate_google_path_id(id: &str, label: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains('/')
+        || id.contains('\\')
+        || id.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(format!("invalid Google Calendar {label}"));
+    }
+    Ok(())
+}
+
 fn calendar_events_url(api_base: &str, calendar_id: &str) -> Result<Url, String> {
+    validate_google_path_id(calendar_id, "calendar_id")?;
     let mut url = Url::parse(api_base).map_err(|e| format!("invalid api_base URL: {e}"))?;
     url.path_segments_mut()
         .map_err(|()| "api_base cannot be a base URL".to_string())?
@@ -1215,6 +1507,7 @@ fn calendar_event_item_url(
     calendar_id: &str,
     event_id: &str,
 ) -> Result<Url, String> {
+    validate_google_path_id(event_id, "event_id")?;
     let mut url = calendar_events_url(api_base, calendar_id)?;
     url.path_segments_mut()
         .map_err(|()| "api_base cannot be a base URL".to_string())?
@@ -1483,5 +1776,50 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn google_event_parses_tzid_attendees_and_hangout_link() {
+        let json = r#"{
+            "id": "g-meet-1",
+            "summary": "Design Sync",
+            "start": { "dateTime": "2026-12-31T14:00:00Z", "timeZone": "Europe/Paris" },
+            "end": { "dateTime": "2026-12-31T15:00:00Z", "timeZone": "Europe/Paris" },
+            "hangoutLink": "https://meet.google.com/xyz-abcd-efg",
+            "organizer": { "email": "lead@example.com" },
+            "attendees": [
+                { "email": "me@example.com", "displayName": "Me", "responseStatus": "accepted", "self": true },
+                { "email": "dev@example.com", "responseStatus": "needsAction" }
+            ],
+            "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=TH", "EXDATE;VALUE=DATE:20270107"]
+        }"#;
+        let item: GoogleCalendarEvent = serde_json::from_str(json).unwrap();
+        let shared = google_event_to_shared("cal-g", item).unwrap();
+        assert_eq!(shared.tzid.as_deref(), Some("Europe/Paris"));
+        // 14:00Z in winter Europe/Paris (UTC+1) must be stored as 15:00 wall time,
+        // and round-trip back to 14:00:00Z with zero drift!
+        assert_eq!(shared.start_time, CivilTime { hour: 15, minute: 0 });
+        assert_eq!(shared.end_time, CivilTime { hour: 16, minute: 0 });
+        assert_eq!(
+            shared.meeting_url.as_deref(),
+            Some("https://meet.google.com/xyz-abcd-efg")
+        );
+        assert_eq!(shared.organizer.as_deref(), Some("lead@example.com"));
+        assert_eq!(shared.attendees.len(), 2);
+        assert!(shared.attendees[0].is_self);
+        assert_eq!(shared.attendees[0].status, AttendeeStatus::Accepted);
+        assert_eq!(shared.exdates, vec![CivilDate::new(2027, 1, 7).unwrap()]);
+
+        let payload = shared_event_to_google_payload(&shared);
+        assert_eq!(payload["start"]["timeZone"], "Europe/Paris");
+        assert_eq!(payload["start"]["dateTime"], "2026-12-31T14:00:00Z");
+        assert_eq!(payload["end"]["dateTime"], "2026-12-31T15:00:00Z");
+        assert_eq!(payload["attendees"][0]["responseStatus"], "accepted");
+        assert_eq!(
+            payload["recurrence"][1],
+            "EXDATE;TZID=Europe/Paris:20270107T150000"
+        );
+        assert!(calendar_events_url(DEFAULT_API_BASE, "..").is_err());
+        assert!(calendar_event_item_url(DEFAULT_API_BASE, "primary", ".").is_err());
     }
 }

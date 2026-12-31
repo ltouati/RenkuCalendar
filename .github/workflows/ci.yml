@@ -69,6 +69,7 @@ jobs:
           grep -q '^#!\[forbid(unsafe_code)\]' crates/renku-tasks-app/src/lib.rs
           grep -q '^#!\[forbid(unsafe_code)\]' crates/renku-tasks-app/src/main.rs
           grep -q '^#!\[forbid(unsafe_code)\]' crates/renku-calendar-spotlight/src/main.rs
+          grep -q '^#!\[forbid(unsafe_code)\]' crates/renku-calendar-cc-widget/src/main.rs
           if git grep -n 'Arc<Mutex<' -- '*.rs'; then
             echo "Forbidden Arc<Mutex<...>> found!" >&2
             exit 1
@@ -170,6 +171,7 @@ jobs:
           path: |
             target/x86_64-unknown-haiku/release/renku-calendar
             target/x86_64-unknown-haiku/release/renku-calendar-plugin
+            target/x86_64-unknown-haiku/release/renku-calendar-widget
             target/x86_64-unknown-haiku/release/renku-tasks
           key: cross-bins-v1-33d46bf5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'build.rs', 'src/**', 'crates/**', 'cpp/**', 'data/**/*.catkeys') }}-${{ steps.oauth-mode.outputs.mode }}
 

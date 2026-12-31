@@ -3122,6 +3122,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "renku-calendar-cc-widget"
+version = "0.1.0"
+dependencies = [
+ "renku-calendar-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "renku-calendar-core"
 version = "0.1.0"
 dependencies = [

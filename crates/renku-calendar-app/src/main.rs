@@ -14,6 +14,7 @@ use renku_calendar_core::model::CALENDAR_APP_SIGNATURE;
 use renku_kit::HaikuTheme;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
     let mut initial_view = CalendarViewMode::Week;
     let mut demo_mode = false;
     let mut headless_frames: Option<u32> = None;
+    let mut ics_files: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
     while i < raw_args.len() {
@@ -129,6 +131,18 @@ fn main() -> ExitCode {
                 headless_frames = Some(n.clamp(1, 300));
                 i += 1;
             }
+            other if !other.starts_with('-') => {
+                let p = PathBuf::from(other);
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ics"))
+                {
+                    ics_files.push(p);
+                } else {
+                    eprintln!("[ERROR] unsupported file argument '{other}' (expected .ics)");
+                    return ExitCode::FAILURE;
+                }
+            }
             other => {
                 eprintln!("[ERROR] unknown option '{other}' (run with --help)");
                 return ExitCode::FAILURE;
@@ -150,7 +164,19 @@ fn main() -> ExitCode {
         }
     };
 
+    let platform_for_app = platform.clone();
     Application::with_platform(platform).run(move |cx| {
+        let mut initial_ics_files = ics_files;
+        for raw_p in platform_for_app.poll_app_open_paths() {
+            let p = PathBuf::from(raw_p);
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ics"))
+                && !initial_ics_files.contains(&p)
+            {
+                initial_ics_files.push(p);
+            }
+        }
         let mut theme = match force_dark {
             Some(true) => HaikuTheme::dark(),
             Some(false) => HaikuTheme::light(),
@@ -190,12 +216,21 @@ fn main() -> ExitCode {
             ..Default::default()
         };
 
+        let poller_platform = platform_for_app.clone();
         let cfg = CalendarLaunchConfig {
             data_dir,
             e2e_actions_path,
             initial_date,
             initial_view,
             demo_mode,
+            initial_ics_files,
+            open_paths_poller: Some(Rc::new(move || {
+                poller_platform
+                    .poll_app_open_paths()
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect()
+            })),
         };
         cx.open_window(options, move |window, cx| {
             window.set_rem_size(px(16.0 * ui_scale));

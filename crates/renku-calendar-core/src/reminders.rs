@@ -5,13 +5,15 @@
 //! delivery (`notification_server` + RenkuOS Notification Center), and background
 //! reminder daemon for both **Calendar** (`VEVENT` `VALARM`) and **Tasks** (`VTODO` `VALARM`).
 
-use crate::datetime::{CivilDate, CivilDateTime, CivilTime, now_civil_utc, now_unix_secs};
+use crate::datetime::{CivilDate, CivilDateTime, CivilTime, now_unix_secs};
 use crate::fs_util::{atomic_write_file, read_regular_text_bounded, sanitize_display_text};
-use crate::keychain::verify_trusted_executable;
+use crate::keychain::{KeychainState, probe_keychain_quiet, verify_trusted_executable};
 use crate::model::{
-    CALENDAR_APP_SIGNATURE, CalendarWorkspace, TASKS_APP_SIGNATURE, TaskPriority,
+    AccountProvider, CALENDAR_APP_SIGNATURE, CalendarWorkspace, TASKS_APP_SIGNATURE, TaskPriority,
 };
+use crate::offline_queue::flush_offline_queue;
 use crate::store::CalendarStore;
+use crate::sync::sync_account_with_store;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -159,15 +161,20 @@ pub fn collect_due_reminders(
         let Some(alert_mins) = ev.alert_minutes else {
             continue;
         };
-        let target_time = if ev.all_day {
-            CivilTime {
-                hour: DEFAULT_ALL_DAY_REMINDER_HOUR,
-                minute: 0,
-            }
+        let (target_date, target_time) = if ev.all_day {
+            (
+                occ.occurrence_date,
+                CivilTime {
+                    hour: DEFAULT_ALL_DAY_REMINDER_HOUR,
+                    minute: 0,
+                },
+            )
         } else {
-            ev.start_time
+            let (ld, lt) =
+                crate::tz::to_display_local(occ.occurrence_date, ev.start_time, ev.tzid.as_deref());
+            (ld, lt)
         };
-        let target_unix = CivilDateTime::new(occ.occurrence_date, target_time).unix_secs();
+        let target_unix = CivilDateTime::new(target_date, target_time).unix_secs();
         let trigger_unix = target_unix - i64::from(alert_mins) * 60;
         if trigger_unix > now_secs || (now_secs - trigger_unix) > lookback_secs {
             continue;
@@ -176,14 +183,16 @@ pub fn collect_due_reminders(
         if fired.is_fired(&dedup_key) {
             continue;
         }
+        let end_local_time =
+            CivilDateTime::from_unix_secs(target_unix + i64::from(ev.duration_minutes()) * 60).time;
         let when = if ev.all_day {
-            format!("All-day ({})", occ.occurrence_date.to_iso())
+            format!("All-day ({})", target_date.to_iso())
         } else {
             format!(
                 "{} · {}–{}",
                 format_lead_time(alert_mins),
-                ev.start_time.to_hhmm(),
-                ev.end_time.to_hhmm()
+                target_time.to_hhmm(),
+                end_local_time.to_hhmm()
             )
         };
         let body = if ev.location.trim().is_empty() {
@@ -198,7 +207,7 @@ pub fn collect_due_reminders(
             title: sanitize_display_text(&ev.title, false),
             body,
             trigger_unix,
-            target_date: occ.occurrence_date,
+            target_date,
             target_time,
             alert_minutes: alert_mins,
         });
@@ -343,15 +352,93 @@ pub fn check_and_fire_reminders(
     Ok(delivered)
 }
 
-/// Runs the lightweight background reminder daemon until `stop` is set.
+/// Runs one quiet background incremental sync + offline queue flush inside `renku-remindersd`.
+/// Silently skips when RenkuPasswords is locked (never pops an interactive unlock dialog)
+/// and reloads fresh disk state under a data-dir lock before merging & saving so concurrent
+/// edits made in `Calendar` or `Tasks` during network I/O are never lost.
+pub fn run_background_sync_tick(data_dir: &Path) -> Result<bool, String> {
+    let store = CalendarStore::new(data_dir.to_path_buf());
+    let mut ws = store.load_workspace()?;
+    let remote_ids: Vec<String> = ws
+        .accounts
+        .iter()
+        .filter(|a| a.provider != AccountProvider::Local)
+        .map(|a| a.id.clone())
+        .collect();
+    if remote_ids.is_empty() {
+        return Ok(false);
+    }
+    if matches!(probe_keychain_quiet(Some(data_dir)), KeychainState::Locked(_)) {
+        return Ok(false);
+    }
+    let sync_started_unix = now_unix_secs();
+    let before_events = ws.events.clone();
+    let before_tasks = ws.tasks.clone();
+    let before_cals = ws.calendars.clone();
+
+    let (flush, flushed_outcomes) = flush_offline_queue(&mut ws, &store, false).unwrap_or_default();
+    let mut succeeded_ids = Vec::new();
+    let mut failed_errors: Vec<(String, String)> = Vec::new();
+    for acc_id in &remote_ids {
+        match sync_account_with_store(&mut ws, &store, acc_id) {
+            Ok(_) => {
+                succeeded_ids.push(acc_id.clone());
+                if let Some(slot) = ws.accounts.iter_mut().find(|a| a.id == *acc_id) {
+                    slot.last_sync_unix = now_unix_secs();
+                    slot.last_sync_error = None;
+                }
+            }
+            Err(err) => {
+                let clean = sanitize_display_text(&err, false);
+                failed_errors.push((acc_id.clone(), clean.clone()));
+                if let Some(slot) = ws.accounts.iter_mut().find(|a| a.id == *acc_id) {
+                    slot.last_sync_error = Some(clean);
+                }
+            }
+        }
+    }
+    let changed = flush.succeeded > 0
+        || ws.events != before_events
+        || ws.tasks != before_tasks
+        || ws.calendars != before_cals;
+    if changed {
+        let _lock = crate::fs_util::acquire_data_dir_lock(data_dir)?;
+        let mut fresh = store.load_workspace()?;
+        for (uid, outcome) in &flushed_outcomes {
+            crate::sync::apply_remote_outcome(&mut fresh, uid, outcome);
+        }
+        let protected_uids: std::collections::HashSet<String> = fresh
+            .events
+            .iter()
+            .filter(|e| e.modified_unix >= sync_started_unix)
+            .map(|e| e.uid.clone())
+            .collect();
+        crate::sync::merge_synced_workspace_preserving(&mut fresh, ws, &succeeded_ids, &protected_uids);
+        for (acc_id, err) in failed_errors {
+            if let Some(slot) = fresh.accounts.iter_mut().find(|a| a.id == acc_id) {
+                slot.last_sync_error = Some(err);
+            }
+        }
+        store.save_workspace(&fresh)?;
+    }
+    Ok(changed)
+}
+
+/// Runs the lightweight background reminder + incremental sync daemon until `stop` is set.
 pub fn run_reminder_daemon(
     data_dir: &Path,
     interval_secs: u64,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let poll_interval = Duration::from_secs(interval_secs.clamp(1, 3600));
+    let mut last_sync_ts: u64 = 0;
     while !stop.load(Ordering::Acquire) {
-        let _ = check_and_fire_reminders(data_dir, now_civil_utc(), false);
+        let now_ts = now_unix_secs();
+        if now_ts.saturating_sub(last_sync_ts) >= 60 {
+            let _ = run_background_sync_tick(data_dir);
+            last_sync_ts = now_ts;
+        }
+        let _ = check_and_fire_reminders(data_dir, crate::tz::now_civil_local(), false);
         let steps = (poll_interval.as_millis() / 200).max(1);
         for _ in 0..steps {
             if stop.load(Ordering::Acquire) {

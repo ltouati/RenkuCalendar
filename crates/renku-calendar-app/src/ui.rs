@@ -13,10 +13,11 @@ use crate::drag::{
     drag_exceeds_threshold, grid_42_cell_for_point, layout_overlapping_events,
     scroll_hour_for_time, time_for_grid_y,
 };
+use crate::history::{HistoryEntry, UndoStack};
 use crate::icons::{CalIcon, cal_icon_image};
 use crate::picker::{
-    apply_picked_end_time, apply_picked_start_time, format_duration_compact, step_picker_month,
-    step_time_minutes,
+    apply_picked_end_time, apply_picked_start_time, format_duration_compact_dates,
+    step_picker_month, step_time_minutes,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -25,7 +26,7 @@ use gpui::{
     ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas,
     deferred, div, img, px, relative, rgb, rgba,
 };
-use renku_calendar_core::datetime::{CivilDate, CivilTime, now_civil_utc, now_unix_secs, today_utc};
+use renku_calendar_core::datetime::{CivilDate, CivilDateTime, CivilTime, now_unix_secs};
 use renku_calendar_core::fs_util::{read_regular_text_bounded, sanitize_display_text};
 use renku_calendar_core::google_calendar::{
     self, GoogleOAuthConfig, run_async, tokens_path_in_dir,
@@ -34,16 +35,23 @@ use renku_calendar_core::icloud_calendar::{
     IcloudCredentials, icloud_config_path_in_dir, load_icloud_credentials, save_icloud_credentials,
 };
 use renku_calendar_core::i18n::Catalog;
+use renku_calendar_core::ics::parse_ics;
 use renku_calendar_core::model::{
-    AccountCredential, AccountProvider, COLOR_BLUE, CalendarAccount, CalendarEvent,
-    CalendarWorkspace, EventEditError, default_data_dir,
+    AccountCredential, AccountProvider, AttendeeStatus, COLOR_BLUE, CalendarAccount, CalendarEvent,
+    CalendarWorkspace, EventEditError, PALETTE_COLORS, TaskItem, default_data_dir,
+};
+use renku_calendar_core::offline_queue::{
+    OfflineOpKind, OfflineQueue, enqueue_offline_op, flush_offline_queue,
 };
 use renku_calendar_core::rrule::{Frequency, RecurrenceRule};
 use renku_calendar_core::secret::{SecretString, random_uuid_v4};
 use renku_calendar_core::store::CalendarStore;
 use renku_calendar_core::sync::{
-    ParsedUrl, apply_remote_outcome, merge_synced_workspace, sync_account_with_store,
+    ParsedUrl, apply_remote_outcome, merge_synced_workspace_preserving, sync_account_with_store,
     sync_event_delete, sync_event_move, sync_event_upsert,
+};
+use renku_calendar_core::tz::{
+    COMMON_TIMEZONES, convert_tz, now_civil_local, system_tzid, today_local,
 };
 use renku_calendar_core::ui_common::{
     E2eAction, lerp_rgb, parse_e2e_actions, soft_tint_rgb, write_e2e_marker,
@@ -53,7 +61,7 @@ use renku_kit::{
     renku_menu_bar_interactive, renku_popup_menu_items,
 };
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -66,13 +74,17 @@ pub enum CalendarViewMode {
     Year,
 }
 
-#[derive(Debug, Clone, Default)]
+pub type OpenPathsPoller = Rc<dyn Fn() -> Vec<PathBuf>>;
+
+#[derive(Default)]
 pub struct CalendarLaunchConfig {
     pub data_dir: Option<PathBuf>,
     pub e2e_actions_path: Option<PathBuf>,
     pub initial_date: Option<CivilDate>,
     pub initial_view: CalendarViewMode,
     pub demo_mode: bool,
+    pub initial_ics_files: Vec<PathBuf>,
+    pub open_paths_poller: Option<OpenPathsPoller>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,17 +92,22 @@ enum CalCmd {
     NewEvent,
     EditSelected,
     DeleteSelected,
+    Undo,
+    Redo,
     CopyTitle,
     CopyDetails,
     ViewDay,
     ViewWeek,
     ViewMonth,
     ViewYear,
+    ToggleShowTasks,
     GoToday,
     GoPrev,
     GoNext,
     FocusSearch,
+    NewLocalCalendar,
     OpenAddAccount,
+    OpenManageAccounts,
     SyncAll,
     Quit,
 }
@@ -101,6 +118,7 @@ enum ActiveField {
     Search,
     EvTitle,
     EvDate,
+    EvEndDate,
     EvStart,
     EvEnd,
     EvLocation,
@@ -109,28 +127,63 @@ enum ActiveField {
     AccUrl,
     AccUser,
     AccSecret,
+    CalName,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveModal {
     None,
-    EditEvent { editing_uid: Option<String> },
-    ConfirmDelete { uid: String, title: String },
+    EditEvent {
+        editing_uid: Option<String>,
+        single_occurrence: Option<CivilDate>,
+    },
+    RecurringEditChoice {
+        uid: String,
+        title: String,
+        occurrence_date: CivilDate,
+    },
+    ConfirmDelete {
+        uid: String,
+        title: String,
+        occurrence_date: Option<CivilDate>,
+        is_recurring: bool,
+    },
     AddAccount,
+    ManageAccounts,
+    ConfirmRemoveAccount {
+        account_id: String,
+        name: String,
+    },
+    EditLocalCalendar {
+        editing_id: Option<String>,
+    },
+    ConfirmDeleteCalendar {
+        calendar_id: String,
+        name: String,
+    },
+    ImportIcs {
+        file_name: String,
+        events: Vec<CalendarEvent>,
+        tasks: Vec<TaskItem>,
+        target_calendar_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EventPicker {
     None,
     Date,
+    EndDate,
     StartTime,
     EndTime,
+    Timezone,
 }
 
 #[derive(Debug, Clone, Default)]
 struct EventDraft {
     title: String,
     date_str: String,
+    end_date_str: String,
     start_str: String,
     end_str: String,
     all_day: bool,
@@ -139,10 +192,12 @@ struct EventDraft {
     notes: String,
     repeat: Option<Frequency>,
     alert_minutes: Option<u32>,
+    tzid: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct AccountDraft {
+    reconnecting_account_id: Option<String>,
     provider: AccountProvider,
     display_name: String,
     server_url: String,
@@ -154,6 +209,7 @@ struct AccountDraft {
 impl Default for AccountDraft {
     fn default() -> Self {
         Self {
+            reconnecting_account_id: None,
             provider: AccountProvider::CalDav,
             display_name: String::new(),
             server_url: "https://".to_string(),
@@ -237,6 +293,12 @@ pub struct CalendarView {
     search_dropdown_open: bool,
     grid_scroll_hour: u16,
     selected_event_uid: Option<String>,
+    selected_occurrence_date: Option<CivilDate>,
+    show_tasks_on_grid: bool,
+    undo_stack: UndoStack,
+    pending_offline_ops: usize,
+    last_disk_stamp: u64,
+    last_focus_sync: Option<Instant>,
     active_field: ActiveField,
     modal: ActiveModal,
     event_picker: EventPicker,
@@ -244,7 +306,10 @@ pub struct CalendarView {
     picker_month: u8,
     event_draft: EventDraft,
     account_draft: AccountDraft,
+    cal_draft_name: String,
+    cal_draft_color: u32,
     context_menu: Option<ContextMenuPopup>,
+    cal_context_menu: Option<(f32, f32, String)>,
     event_drag: Option<EventDragState>,
     week_grid_rect: Rc<Cell<LayoutRect>>,
     week_allday_rect: Rc<Cell<LayoutRect>>,
@@ -253,6 +318,9 @@ pub struct CalendarView {
     mini_grid_rect: Rc<Cell<LayoutRect>>,
     sidebar_cal_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
+    modal_scroll: ScrollHandle,
+    pending_ics_queue: Vec<PathBuf>,
+    modified_uids_since_sync: std::collections::HashSet<String>,
     syncing: bool,
     google_auth_in_progress: bool,
     toast_msg: Option<(String, Instant)>,
@@ -270,7 +338,7 @@ impl CalendarView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let today = config.initial_date.unwrap_or_else(today_utc);
+        let today = config.initial_date.unwrap_or_else(today_local);
         let data_dir = config.data_dir.unwrap_or_else(default_data_dir);
         let store = CalendarStore::new(data_dir);
         let workspace = if config.demo_mode {
@@ -286,6 +354,21 @@ impl CalendarView {
         } else {
             workspace.events.first().map(|e| e.uid.clone())
         };
+
+        let pending_offline_ops = if config.demo_mode {
+            0
+        } else {
+            OfflineQueue::load_from_dir(store.root()).pending_count()
+        };
+        let last_disk_stamp = if config.demo_mode {
+            0
+        } else {
+            store.workspace_stamp()
+        };
+        let selected_occurrence_date = selected_event_uid
+            .as_deref()
+            .and_then(|u| workspace.event_by_uid(u))
+            .map(|e| e.start_date);
 
         let mut view = Self {
             theme,
@@ -305,6 +388,12 @@ impl CalendarView {
             search_dropdown_open: false,
             grid_scroll_hour: GRID_START_HOUR,
             selected_event_uid,
+            selected_occurrence_date,
+            show_tasks_on_grid: true,
+            undo_stack: UndoStack::default(),
+            pending_offline_ops,
+            last_disk_stamp,
+            last_focus_sync: None,
             active_field: ActiveField::None,
             modal: ActiveModal::None,
             event_picker: EventPicker::None,
@@ -312,7 +401,10 @@ impl CalendarView {
             picker_month: today.month,
             event_draft: EventDraft::default(),
             account_draft: AccountDraft::default(),
+            cal_draft_name: String::new(),
+            cal_draft_color: COLOR_BLUE,
             context_menu: None,
+            cal_context_menu: None,
             event_drag: None,
             week_grid_rect: Rc::new(Cell::new(LayoutRect::default())),
             week_allday_rect: Rc::new(Cell::new(LayoutRect::default())),
@@ -321,12 +413,59 @@ impl CalendarView {
             mini_grid_rect: Rc::new(Cell::new(LayoutRect::default())),
             sidebar_cal_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
+            modal_scroll: ScrollHandle::new(),
+            pending_ics_queue: Vec::new(),
+            modified_uids_since_sync: std::collections::HashSet::new(),
             syncing: false,
             google_auth_in_progress: false,
             toast_msg: None,
             toast_expiry_scheduled: None,
         };
         view.rebuild_menus();
+
+        if !config.initial_ics_files.is_empty() {
+            let mut it = config.initial_ics_files.into_iter();
+            if let Some(first_ics) = it.next() {
+                view.pending_ics_queue.extend(it);
+                view.open_ics_import_preview(&first_ics, cx);
+            }
+        }
+
+        if let Some(poller) = config.open_paths_poller {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let ics_paths: Vec<PathBuf> = poller()
+                        .into_iter()
+                        .filter(|p| {
+                            p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("ics"))
+                        })
+                        .collect();
+                    if !ics_paths.is_empty()
+                        && this
+                            .update(cx, |v, cx| {
+                                for p in ics_paths {
+                                    if v.modal == ActiveModal::None {
+                                        v.open_ics_import_preview(&p, cx);
+                                    } else if !v.pending_ics_queue.contains(&p)
+                                        && v.pending_ics_queue.len() < 16
+                                    {
+                                        v.pending_ics_queue.push(p);
+                                    }
+                                }
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
 
         let has_e2e = config.e2e_actions_path.is_some();
         // Strictly opt-in E2E action runner
@@ -363,7 +502,7 @@ impl CalendarView {
                 loop {
                     let fired = renku_calendar_core::reminders::check_and_fire_reminders(
                         &rem_dir,
-                        now_civil_utc(),
+                        now_civil_local(),
                         false,
                     )
                     .unwrap_or_default();
@@ -386,8 +525,8 @@ impl CalendarView {
             })
             .detach();
 
-            // Automatic background remote sync: initial quiet refresh 2s after launch, then
-            // every 2 minutes so edits/deletions from other devices appear automatically.
+            // Automatic background incremental sync: quiet refresh 2s after launch, then every
+            // 30s (incremental syncToken / getctag makes unchanged polls <1 KB / ~150 ms).
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 loop {
@@ -398,8 +537,63 @@ impl CalendarView {
                         break;
                     }
                     cx.background_executor()
-                        .timer(Duration::from_secs(120))
+                        .timer(Duration::from_secs(30))
                         .await;
+                }
+            })
+            .detach();
+
+            // Sync on window focus (10s debounce) so edits from another device show up right away
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    let now = Instant::now();
+                    let due = this
+                        .last_focus_sync
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10));
+                    if due {
+                        this.last_focus_sync = Some(now);
+                        this.trigger_sync_all_inner(true, cx);
+                    }
+                }
+            })
+            .detach();
+
+            // External disk hot-reload: pick up updates written by renku-remindersd or Tasks
+            let watch_dir = view.store.root().to_path_buf();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(10))
+                        .await;
+                    let stamp = CalendarStore::new(watch_dir.clone()).workspace_stamp();
+                    let keep = this
+                        .update(cx, |v, cx| {
+                            if stamp != 0
+                                && stamp != v.last_disk_stamp
+                                && !v.syncing
+                                && v.modal == ActiveModal::None
+                                && let Ok(reloaded) = v.store.load_workspace()
+                            {
+                                v.workspace = reloaded;
+                                v.undo_stack.clear();
+                                v.last_disk_stamp = stamp;
+                                v.pending_offline_ops =
+                                    OfflineQueue::load_from_dir(v.store.root()).pending_count();
+                                if v.selected_event_uid
+                                    .as_deref()
+                                    .is_none_or(|u| v.workspace.event_by_uid(u).is_none())
+                                {
+                                    v.selected_event_uid =
+                                        v.workspace.first_visible_event_uid();
+                                }
+                                v.rebuild_menus();
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !keep {
+                        break;
+                    }
                 }
             })
             .detach();
@@ -433,6 +627,19 @@ impl CalendarView {
         }
         if let Err(e) = self.store.save_calendar_domain(&self.workspace) {
             self.show_toast(e);
+        } else {
+            self.last_disk_stamp = self.store.workspace_stamp();
+        }
+    }
+
+    fn persist_tasks_if_writable(&mut self) {
+        if self.demo_mode {
+            return;
+        }
+        if let Err(e) = self.store.save_tasks_domain(&self.workspace) {
+            self.show_toast(e);
+        } else {
+            self.last_disk_stamp = self.store.workspace_stamp();
         }
     }
 
@@ -456,6 +663,10 @@ impl CalendarView {
                         MenuItem::action(self.tr("New Event")).with_shortcut("Alt+N"),
                         Some(CalCmd::NewEvent),
                     ),
+                    (
+                        MenuItem::action(self.tr("New Local Calendar…")),
+                        Some(CalCmd::NewLocalCalendar),
+                    ),
                     (MenuItem::Separator, None),
                     (
                         MenuItem::action(self.tr("Quit")).with_shortcut("Alt+Q"),
@@ -466,6 +677,19 @@ impl CalendarView {
             (
                 self.tr("Edit").to_string(),
                 vec![
+                    (
+                        MenuItem::action(self.tr("Undo"))
+                            .with_shortcut("Alt+Z")
+                            .with_enabled(self.undo_stack.can_undo()),
+                        Some(CalCmd::Undo),
+                    ),
+                    (
+                        MenuItem::action(self.tr("Redo"))
+                            .with_shortcut("Alt+Shift+Z")
+                            .with_enabled(self.undo_stack.can_redo()),
+                        Some(CalCmd::Redo),
+                    ),
+                    (MenuItem::Separator, None),
                     (
                         MenuItem::action(self.tr("Edit Event"))
                             .with_shortcut("Alt+E")
@@ -515,6 +739,15 @@ impl CalendarView {
                         MenuItem::action(self.tr("Today")).with_shortcut("Alt+T"),
                         Some(CalCmd::GoToday),
                     ),
+                    (MenuItem::Separator, None),
+                    (
+                        MenuItem::action(if self.show_tasks_on_grid {
+                            self.tr("Hide Tasks on Grid")
+                        } else {
+                            self.tr("Show Tasks on Grid")
+                        }),
+                        Some(CalCmd::ToggleShowTasks),
+                    ),
                 ],
             ),
             (
@@ -543,6 +776,11 @@ impl CalendarView {
                         Some(CalCmd::OpenAddAccount),
                     ),
                     (
+                        MenuItem::action(self.tr("Manage Accounts…")),
+                        Some(CalCmd::OpenManageAccounts),
+                    ),
+                    (MenuItem::Separator, None),
+                    (
                         MenuItem::action(self.tr("Sync All Now")).with_shortcut("Alt+R"),
                         Some(CalCmd::SyncAll),
                     ),
@@ -565,9 +803,53 @@ impl CalendarView {
 
     fn close_modal(&mut self) {
         self.account_draft.secret.clear();
+        self.account_draft.reconnecting_account_id = None;
         self.modal = ActiveModal::None;
         self.event_picker = EventPicker::None;
         self.active_field = ActiveField::None;
+    }
+
+    fn drain_pending_ics_if_idle(&mut self, cx: &mut Context<Self>) {
+        if self.modal == ActiveModal::None
+            && let Some(next_ics) = self.pending_ics_queue.first().cloned()
+        {
+            self.pending_ics_queue.remove(0);
+            self.open_ics_import_preview(&next_ics, cx);
+        }
+    }
+
+    fn friendly_sync_error(&self, raw: &str) -> String {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("401")
+            || lower.contains("403")
+            || lower.contains("unauthorized")
+            || lower.contains("refresh_token")
+            || lower.contains("csrf")
+            || lower.contains("oauth denied")
+        {
+            return self.tr("Sign-in expired — click Reconnect.").to_string();
+        }
+        if lower.contains("locked") || lower.contains("vault") {
+            return self
+                .tr("Passwords vault is locked. Unlock Passwords to remove credentials.")
+                .to_string();
+        }
+        if lower.contains("dns")
+            || lower.contains("connect")
+            || lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("network")
+            || lower.contains("unreachable")
+        {
+            return self
+                .tr("Could not reach the server. Check your internet connection.")
+                .to_string();
+        }
+        if lower.contains("url") || lower.contains("scheme") || lower.contains("authority") {
+            return self.tr("Enter a valid server address (https://…).").to_string();
+        }
+        self.tr("Sync failed — click Reconnect or try again later.")
+            .to_string()
     }
 
     fn open_new_event_modal(&mut self, cx: &mut Context<Self>) {
@@ -614,6 +896,7 @@ impl CalendarView {
         self.event_draft = EventDraft {
             title: String::new(),
             date_str: date.to_iso(),
+            end_date_str: date.to_iso(),
             start_str: s_t.to_hhmm(),
             end_str: e_t.to_hhmm(),
             all_day: false,
@@ -622,14 +905,19 @@ impl CalendarView {
             notes: String::new(),
             repeat: None,
             alert_minutes: Some(15),
+            tzid: None,
         };
         self.picker_year = date.year;
         self.picker_month = date.month;
         self.event_picker = EventPicker::None;
         self.search_dropdown_open = false;
-        self.modal = ActiveModal::EditEvent { editing_uid: None };
+        self.modal = ActiveModal::EditEvent {
+            editing_uid: None,
+            single_occurrence: None,
+        };
         self.active_field = ActiveField::EvTitle;
         self.context_menu = None;
+        self.cal_context_menu = None;
         cx.notify();
     }
 
@@ -730,26 +1018,65 @@ impl CalendarView {
             cx.notify();
             return;
         }
-        self.picker_year = ev.start_date.year;
-        self.picker_month = ev.start_date.month;
+        if ev.rrule.is_some() {
+            let occ_date = self.selected_occurrence_date.unwrap_or(ev.start_date);
+            self.context_menu = None;
+            self.cal_context_menu = None;
+            self.menu_state.close();
+            self.event_picker = EventPicker::None;
+            self.active_field = ActiveField::None;
+            self.modal = ActiveModal::RecurringEditChoice {
+                uid: ev.uid,
+                title: ev.title,
+                occurrence_date: occ_date,
+            };
+            cx.notify();
+            return;
+        }
+        self.open_edit_event_modal_direct(ev, None, cx);
+    }
+
+    fn open_edit_event_modal_direct(
+        &mut self,
+        ev: CalendarEvent,
+        single_occurrence: Option<CivilDate>,
+        cx: &mut Context<Self>,
+    ) {
+        let span = ev
+            .end_date
+            .days_since_epoch()
+            .saturating_sub(ev.start_date.days_since_epoch())
+            .max(0);
+        let eff_start = single_occurrence.unwrap_or(ev.start_date);
+        let eff_end = eff_start.add_days(span);
+        self.picker_year = eff_start.year;
+        self.picker_month = eff_start.month;
         self.event_picker = EventPicker::None;
         self.event_draft = EventDraft {
             title: ev.title,
-            date_str: ev.start_date.to_iso(),
+            date_str: eff_start.to_iso(),
+            end_date_str: eff_end.to_iso(),
             start_str: ev.start_time.to_hhmm(),
             end_str: ev.end_time.to_hhmm(),
             all_day: ev.all_day,
             calendar_id: ev.calendar_id,
             location: ev.location,
             notes: ev.notes,
-            repeat: ev.rrule.map(|r| r.freq),
+            repeat: if single_occurrence.is_some() {
+                None
+            } else {
+                ev.rrule.map(|r| r.freq)
+            },
             alert_minutes: ev.alert_minutes,
+            tzid: ev.tzid,
         };
         self.modal = ActiveModal::EditEvent {
             editing_uid: Some(ev.uid),
+            single_occurrence,
         };
         self.active_field = ActiveField::EvTitle;
         self.context_menu = None;
+        self.cal_context_menu = None;
         cx.notify();
     }
 
@@ -764,18 +1091,33 @@ impl CalendarView {
             return;
         }
         self.context_menu = None;
+        self.cal_context_menu = None;
         self.menu_state.close();
         self.event_picker = EventPicker::None;
         self.active_field = ActiveField::None;
+        let is_recurring = ev.rrule.is_some();
+        let occ_date = self.selected_occurrence_date.or(Some(ev.start_date));
         self.modal = ActiveModal::ConfirmDelete {
             uid: ev.uid,
             title: ev.title,
+            occurrence_date: occ_date,
+            is_recurring,
         };
         cx.notify();
     }
 
     fn confirm_delete_event(&mut self, cx: &mut Context<Self>) {
-        let ActiveModal::ConfirmDelete { uid, .. } = self.modal.clone() else {
+        self.confirm_delete_event_scoped(false, cx);
+    }
+
+    fn confirm_delete_event_scoped(&mut self, this_occurrence_only: bool, cx: &mut Context<Self>) {
+        let ActiveModal::ConfirmDelete {
+            uid,
+            occurrence_date,
+            is_recurring,
+            ..
+        } = self.modal.clone()
+        else {
             return;
         };
         if self.workspace.is_event_read_only(&uid) {
@@ -784,6 +1126,24 @@ impl CalendarView {
             self.show_toast(msg);
             cx.notify();
             return;
+        }
+        if this_occurrence_only && is_recurring {
+            let occ_d = occurrence_date.unwrap_or(self.focus_date);
+            let prev = self.workspace.event_by_uid(&uid).cloned();
+            if let Ok(updated) = self.workspace.exclude_occurrence(&uid, occ_d) {
+                if let Some(before) = prev.clone() {
+                    self.undo_stack
+                        .push(HistoryEntry::update(before, updated.clone()));
+                }
+                self.close_modal();
+                self.persist_if_writable();
+                self.spawn_remote_event_sync(prev, updated, cx);
+                let msg = self.tr("Occurrence removed.").to_string();
+                self.show_toast(msg);
+                self.rebuild_menus();
+                cx.notify();
+                return;
+            }
         }
         let deleted_ev = self.workspace.event_by_uid(&uid).cloned();
         let before = self.workspace.events.len();
@@ -795,6 +1155,7 @@ impl CalendarView {
             }
             self.persist_if_writable();
             if let Some(ev) = deleted_ev {
+                self.undo_stack.push(HistoryEntry::delete(ev.clone()));
                 self.spawn_remote_event_delete(ev, cx);
             }
             let msg = self.tr("Event deleted.").to_string();
@@ -812,22 +1173,54 @@ impl CalendarView {
                 let d = CivilDate::parse(&self.event_draft.date_str).unwrap_or(self.focus_date);
                 self.picker_year = d.year;
                 self.picker_month = d.month;
+            } else if picker == EventPicker::EndDate {
+                let d = CivilDate::parse(&self.event_draft.end_date_str)
+                    .or_else(|| CivilDate::parse(&self.event_draft.date_str))
+                    .unwrap_or(self.focus_date);
+                self.picker_year = d.year;
+                self.picker_month = d.month;
             }
             self.event_picker = picker;
             self.active_field = match picker {
                 EventPicker::Date => ActiveField::EvDate,
+                EventPicker::EndDate => ActiveField::EvEndDate,
                 EventPicker::StartTime => ActiveField::EvStart,
                 EventPicker::EndTime => ActiveField::EvEnd,
-                EventPicker::None => self.active_field,
+                EventPicker::Timezone | EventPicker::None => self.active_field,
             };
         }
         cx.notify();
     }
 
+    fn is_draft_multi_day(&self) -> bool {
+        matches!(
+            (
+                CivilDate::parse(&self.event_draft.date_str),
+                CivilDate::parse(&self.event_draft.end_date_str)
+            ),
+            (Some(s), Some(e)) if e > s
+        )
+    }
+
     fn pick_event_date(&mut self, date: CivilDate, cx: &mut Context<Self>) {
-        self.event_draft.date_str = date.to_iso();
-        self.picker_year = date.year;
-        self.picker_month = date.month;
+        if self.event_picker == EventPicker::EndDate {
+            let start_d = CivilDate::parse(&self.event_draft.date_str).unwrap_or(date);
+            let clamped = date.max(start_d);
+            self.event_draft.end_date_str = clamped.to_iso();
+            self.picker_year = clamped.year;
+            self.picker_month = clamped.month;
+        } else {
+            let prev_start = CivilDate::parse(&self.event_draft.date_str);
+            let prev_end = CivilDate::parse(&self.event_draft.end_date_str);
+            let span = match (prev_start, prev_end) {
+                (Some(s), Some(e)) if e >= s => e.days_since_epoch() - s.days_since_epoch(),
+                _ => 0,
+            };
+            self.event_draft.date_str = date.to_iso();
+            self.event_draft.end_date_str = date.add_days(span).to_iso();
+            self.picker_year = date.year;
+            self.picker_month = date.month;
+        }
         self.event_picker = EventPicker::None;
         cx.notify();
     }
@@ -837,9 +1230,16 @@ impl CalendarView {
             CivilTime::parse(&self.event_draft.start_str).unwrap_or(CivilTime { hour: 14, minute: 0 });
         let cur_end =
             CivilTime::parse(&self.event_draft.end_str).unwrap_or(CivilTime { hour: 15, minute: 0 });
+        let multi_day = self.is_draft_multi_day();
         if is_end {
-            let clamped = apply_picked_end_time(cur_start, new_time);
-            self.event_draft.end_str = clamped.to_hhmm();
+            let chosen = if multi_day {
+                new_time
+            } else {
+                apply_picked_end_time(cur_start, new_time)
+            };
+            self.event_draft.end_str = chosen.to_hhmm();
+        } else if multi_day {
+            self.event_draft.start_str = new_time.to_hhmm();
         } else {
             let (ns, ne) = apply_picked_start_time(cur_start, cur_end, new_time);
             self.event_draft.start_str = ns.to_hhmm();
@@ -860,6 +1260,7 @@ impl CalendarView {
 
     fn open_add_account_modal(&mut self, cx: &mut Context<Self>) {
         self.account_draft = AccountDraft {
+            reconnecting_account_id: None,
             provider: AccountProvider::CalDav,
             display_name: "Nextcloud".to_string(),
             server_url: "https://cloud.example.org/remote.php/dav/".to_string(),
@@ -924,6 +1325,7 @@ impl CalendarView {
         cx.notify();
 
         let root = self.store.root().to_path_buf();
+        let reconnecting_id = self.account_draft.reconnecting_account_id.clone();
         let display_name = if self.account_draft.display_name.trim().is_empty() {
             "Google Calendar".to_string()
         } else {
@@ -952,7 +1354,7 @@ impl CalendarView {
                             {
                                 cals.into_iter()
                                     .find(|c| c.primary && c.id.contains('@'))
-                                    .map(|c| c.id)
+                                    .map(|c| sanitize_display_text(&c.id, false))
                                     .unwrap_or_default()
                             } else {
                                 String::new()
@@ -966,41 +1368,62 @@ impl CalendarView {
                 v.google_auth_in_progress = false;
                 match res {
                     Ok((tokens, detected_email)) => {
-                        let Ok(uuid) = random_uuid_v4() else {
-                            return;
-                        };
-                        let acc_id = format!("acc-{}", &uuid[..8]);
-                        let acc = CalendarAccount {
-                            id: acc_id.clone(),
-                            provider: AccountProvider::GoogleCalendar,
-                            display_name,
-                            username: detected_email,
-                            server_url,
-                            oauth_client_id: client_id,
-                            sync_tasks: false,
-                            last_sync_unix: 0,
-                            last_sync_error: None,
+                        let is_reconnect = reconnecting_id.is_some();
+                        let acc_id = if let Some(existing_id) = reconnecting_id {
+                            existing_id
+                        } else {
+                            let Ok(uuid) = random_uuid_v4() else {
+                                return;
+                            };
+                            format!("acc-{}", &uuid[..8])
                         };
                         let cred = AccountCredential {
-                            account_id: acc_id,
+                            account_id: acc_id.clone(),
                             secret: tokens.access_token,
                             refresh_token: tokens.refresh_token,
                             token_expires_at: tokens.expires_at_unix,
                         };
                         if let Err(err) = v.store.save_credential(cred) {
-                            v.show_toast(err);
+                            let clean = v.friendly_sync_error(&err);
+                            v.show_toast(clean);
                             cx.notify();
                             return;
                         }
-                        v.workspace.accounts.push(acc);
+                        if let Some(existing) =
+                            v.workspace.accounts.iter_mut().find(|a| a.id == acc_id)
+                        {
+                            existing.display_name = display_name;
+                            if !detected_email.is_empty() {
+                                existing.username = detected_email;
+                            }
+                            existing.oauth_client_id = client_id;
+                            existing.last_sync_error = None;
+                        } else {
+                            v.workspace.accounts.push(CalendarAccount {
+                                id: acc_id,
+                                provider: AccountProvider::GoogleCalendar,
+                                display_name,
+                                username: detected_email,
+                                server_url,
+                                oauth_client_id: client_id,
+                                sync_tasks: false,
+                                last_sync_unix: 0,
+                                last_sync_error: None,
+                            });
+                        }
                         v.persist_if_writable();
                         v.close_modal();
-                        let msg = v.tr("Account connected.").to_string();
+                        let msg = if is_reconnect {
+                            v.tr("Account reconnected.").to_string()
+                        } else {
+                            v.tr("Account connected.").to_string()
+                        };
                         v.show_toast(msg);
                         v.trigger_sync_all(cx);
                     }
                     Err(err) => {
-                        v.show_toast(err);
+                        let clean = v.friendly_sync_error(&err);
+                        v.show_toast(clean);
                     }
                 }
                 cx.notify();
@@ -1022,6 +1445,7 @@ impl CalendarView {
         updated: CalendarEvent,
         cx: &mut Context<Self>,
     ) {
+        self.modified_uids_since_sync.insert(updated.uid.clone());
         if self.demo_mode {
             return;
         }
@@ -1035,6 +1459,13 @@ impl CalendarView {
         let root = self.store.root().to_path_buf();
         let ws_clone = self.workspace.clone();
         let uid = updated.uid.clone();
+        let acc_id = self
+            .workspace
+            .calendar_by_id(&updated.calendar_id)
+            .map(|c| c.account_id.clone())
+            .unwrap_or_default();
+        let prev_for_q = previous.clone();
+        let upd_for_q = updated.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -1052,11 +1483,32 @@ impl CalendarView {
                 match res {
                     Ok(Some(outcome)) => {
                         apply_remote_outcome(&mut v.workspace, &uid, &outcome);
+                        v.undo_stack.update_remote_metadata(
+                            &uid,
+                            &outcome.remote_href,
+                            &outcome.etag,
+                        );
                         v.persist_if_writable();
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        v.show_toast(err);
+                        let op = if let Some(prev) = prev_for_q {
+                            OfflineOpKind::MoveEvent {
+                                previous: Box::new(prev),
+                                updated: Box::new(upd_for_q),
+                            }
+                        } else {
+                            OfflineOpKind::UpsertEvent {
+                                event: Box::new(upd_for_q),
+                            }
+                        };
+                        if let Ok(cnt) =
+                            enqueue_offline_op(v.store.root(), acc_id, op, Some(err))
+                        {
+                            v.pending_offline_ops = cnt;
+                        }
+                        let msg = v.tr("Saved locally — will sync when online.").to_string();
+                        v.show_toast(msg);
                     }
                 }
                 cx.notify();
@@ -1066,11 +1518,18 @@ impl CalendarView {
     }
 
     fn spawn_remote_event_delete(&mut self, deleted: CalendarEvent, cx: &mut Context<Self>) {
+        self.modified_uids_since_sync.insert(deleted.uid.clone());
         if self.demo_mode || !self.calendar_is_remote(&deleted.calendar_id) {
             return;
         }
         let root = self.store.root().to_path_buf();
         let ws_clone = self.workspace.clone();
+        let acc_id = self
+            .workspace
+            .calendar_by_id(&deleted.calendar_id)
+            .map(|c| c.account_id.clone())
+            .unwrap_or_default();
+        let del_for_q = deleted.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -1082,7 +1541,18 @@ impl CalendarView {
 
             let _ = this.update(cx, |v, cx| {
                 if let Err(err) = res {
-                    v.show_toast(err);
+                    if let Ok(cnt) = enqueue_offline_op(
+                        v.store.root(),
+                        acc_id,
+                        OfflineOpKind::DeleteEvent {
+                            event: Box::new(del_for_q),
+                        },
+                        Some(err),
+                    ) {
+                        v.pending_offline_ops = cnt;
+                    }
+                    let msg = v.tr("Saved locally — will sync when online.").to_string();
+                    v.show_toast(msg);
                     cx.notify();
                 }
             });
@@ -1091,7 +1561,11 @@ impl CalendarView {
     }
 
     fn commit_event_draft(&mut self, cx: &mut Context<Self>) {
-        let ActiveModal::EditEvent { editing_uid } = self.modal.clone() else {
+        let ActiveModal::EditEvent {
+            editing_uid,
+            single_occurrence,
+        } = self.modal.clone()
+        else {
             return;
         };
         let title = self.event_draft.title.trim().to_string();
@@ -1102,22 +1576,43 @@ impl CalendarView {
             return;
         }
         let Some(date) = CivilDate::parse(&self.event_draft.date_str) else {
-            self.show_toast("Invalid date (use YYYY-MM-DD)");
+            let msg = self.tr("Invalid date (use YYYY-MM-DD)").to_string();
+            self.show_toast(msg);
             cx.notify();
             return;
         };
+        let end_date = if self.event_draft.end_date_str.trim().is_empty() {
+            date
+        } else {
+            let Some(ed) = CivilDate::parse(&self.event_draft.end_date_str) else {
+                let msg = self.tr("Invalid end date (use YYYY-MM-DD)").to_string();
+                self.show_toast(msg);
+                cx.notify();
+                return;
+            };
+            ed
+        };
+        if end_date < date {
+            let msg = self.tr("End date must be on or after start date.").to_string();
+            self.show_toast(msg);
+            cx.notify();
+            return;
+        }
         let Some(start_t) = CivilTime::parse(&self.event_draft.start_str) else {
-            self.show_toast("Invalid start time (use HH:MM)");
+            let msg = self.tr("Invalid start time (use HH:MM)").to_string();
+            self.show_toast(msg);
             cx.notify();
             return;
         };
         let Some(end_t) = CivilTime::parse(&self.event_draft.end_str) else {
-            self.show_toast("Invalid end time (use HH:MM)");
+            let msg = self.tr("Invalid end time (use HH:MM)").to_string();
+            self.show_toast(msg);
             cx.notify();
             return;
         };
-        if !self.event_draft.all_day && end_t < start_t {
-            self.show_toast("End time must be after start time");
+        if !self.event_draft.all_day && end_date == date && end_t < start_t {
+            let msg = self.tr("End time must be after start time.").to_string();
+            self.show_toast(msg);
             cx.notify();
             return;
         }
@@ -1136,16 +1631,46 @@ impl CalendarView {
             Frequency::Monthly => RecurrenceRule::monthly(),
             Frequency::Yearly => RecurrenceRule::yearly(),
         });
+        let draft_tz = self
+            .event_draft
+            .tzid
+            .as_deref()
+            .filter(|t| !t.eq_ignore_ascii_case("Local"))
+            .and_then(renku_calendar_core::tz::normalize_tzid);
 
-        let mut remote_sync_pair: Option<(Option<CalendarEvent>, CalendarEvent)> = None;
+        let mut remote_sync_pairs: Vec<(Option<CalendarEvent>, CalendarEvent)> = Vec::new();
         if let Some(uid) = editing_uid {
             let prev_ev = self.workspace.event_by_uid(&uid).cloned();
-            if let Some(ev) = self.workspace.event_by_uid_mut(&uid) {
-                let prev_span = ev
-                    .end_date
-                    .days_since_epoch()
-                    .saturating_sub(ev.start_date.days_since_epoch())
-                    .max(0);
+            if let Some(occ_date) = single_occurrence
+                && let Some(orig_parent) = prev_ev.clone()
+            {
+                let mut detached = orig_parent.clone();
+                detached.title = clean_title;
+                detached.start_date = date;
+                detached.end_date = end_date;
+                detached.start_time = start_t;
+                detached.end_time = end_t;
+                detached.all_day = self.event_draft.all_day;
+                detached.calendar_id = self.event_draft.calendar_id.clone();
+                detached.location = clean_loc;
+                detached.notes = clean_notes;
+                detached.alert_minutes = self.event_draft.alert_minutes;
+                detached.tzid = draft_tz;
+                if let Ok((parent_after, override_ev)) =
+                    self.workspace
+                        .detach_occurrence_override(&uid, occ_date, detached)
+                {
+                    self.undo_stack.push(HistoryEntry::detach(
+                        orig_parent.clone(),
+                        parent_after.clone(),
+                        override_ev.clone(),
+                    ));
+                    self.selected_event_uid = Some(override_ev.uid.clone());
+                    self.selected_occurrence_date = Some(override_ev.start_date);
+                    remote_sync_pairs.push((Some(orig_parent), parent_after));
+                    remote_sync_pairs.push((None, override_ev));
+                }
+            } else if let Some(ev) = self.workspace.event_by_uid_mut(&uid) {
                 let preserved_rrule = match (&ev.rrule, self.event_draft.repeat) {
                     (Some(existing), Some(freq)) if existing.freq == freq => {
                         let mut updated = existing.clone();
@@ -1161,7 +1686,7 @@ impl CalendarView {
                 };
                 ev.title = clean_title;
                 ev.start_date = date;
-                ev.end_date = date.add_days(prev_span);
+                ev.end_date = end_date;
                 ev.start_time = start_t;
                 ev.end_time = end_t;
                 ev.all_day = self.event_draft.all_day;
@@ -1170,16 +1695,23 @@ impl CalendarView {
                 ev.notes = clean_notes;
                 ev.rrule = preserved_rrule;
                 ev.alert_minutes = self.event_draft.alert_minutes;
+                ev.tzid = draft_tz;
                 ev.modified_unix = now_unix_secs();
-                remote_sync_pair = Some((prev_ev, ev.clone()));
+                let after = ev.clone();
+                if let Some(before) = prev_ev.clone() {
+                    self.undo_stack
+                        .push(HistoryEntry::update(before, after.clone()));
+                }
+                remote_sync_pairs.push((prev_ev, after));
+                self.selected_event_uid = Some(uid);
+                self.selected_occurrence_date = Some(date);
             }
-            self.selected_event_uid = Some(uid);
         } else if let Ok(mut ev) = CalendarEvent::new(
             &self.event_draft.calendar_id,
             clean_title,
             date,
             start_t,
-            date,
+            end_date,
             end_t,
         ) {
             ev.all_day = self.event_draft.all_day;
@@ -1187,10 +1719,13 @@ impl CalendarView {
             ev.notes = clean_notes;
             ev.rrule = rrule;
             ev.alert_minutes = self.event_draft.alert_minutes;
+            ev.tzid = draft_tz;
             let uid = ev.uid.clone();
-            remote_sync_pair = Some((None, ev.clone()));
+            self.undo_stack.push(HistoryEntry::create(ev.clone()));
+            remote_sync_pairs.push((None, ev.clone()));
             self.workspace.events.push(ev);
             self.selected_event_uid = Some(uid);
+            self.selected_occurrence_date = Some(date);
         }
         self.focus_date = date;
         self.mini_month_year = date.year;
@@ -1204,7 +1739,7 @@ impl CalendarView {
         }
         self.close_modal();
         self.persist_if_writable();
-        if let Some((prev, upd)) = remote_sync_pair {
+        for (prev, upd) in remote_sync_pairs {
             self.spawn_remote_event_sync(prev, upd, cx);
         }
         let saved = self.tr("Saved.").to_string();
@@ -1215,26 +1750,34 @@ impl CalendarView {
 
     fn commit_add_account(&mut self, cx: &mut Context<Self>) {
         let url_raw = self.account_draft.server_url.trim().to_string();
-        if let Err(err) = ParsedUrl::parse(&url_raw) {
-            self.show_toast(err);
+        if ParsedUrl::parse(&url_raw).is_err() {
+            let msg = self.tr("Enter a valid server address (https://…).").to_string();
+            self.show_toast(msg);
             cx.notify();
             return;
         }
-        let Ok(uuid) = random_uuid_v4() else {
-            return;
+        let reconnecting_id = self.account_draft.reconnecting_account_id.clone();
+        let is_reconnect = reconnecting_id.is_some();
+        let acc_id = if let Some(existing_id) = reconnecting_id {
+            existing_id
+        } else {
+            let Ok(uuid) = random_uuid_v4() else {
+                return;
+            };
+            format!("acc-{}", &uuid[..8])
         };
-        let acc_id = format!("acc-{}", &uuid[..8]);
         let display_name = if self.account_draft.display_name.trim().is_empty() {
             self.tr(self.account_draft.provider.label_key()).to_string()
         } else {
-            self.account_draft.display_name.trim().to_string()
+            sanitize_display_text(self.account_draft.display_name.trim(), false)
         };
+        let username = sanitize_display_text(self.account_draft.username.trim(), false);
         let acc = CalendarAccount {
             id: acc_id.clone(),
             provider: self.account_draft.provider,
-            display_name,
-            username: self.account_draft.username.trim().to_string(),
-            server_url: url_raw,
+            display_name: display_name.clone(),
+            username: username.clone(),
+            server_url: url_raw.clone(),
             oauth_client_id: String::new(),
             sync_tasks: self.account_draft.sync_tasks,
             last_sync_unix: 0,
@@ -1257,17 +1800,31 @@ impl CalendarView {
                 let _ = save_icloud_credentials(&ic_path, &ic_creds);
             }
             if let Err(err) = self.store.save_credential(cred) {
-                self.show_toast(err);
+                let clean = self.friendly_sync_error(&err);
+                self.show_toast(clean);
                 cx.notify();
                 return;
             }
-            self.workspace.accounts.push(acc);
-            self.persist_if_writable();
+        }
+        if let Some(existing) = self.workspace.accounts.iter_mut().find(|a| a.id == acc_id) {
+            existing.provider = acc.provider;
+            existing.display_name = display_name;
+            existing.username = username;
+            existing.server_url = url_raw;
+            existing.sync_tasks = acc.sync_tasks;
+            existing.last_sync_error = None;
         } else {
             self.workspace.accounts.push(acc);
         }
+        if !self.demo_mode {
+            self.persist_if_writable();
+        }
         self.close_modal();
-        let msg = self.tr("Account connected.").to_string();
+        let msg = if is_reconnect {
+            self.tr("Account reconnected.").to_string()
+        } else {
+            self.tr("Account connected.").to_string()
+        };
         self.show_toast(msg);
         self.trigger_sync_all(cx);
         cx.notify();
@@ -1305,13 +1862,17 @@ impl CalendarView {
             return;
         }
         self.syncing = true;
+        self.modified_uids_since_sync.clear();
         let root = self.store.root().to_path_buf();
         let mut ws_clone = self.workspace.clone();
+        let any_sync_tasks = ws_clone.accounts.iter().any(|a| a.sync_tasks);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let st = CalendarStore::new(root);
+                    let (_flush_rep, flushed_outcomes) =
+                        flush_offline_queue(&mut ws_clone, &st, !quiet).unwrap_or_default();
                     let mut total_ev = 0usize;
                     let mut total_tasks = 0usize;
                     let mut last_err: Option<String> = None;
@@ -1324,37 +1885,81 @@ impl CalendarView {
                                 succeeded_ids.push(aid.clone());
                             }
                             Err(e) => {
+                                let clean = sanitize_display_text(&e, false);
                                 if let Some(acc) =
                                     ws_clone.accounts.iter_mut().find(|a| a.id == *aid)
                                 {
-                                    acc.last_sync_error = Some(e.clone());
+                                    acc.last_sync_error = Some(clean.clone());
                                 }
-                                last_err = Some(e);
+                                last_err = Some(clean);
                             }
                         }
                     }
-                    (ws_clone, succeeded_ids, total_ev, total_tasks, last_err)
+                    let remaining_offline = OfflineQueue::load_from_dir(st.root()).pending_count();
+                    (
+                        ws_clone,
+                        flushed_outcomes,
+                        succeeded_ids,
+                        total_ev,
+                        total_tasks,
+                        last_err,
+                        remaining_offline,
+                    )
                 })
                 .await;
 
             let _ = this.update(cx, |v, cx| {
                 v.syncing = false;
-                let (synced_ws, succeeded_ids, total_ev, total_tasks, last_err) = result;
-                merge_synced_workspace(&mut v.workspace, synced_ws, &succeeded_ids);
-                if let Err(save_err) = v.store.save_workspace(&v.workspace) {
-                    v.show_toast(save_err);
-                } else if !quiet {
-                    if let Some(err) = last_err {
-                        v.show_toast(err);
-                    } else {
-                        let msg = v.tr_fmt(
-                            "Synced {events} events, {tasks} tasks.",
-                            &[
-                                ("{events}", &total_ev.to_string()),
-                                ("{tasks}", &total_tasks.to_string()),
-                            ],
-                        );
-                        v.show_toast(msg);
+                let (
+                    synced_ws,
+                    flushed_outcomes,
+                    succeeded_ids,
+                    total_ev,
+                    total_tasks,
+                    last_err,
+                    remaining_offline,
+                ) = result;
+                v.pending_offline_ops = remaining_offline;
+                // Apply flushed offline-queue metadata even if pull sync failed
+                for (uid, outcome) in &flushed_outcomes {
+                    apply_remote_outcome(&mut v.workspace, uid, outcome);
+                    v.undo_stack.update_remote_metadata(
+                        uid,
+                        &outcome.remote_href,
+                        &outcome.etag,
+                    );
+                }
+                let protected = std::mem::take(&mut v.modified_uids_since_sync);
+                merge_synced_workspace_preserving(
+                    &mut v.workspace,
+                    synced_ws,
+                    &succeeded_ids,
+                    &protected,
+                );
+                let save_res = if any_sync_tasks {
+                    v.store.save_workspace(&v.workspace)
+                } else {
+                    v.store.save_calendar_domain(&v.workspace)
+                };
+                if let Err(save_err) = save_res {
+                    let clean = v.friendly_sync_error(&save_err);
+                    v.show_toast(clean);
+                } else {
+                    v.last_disk_stamp = v.store.workspace_stamp();
+                    if !quiet {
+                        if let Some(err) = last_err {
+                            let clean = v.friendly_sync_error(&err);
+                            v.show_toast(clean);
+                        } else {
+                            let msg = v.tr_fmt(
+                                "Synced {events} events, {tasks} tasks.",
+                                &[
+                                    ("{events}", &total_ev.to_string()),
+                                    ("{tasks}", &total_tasks.to_string()),
+                                ],
+                            );
+                            v.show_toast(msg);
+                        }
                     }
                 }
                 if v.selected_event_uid
@@ -1370,13 +1975,628 @@ impl CalendarView {
         .detach();
     }
 
+    fn perform_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.undo_stack.pop_undo() else {
+            return;
+        };
+        match entry {
+            HistoryEntry::CreateEvent { event } => {
+                let mut event = *event;
+                if let Some(live) = self.workspace.event_by_uid(&event.uid)
+                    && !live.remote_href.is_empty()
+                {
+                    event.remote_href = live.remote_href.clone();
+                    event.etag = live.etag.clone();
+                }
+                self.workspace.events.retain(|e| e.uid != event.uid);
+                if self.selected_event_uid.as_deref() == Some(event.uid.as_str()) {
+                    self.selected_event_uid = self.workspace.first_visible_event_uid();
+                }
+                self.persist_if_writable();
+                self.spawn_remote_event_delete(event, cx);
+            }
+            HistoryEntry::UpdateEvent { before, after } => {
+                let (mut before, mut after) = (*before, *after);
+                if let Some(slot) = self.workspace.event_by_uid_mut(&before.uid) {
+                    if before.remote_href.is_empty() && !slot.remote_href.is_empty() {
+                        before.remote_href = slot.remote_href.clone();
+                        before.etag = slot.etag.clone();
+                        after.remote_href = slot.remote_href.clone();
+                        after.etag = slot.etag.clone();
+                    }
+                    *slot = before.clone();
+                } else {
+                    self.workspace.events.push(before.clone());
+                }
+                self.selected_event_uid = Some(before.uid.clone());
+                self.persist_if_writable();
+                self.spawn_remote_event_sync(Some(after), before, cx);
+            }
+            HistoryEntry::DeleteEvent { event } => {
+                let event = *event;
+                if self.workspace.event_by_uid(&event.uid).is_none() {
+                    self.workspace.events.push(event.clone());
+                }
+                self.selected_event_uid = Some(event.uid.clone());
+                self.persist_if_writable();
+                self.spawn_remote_event_sync(None, event, cx);
+            }
+            HistoryEntry::DetachOccurrence {
+                parent_before,
+                parent_after,
+                override_event,
+            } => {
+                let (mut parent_before, mut parent_after, mut override_event) =
+                    (*parent_before, *parent_after, *override_event);
+                if let Some(live_ov) = self.workspace.event_by_uid(&override_event.uid)
+                    && !live_ov.remote_href.is_empty()
+                {
+                    override_event.remote_href = live_ov.remote_href.clone();
+                    override_event.etag = live_ov.etag.clone();
+                }
+                self.workspace
+                    .events
+                    .retain(|e| e.uid != override_event.uid);
+                if let Some(slot) = self.workspace.event_by_uid_mut(&parent_before.uid) {
+                    if parent_before.remote_href.is_empty() && !slot.remote_href.is_empty() {
+                        parent_before.remote_href = slot.remote_href.clone();
+                        parent_before.etag = slot.etag.clone();
+                        parent_after.remote_href = slot.remote_href.clone();
+                        parent_after.etag = slot.etag.clone();
+                    }
+                    *slot = parent_before.clone();
+                }
+                self.selected_event_uid = Some(parent_before.uid.clone());
+                self.persist_if_writable();
+                self.spawn_remote_event_delete(override_event, cx);
+                self.spawn_remote_event_sync(Some(parent_after), parent_before, cx);
+            }
+        }
+        let msg = self.tr("Undone.").to_string();
+        self.show_toast(msg);
+        self.rebuild_menus();
+        cx.notify();
+    }
+
+    fn perform_redo(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.undo_stack.pop_redo() else {
+            return;
+        };
+        match entry {
+            HistoryEntry::CreateEvent { event } => {
+                let event = *event;
+                if self.workspace.event_by_uid(&event.uid).is_none() {
+                    self.workspace.events.push(event.clone());
+                }
+                self.selected_event_uid = Some(event.uid.clone());
+                self.persist_if_writable();
+                self.spawn_remote_event_sync(None, event, cx);
+            }
+            HistoryEntry::UpdateEvent { before, after } => {
+                let (mut before, mut after) = (*before, *after);
+                if let Some(slot) = self.workspace.event_by_uid_mut(&after.uid) {
+                    if after.remote_href.is_empty() && !slot.remote_href.is_empty() {
+                        after.remote_href = slot.remote_href.clone();
+                        after.etag = slot.etag.clone();
+                        before.remote_href = slot.remote_href.clone();
+                        before.etag = slot.etag.clone();
+                    }
+                    *slot = after.clone();
+                } else {
+                    self.workspace.events.push(after.clone());
+                }
+                self.selected_event_uid = Some(after.uid.clone());
+                self.persist_if_writable();
+                self.spawn_remote_event_sync(Some(before), after, cx);
+            }
+            HistoryEntry::DeleteEvent { event } => {
+                let mut event = *event;
+                if let Some(live) = self.workspace.event_by_uid(&event.uid)
+                    && !live.remote_href.is_empty()
+                {
+                    event.remote_href = live.remote_href.clone();
+                    event.etag = live.etag.clone();
+                }
+                self.workspace.events.retain(|e| e.uid != event.uid);
+                if self.selected_event_uid.as_deref() == Some(event.uid.as_str()) {
+                    self.selected_event_uid = self.workspace.first_visible_event_uid();
+                }
+                self.persist_if_writable();
+                self.spawn_remote_event_delete(event, cx);
+            }
+            HistoryEntry::DetachOccurrence {
+                parent_before,
+                parent_after,
+                override_event,
+            } => {
+                let (mut parent_before, mut parent_after, override_event) =
+                    (*parent_before, *parent_after, *override_event);
+                if let Some(slot) = self.workspace.event_by_uid_mut(&parent_after.uid) {
+                    if parent_after.remote_href.is_empty() && !slot.remote_href.is_empty() {
+                        parent_after.remote_href = slot.remote_href.clone();
+                        parent_after.etag = slot.etag.clone();
+                        parent_before.remote_href = slot.remote_href.clone();
+                        parent_before.etag = slot.etag.clone();
+                    }
+                    *slot = parent_after.clone();
+                }
+                if self.workspace.event_by_uid(&override_event.uid).is_none() {
+                    self.workspace.events.push(override_event.clone());
+                }
+                self.selected_event_uid = Some(override_event.uid.clone());
+                self.persist_if_writable();
+                self.spawn_remote_event_sync(Some(parent_before), parent_after, cx);
+                self.spawn_remote_event_sync(None, override_event, cx);
+            }
+        }
+        let msg = self.tr("Redone.").to_string();
+        self.show_toast(msg);
+        self.rebuild_menus();
+        cx.notify();
+    }
+
+    fn open_manage_accounts_modal(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.cal_context_menu = None;
+        self.menu_state.close();
+        self.event_picker = EventPicker::None;
+        self.active_field = ActiveField::None;
+        self.modal = ActiveModal::ManageAccounts;
+        cx.notify();
+    }
+
+    fn confirm_remove_account(&mut self, cx: &mut Context<Self>) {
+        let ActiveModal::ConfirmRemoveAccount { account_id, .. } = self.modal.clone() else {
+            return;
+        };
+        let Some(acc) = self.workspace.account_by_id(&account_id).cloned() else {
+            self.modal = ActiveModal::ManageAccounts;
+            cx.notify();
+            return;
+        };
+        if acc.provider == AccountProvider::Local {
+            self.modal = ActiveModal::ManageAccounts;
+            cx.notify();
+            return;
+        }
+        let has_remaining_same_provider = self
+            .workspace
+            .accounts
+            .iter()
+            .any(|a| a.id != account_id && a.provider == acc.provider);
+        // Fail-closed: purge stored credentials BEFORE removing account from workspace
+        // so locked Passwords vaults never leave orphaned live OAuth tokens / iCloud passwords.
+        if !self.demo_mode
+            && let Err(err) = self.store.purge_account_credentials(
+                &account_id,
+                acc.provider,
+                has_remaining_same_provider,
+            )
+        {
+            let clean = self.friendly_sync_error(&err);
+            self.show_toast(clean);
+            self.modal = ActiveModal::ManageAccounts;
+            cx.notify();
+            return;
+        }
+        if let Err(err) = self.workspace.remove_account(&account_id) {
+            self.show_toast(err);
+            self.modal = ActiveModal::ManageAccounts;
+            cx.notify();
+            return;
+        }
+        self.undo_stack.clear();
+        if !self.demo_mode {
+            let mut q = OfflineQueue::load_from_dir(self.store.root());
+            q.remove_account(&account_id);
+            let _ = q.save_to_dir(self.store.root());
+            self.pending_offline_ops = q.pending_count();
+            let _ = self.store.save_workspace(&self.workspace);
+            self.last_disk_stamp = self.store.workspace_stamp();
+        }
+        if self
+            .selected_event_uid
+            .as_deref()
+            .is_none_or(|u| self.workspace.event_by_uid(u).is_none())
+        {
+            self.selected_event_uid = self.workspace.first_visible_event_uid();
+        }
+        self.modal = ActiveModal::ManageAccounts;
+        let msg = self.tr("Account removed.").to_string();
+        self.show_toast(msg);
+        self.rebuild_menus();
+        cx.notify();
+    }
+
+    fn reconnect_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        let Some(acc) = self.workspace.account_by_id(account_id).cloned() else {
+            return;
+        };
+        self.account_draft = AccountDraft {
+            reconnecting_account_id: Some(acc.id),
+            provider: acc.provider,
+            display_name: acc.display_name,
+            server_url: acc.server_url,
+            username: acc.username,
+            secret: SecretString::default(),
+            sync_tasks: acc.sync_tasks,
+        };
+        if acc.provider == AccountProvider::GoogleCalendar {
+            self.modal = ActiveModal::AddAccount;
+            self.start_google_oauth_sign_in(cx);
+        } else {
+            self.modal = ActiveModal::AddAccount;
+            self.active_field = ActiveField::AccSecret;
+            cx.notify();
+        }
+    }
+
+    fn open_local_calendar_modal(&mut self, editing_id: Option<String>, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.cal_context_menu = None;
+        self.menu_state.close();
+        if let Some(ref cid) = editing_id
+            && let Some(cal) = self.workspace.calendar_by_id(cid)
+        {
+            self.cal_draft_name = cal.name.clone();
+            self.cal_draft_color = cal.color_rgb;
+        } else {
+            self.cal_draft_name.clear();
+            let idx = self.workspace.calendars.len() % PALETTE_COLORS.len();
+            self.cal_draft_color = PALETTE_COLORS[idx];
+        }
+        self.modal = ActiveModal::EditLocalCalendar { editing_id };
+        self.active_field = ActiveField::CalName;
+        cx.notify();
+    }
+
+    fn commit_local_calendar_draft(&mut self, cx: &mut Context<Self>) {
+        let ActiveModal::EditLocalCalendar { editing_id } = self.modal.clone() else {
+            return;
+        };
+        if self.cal_draft_name.trim().is_empty() {
+            let msg = self.tr("Calendar name is required.").to_string();
+            self.show_toast(msg);
+            cx.notify();
+            return;
+        }
+        let res = if let Some(cid) = editing_id {
+            self.workspace
+                .rename_local_calendar(&cid, &self.cal_draft_name)
+                .and_then(|()| {
+                    self.workspace
+                        .recolor_local_calendar(&cid, self.cal_draft_color)
+                })
+        } else {
+            self.workspace
+                .create_local_calendar(&self.cal_draft_name, self.cal_draft_color)
+                .map(|_| ())
+        };
+        match res {
+            Ok(()) => {
+                self.close_modal();
+                self.persist_if_writable();
+                let msg = self.tr("Calendar saved.").to_string();
+                self.show_toast(msg);
+                self.rebuild_menus();
+            }
+            Err(_) => {
+                let msg = self.tr("Calendar name is required.").to_string();
+                self.show_toast(msg);
+            }
+        }
+        cx.notify();
+    }
+
+    fn confirm_delete_local_calendar(&mut self, cx: &mut Context<Self>) {
+        let ActiveModal::ConfirmDeleteCalendar { calendar_id, .. } = self.modal.clone() else {
+            return;
+        };
+        match self.workspace.delete_local_calendar(&calendar_id) {
+            Ok(()) => {
+                self.undo_stack.clear();
+                if self
+                    .selected_event_uid
+                    .as_deref()
+                    .is_none_or(|u| self.workspace.event_by_uid(u).is_none())
+                {
+                    self.selected_event_uid = self.workspace.first_visible_event_uid();
+                }
+                self.close_modal();
+                self.persist_if_writable();
+                let msg = self.tr("Calendar deleted.").to_string();
+                self.show_toast(msg);
+                self.rebuild_menus();
+            }
+            Err(_) => {
+                self.close_modal();
+                let msg = self
+                    .tr("You must keep at least one local calendar.")
+                    .to_string();
+                self.show_toast(msg);
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_ics_import_preview(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let text = match read_regular_text_bounded(path, 8 * 1024 * 1024) {
+            Ok(t) => t,
+            Err(err) => {
+                self.show_toast(err);
+                cx.notify();
+                return;
+            }
+        };
+        let target_cal = self
+            .workspace
+            .calendars
+            .iter()
+            .find(|c| !c.read_only && c.visible)
+            .or_else(|| self.workspace.calendars.iter().find(|c| !c.read_only))
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| "cal-personal".to_string());
+        let target_list = self
+            .workspace
+            .task_lists
+            .first()
+            .map(|l| l.id.clone())
+            .unwrap_or_else(|| "list-inbox".to_string());
+        let parsed = parse_ics(&text, &target_cal, &target_list);
+        if parsed.events.is_empty() && parsed.tasks.is_empty() {
+            let msg = self.tr("No events found in file.").to_string();
+            self.show_toast(msg);
+            cx.notify();
+            return;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| sanitize_display_text(s, false))
+            .unwrap_or_else(|| "invite.ics".to_string());
+        self.context_menu = None;
+        self.cal_context_menu = None;
+        self.menu_state.close();
+        self.modal = ActiveModal::ImportIcs {
+            file_name,
+            events: parsed.events,
+            tasks: parsed.tasks,
+            target_calendar_id: target_cal,
+        };
+        self.active_field = ActiveField::None;
+        cx.notify();
+    }
+
+    fn confirm_import_ics(&mut self, cx: &mut Context<Self>) {
+        let ActiveModal::ImportIcs {
+            events,
+            tasks,
+            target_calendar_id,
+            ..
+        } = self.modal.clone()
+        else {
+            return;
+        };
+        if self.workspace.is_calendar_read_only(&target_calendar_id) {
+            let msg = self.tr("This calendar is read-only.").to_string();
+            self.show_toast(msg);
+            cx.notify();
+            return;
+        }
+        let mut imported = 0usize;
+        let mut first_date = None;
+        let mut first_uid = None;
+        let mut remote_adds = Vec::new();
+        for mut ev in events {
+            ev.calendar_id = target_calendar_id.clone();
+            // Never trust remote hrefs, etags, or internal links from external .ics files.
+            ev.remote_href.clear();
+            ev.etag.clear();
+            ev.linked_task_id = None;
+            // Avoid silently overwriting an unrelated existing event on UID collision.
+            if self
+                .workspace
+                .events
+                .iter()
+                .any(|e| e.calendar_id == ev.calendar_id && e.uid == ev.uid)
+                && let Ok(uuid) = random_uuid_v4()
+            {
+                ev.uid = format!("imp-{}", &uuid[..12]);
+            }
+            if first_date.is_none() {
+                first_date = Some(ev.start_date);
+                first_uid = Some(ev.uid.clone());
+            }
+            self.modified_uids_since_sync.insert(ev.uid.clone());
+            self.workspace.events.push(ev.clone());
+            remote_adds.push(ev);
+            imported += 1;
+        }
+        let mut tasks_imported = 0usize;
+        for mut t in tasks {
+            t.remote_href.clear();
+            t.etag.clear();
+            t.linked_event_id = None;
+            if self.workspace.task_by_uid(&t.uid).is_some()
+                && let Ok(uuid) = random_uuid_v4()
+            {
+                t.uid = format!("impt-{}", &uuid[..12]);
+            }
+            self.workspace.tasks.push(t);
+            tasks_imported += 1;
+        }
+        if let Some(d) = first_date {
+            self.focus_date = d;
+            self.mini_month_year = d.year;
+            self.mini_month = d.month;
+        }
+        if let Some(u) = first_uid {
+            self.selected_event_uid = Some(u);
+        }
+        self.close_modal();
+        self.persist_if_writable();
+        if tasks_imported > 0 {
+            self.persist_tasks_if_writable();
+        }
+        // Sync imported events sequentially in a single background task (prevents N-way fan-out DoS).
+        if !self.demo_mode && !remote_adds.is_empty() && self.calendar_is_remote(&target_calendar_id)
+        {
+            let root = self.store.root().to_path_buf();
+            let ws_clone = self.workspace.clone();
+            let acc_id = self
+                .workspace
+                .calendar_by_id(&target_calendar_id)
+                .map(|c| c.account_id.clone())
+                .unwrap_or_default();
+            cx.spawn(async move |this, cx| {
+                let outcomes = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let st = CalendarStore::new(root);
+                        let mut ok_list = Vec::new();
+                        let mut failed_any = false;
+                        for ev in remote_adds {
+                            match sync_event_upsert(&ws_clone, &st, &ev) {
+                                Ok(Some(o)) => ok_list.push((ev.uid, o)),
+                                Ok(None) => {}
+                                Err(err) => {
+                                    failed_any = true;
+                                    let _ = enqueue_offline_op(
+                                        st.root(),
+                                        acc_id.clone(),
+                                        OfflineOpKind::UpsertEvent { event: Box::new(ev) },
+                                        Some(err),
+                                    );
+                                }
+                            }
+                        }
+                        let pending = OfflineQueue::load_from_dir(st.root()).pending_count();
+                        (ok_list, failed_any, pending)
+                    })
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    let (ok_list, failed_any, pending) = outcomes;
+                    v.pending_offline_ops = pending;
+                    for (uid, o) in ok_list {
+                        apply_remote_outcome(&mut v.workspace, &uid, &o);
+                    }
+                    v.persist_if_writable();
+                    if failed_any {
+                        let msg = v.tr("Saved locally — will sync when online.").to_string();
+                        v.show_toast(msg);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let msg = match (imported, tasks_imported) {
+            (1, 0) => self.tr("Imported 1 event.").to_string(),
+            (n, 0) => self.tr_fmt("Imported {count} events.", &[("{count}", &n.to_string())]),
+            (0, 1) => self.tr("Imported 1 task.").to_string(),
+            (0, m) => self.tr_fmt("Imported {count} tasks.", &[("{count}", &m.to_string())]),
+            (n, m) => self.tr_fmt(
+                "Imported {events} events and {tasks} tasks.",
+                &[("{events}", &n.to_string()), ("{tasks}", &m.to_string())],
+            ),
+        };
+        self.show_toast(msg);
+        self.rebuild_menus();
+        self.drain_pending_ics_if_idle(cx);
+        cx.notify();
+    }
+
+    fn set_selected_rsvp(&mut self, status: AttendeeStatus, cx: &mut Context<Self>) {
+        let Some(ev) = self.selected_event().cloned() else {
+            return;
+        };
+        let self_email = self
+            .workspace
+            .calendar_by_id(&ev.calendar_id)
+            .and_then(|c| self.workspace.account_by_id(&c.account_id))
+            .map(|a| a.username.clone())
+            .filter(|s| !s.is_empty());
+        match self
+            .workspace
+            .set_self_rsvp(&ev.uid, self_email.as_deref(), status)
+        {
+            Ok(updated) => {
+                self.undo_stack
+                    .push(HistoryEntry::update(ev.clone(), updated.clone()));
+                self.persist_if_writable();
+                self.spawn_remote_event_sync(Some(ev), updated, cx);
+                let label = self.tr(status.label_key()).to_string();
+                let msg = self.tr_fmt("RSVP: {status}", &[("{status}", &label)]);
+                self.show_toast(msg);
+                cx.notify();
+            }
+            Err(EventEditError::ReadOnlyCalendar) => {
+                let msg = self.tr("This calendar is read-only.").to_string();
+                self.show_toast(msg);
+                cx.notify();
+            }
+            Err(EventEditError::NotFound | EventEditError::InvalidRange) => {
+                let msg = self
+                    .tr("No matching attendee email found for this calendar.")
+                    .to_string();
+                self.show_toast(msg);
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_meeting_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Some(valid) = renku_calendar_core::model::extract_meeting_url(Some(url), "", "") else {
+            return;
+        };
+        #[cfg(target_os = "haiku")]
+        {
+            let open_bin = Path::new("/boot/system/bin/open");
+            if renku_calendar_core::keychain::verify_trusted_executable(open_bin) {
+                let _ = std::process::Command::new(open_bin)
+                    .arg(&valid)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(valid));
+        }
+        let msg = self.tr("Opening meeting link…").to_string();
+        self.show_toast(msg);
+        cx.notify();
+    }
+
+    fn toggle_task_completion(&mut self, task_uid: &str, cx: &mut Context<Self>) {
+        if let Some(t) = self.workspace.task_by_uid_mut(task_uid) {
+            t.completed = !t.completed;
+            t.completed_at_unix = t.completed.then_some(now_unix_secs());
+            t.modified_unix = now_unix_secs();
+            let done = t.completed;
+            self.persist_tasks_if_writable();
+            let msg = if done {
+                self.tr("Task completed.").to_string()
+            } else {
+                self.tr("Task reopened.").to_string()
+            };
+            self.show_toast(msg);
+            cx.notify();
+        }
+    }
+
     fn dispatch_cmd(&mut self, cmd: CalCmd, cx: &mut Context<Self>) {
         self.menu_state.close();
         self.context_menu = None;
+        self.cal_context_menu = None;
         match cmd {
             CalCmd::NewEvent => self.open_new_event_modal(cx),
             CalCmd::EditSelected => self.open_edit_event_modal(cx),
             CalCmd::DeleteSelected => self.request_delete_selected(cx),
+            CalCmd::Undo => self.perform_undo(cx),
+            CalCmd::Redo => self.perform_redo(cx),
             CalCmd::CopyTitle => {
                 if let Some(ev) = self.selected_event() {
                     cx.write_to_clipboard(ClipboardItem::new_string(ev.title.clone()));
@@ -1413,6 +2633,11 @@ impl CalendarView {
                 self.view_mode = CalendarViewMode::Year;
                 cx.notify();
             }
+            CalCmd::ToggleShowTasks => {
+                self.show_tasks_on_grid = !self.show_tasks_on_grid;
+                self.rebuild_menus();
+                cx.notify();
+            }
             CalCmd::GoToday => {
                 self.focus_date = self.today;
                 self.mini_month_year = self.today.year;
@@ -1427,6 +2652,8 @@ impl CalendarView {
                 self.step_period(1);
                 cx.notify();
             }
+            CalCmd::NewLocalCalendar => self.open_local_calendar_modal(None, cx),
+            CalCmd::OpenManageAccounts => self.open_manage_accounts_modal(cx),
             CalCmd::FocusSearch => {
                 self.active_field = ActiveField::Search;
                 if !self.search_query.trim().is_empty() {
@@ -1470,9 +2697,11 @@ impl CalendarView {
         cx: &mut Context<Self>,
     ) {
         self.selected_event_uid = Some(uid.clone());
+        self.selected_occurrence_date = Some(occurrence_date);
         self.active_field = ActiveField::None;
         self.search_dropdown_open = false;
         self.context_menu = None;
+        self.cal_context_menu = None;
         self.rebuild_menus();
 
         if click_count >= 2 && kind != DragKind::ResizeEnd {
@@ -1777,14 +3006,30 @@ impl CalendarView {
         cx: &mut Context<Self>,
     ) {
         let prev_ev = self.workspace.event_by_uid(uid).cloned();
+        let (adj_target_date, adj_start_time) = if let Some(ref ev) = prev_ev
+            && !ev.all_day
+            && let Some(ref tz) = ev.tzid
+            && let Some(local_st) = new_start_time
+        {
+            let sys = system_tzid();
+            let converted = convert_tz(CivilDateTime::new(target_date, local_st), &sys, tz);
+            (converted.date, Some(converted.time))
+        } else {
+            (target_date, new_start_time)
+        };
         match self
             .workspace
-            .reschedule_event(uid, from_date, target_date, new_start_time)
+            .reschedule_event(uid, from_date, adj_target_date, adj_start_time)
         {
             Ok(true) => {
                 self.selected_event_uid = Some(uid.to_string());
+                self.selected_occurrence_date = Some(target_date);
                 self.persist_if_writable();
                 if let Some(upd) = self.workspace.event_by_uid(uid).cloned() {
+                    if let Some(before) = prev_ev.clone() {
+                        self.undo_stack
+                            .push(HistoryEntry::update(before, upd.clone()));
+                    }
                     self.spawn_remote_event_sync(prev_ev, upd, cx);
                 }
                 let msg = self.tr("Event moved.").to_string();
@@ -1803,11 +3048,25 @@ impl CalendarView {
 
     fn apply_drag_resize(&mut self, uid: &str, new_end_time: CivilTime, cx: &mut Context<Self>) {
         let prev_ev = self.workspace.event_by_uid(uid).cloned();
-        match self.workspace.resize_event_end(uid, new_end_time) {
+        let adj_end = if let Some(ref ev) = prev_ev
+            && !ev.all_day
+            && let Some(ref tz) = ev.tzid
+        {
+            let sys = system_tzid();
+            let (_, _, local_end_d, _) = ev.display_local_bounds();
+            convert_tz(CivilDateTime::new(local_end_d, new_end_time), &sys, tz).time
+        } else {
+            new_end_time
+        };
+        match self.workspace.resize_event_end(uid, adj_end) {
             Ok(true) => {
                 self.selected_event_uid = Some(uid.to_string());
                 self.persist_if_writable();
                 if let Some(upd) = self.workspace.event_by_uid(uid).cloned() {
+                    if let Some(before) = prev_ev.clone() {
+                        self.undo_stack
+                            .push(HistoryEntry::update(before, upd.clone()));
+                    }
                     self.spawn_remote_event_sync(prev_ev, upd, cx);
                 }
                 let msg = self.tr("Event resized.").to_string();
@@ -1839,14 +3098,43 @@ impl CalendarView {
             E2eAction::Cmd(c) => match c.as_str() {
                 "new" => self.dispatch_cmd(CalCmd::NewEvent, cx),
                 "edit" => self.dispatch_cmd(CalCmd::EditSelected, cx),
+                "edit-this-only" => {
+                    if let ActiveModal::RecurringEditChoice {
+                        uid,
+                        occurrence_date,
+                        ..
+                    } = self.modal.clone()
+                        && let Some(ev) = self.workspace.event_by_uid(&uid).cloned()
+                    {
+                        self.open_edit_event_modal_direct(ev, Some(occurrence_date), cx);
+                    }
+                }
+                "edit-all-events" => {
+                    if let ActiveModal::RecurringEditChoice { uid, .. } = self.modal.clone()
+                        && let Some(ev) = self.workspace.event_by_uid(&uid).cloned()
+                    {
+                        self.open_edit_event_modal_direct(ev, None, cx);
+                    }
+                }
                 "delete" => self.dispatch_cmd(CalCmd::DeleteSelected, cx),
                 "confirm-delete" => self.confirm_delete_event(cx),
+                "confirm-delete-this-only" => self.confirm_delete_event_scoped(true, cx),
                 "cancel-delete" => {
                     if matches!(self.modal, ActiveModal::ConfirmDelete { .. }) {
                         self.close_modal();
                         cx.notify();
                     }
                 }
+                "undo" => self.dispatch_cmd(CalCmd::Undo, cx),
+                "redo" => self.dispatch_cmd(CalCmd::Redo, cx),
+                "manage-accounts" => self.dispatch_cmd(CalCmd::OpenManageAccounts, cx),
+                "new-local-calendar" => self.dispatch_cmd(CalCmd::NewLocalCalendar, cx),
+                "save-local-calendar" => self.commit_local_calendar_draft(cx),
+                "toggle-tasks" => self.dispatch_cmd(CalCmd::ToggleShowTasks, cx),
+                "confirm-import" => self.confirm_import_ics(cx),
+                "rsvp-accept" => self.set_selected_rsvp(AttendeeStatus::Accepted, cx),
+                "rsvp-maybe" => self.set_selected_rsvp(AttendeeStatus::Tentative, cx),
+                "rsvp-decline" => self.set_selected_rsvp(AttendeeStatus::Declined, cx),
                 "accounts" => self.dispatch_cmd(CalCmd::OpenAddAccount, cx),
                 "provider-google" => self.select_account_provider(AccountProvider::GoogleCalendar, cx),
                 "provider-icloud" => self.select_account_provider(AccountProvider::AppleIcloud, cx),
@@ -1900,6 +3188,8 @@ impl CalendarView {
                         }
                     } else if other == "open-date-picker" {
                         self.toggle_event_picker(EventPicker::Date, cx);
+                    } else if other == "open-end-date-picker" {
+                        self.toggle_event_picker(EventPicker::EndDate, cx);
                     } else if other == "open-start-picker" {
                         self.toggle_event_picker(EventPicker::StartTime, cx);
                     } else if other == "open-end-picker" {
@@ -1908,6 +3198,24 @@ impl CalendarView {
                         && let Some(d) = CivilDate::parse(rest.trim())
                     {
                         self.pick_event_date(d, cx);
+                    } else if let Some(rest) = other.strip_prefix("set-end-date ")
+                        && let Some(d) = CivilDate::parse(rest.trim())
+                    {
+                        self.event_draft.end_date_str = d.to_iso();
+                        cx.notify();
+                    } else if let Some(rest) = other.strip_prefix("set-tz ") {
+                        let t = rest.trim();
+                        self.event_draft.tzid = if t.is_empty() || t.eq_ignore_ascii_case("local") {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        };
+                        cx.notify();
+                    } else if let Some(rest) = other.strip_prefix("open-ics ") {
+                        let p = PathBuf::from(rest.trim());
+                        self.open_ics_import_preview(&p, cx);
+                    } else if let Some(rest) = other.strip_prefix("toggle-task ") {
+                        self.toggle_task_completion(rest.trim(), cx);
                     } else if let Some(rest) = other.strip_prefix("pick-start ")
                         && let Some(t) = CivilTime::parse(rest.trim())
                     {
@@ -1972,14 +3280,22 @@ impl CalendarView {
                 let modal = match &self.modal {
                     ActiveModal::None => "none",
                     ActiveModal::EditEvent { .. } => "edit_event",
+                    ActiveModal::RecurringEditChoice { .. } => "recurring_choice",
                     ActiveModal::ConfirmDelete { .. } => "confirm_delete",
                     ActiveModal::AddAccount => "add_account",
+                    ActiveModal::ManageAccounts => "manage_accounts",
+                    ActiveModal::ConfirmRemoveAccount { .. } => "confirm_remove_account",
+                    ActiveModal::EditLocalCalendar { .. } => "edit_local_calendar",
+                    ActiveModal::ConfirmDeleteCalendar { .. } => "confirm_delete_calendar",
+                    ActiveModal::ImportIcs { .. } => "import_ics",
                 };
                 let picker = match self.event_picker {
                     EventPicker::None => "none",
                     EventPicker::Date => "date",
+                    EventPicker::EndDate => "end_date",
                     EventPicker::StartTime => "start_time",
                     EventPicker::EndTime => "end_time",
+                    EventPicker::Timezone => "timezone",
                 };
                 let view = match self.view_mode {
                     CalendarViewMode::Day => "day",
@@ -1989,13 +3305,26 @@ impl CalendarView {
                 };
                 let sel_info = self
                     .selected_event()
-                    .map(|e| format!("{} {}..{}", e.start_date, e.start_time, e.end_time))
+                    .map(|e| {
+                        format!(
+                            "{} {}..{} end_date={} tz={} exdates={}",
+                            e.start_date,
+                            e.start_time,
+                            e.end_time,
+                            e.end_date,
+                            e.tzid.as_deref().unwrap_or("local"),
+                            e.exdates.len()
+                        )
+                    })
                     .unwrap_or_else(|| "none".to_string());
                 let search_hits = self.workspace.search_events(&self.search_query).len();
                 let content = format!(
-                    "events={} accounts={} view={} focus={} modal={} picker={} search_hits={} draft={} {}..{} selected={}\n",
+                    "events={} accounts={} calendars={} tasks_grid={} offline={} view={} focus={} modal={} picker={} search_hits={} draft={} {}..{} draft_end={} selected={}\n",
                     self.workspace.events.len(),
                     self.workspace.accounts.len(),
+                    self.workspace.calendars.len(),
+                    self.show_tasks_on_grid,
+                    self.pending_offline_ops,
                     view,
                     self.focus_date,
                     modal,
@@ -2004,6 +3333,7 @@ impl CalendarView {
                     self.event_draft.date_str,
                     self.event_draft.start_str,
                     self.event_draft.end_str,
+                    self.event_draft.end_date_str,
                     sel_info
                 );
                 write_e2e_marker(&path, &content);
@@ -2020,10 +3350,14 @@ impl CalendarView {
                     self.event_picker = EventPicker::None;
                 } else if self.menu_state.open_menu.is_some() {
                     self.menu_state.close();
-                } else if self.context_menu.is_some() {
+                } else if self.context_menu.is_some() || self.cal_context_menu.is_some() {
                     self.context_menu = None;
+                    self.cal_context_menu = None;
+                } else if matches!(self.modal, ActiveModal::ConfirmRemoveAccount { .. }) {
+                    self.modal = ActiveModal::ManageAccounts;
                 } else if self.modal != ActiveModal::None {
                     self.close_modal();
+                    self.drain_pending_ics_if_idle(cx);
                 } else if self.search_dropdown_open || !self.search_query.is_empty() {
                     self.search_query.clear();
                     self.search_dropdown_open = false;
@@ -2036,33 +3370,34 @@ impl CalendarView {
                 cx.notify();
             }
             "tab" if matches!(self.modal, ActiveModal::EditEvent { .. }) => {
-                const FIELDS: [ActiveField; 6] = [
-                    ActiveField::EvTitle,
-                    ActiveField::EvDate,
-                    ActiveField::EvStart,
-                    ActiveField::EvEnd,
-                    ActiveField::EvLocation,
-                    ActiveField::EvNotes,
-                ];
-                let cur = FIELDS.iter().position(|&f| f == self.active_field).unwrap_or(0);
-                let next = if shift {
-                    (cur + FIELDS.len() - 1) % FIELDS.len()
+                let fields: &[ActiveField] = if self.event_draft.all_day {
+                    &[
+                        ActiveField::EvTitle,
+                        ActiveField::EvDate,
+                        ActiveField::EvEndDate,
+                        ActiveField::EvLocation,
+                        ActiveField::EvNotes,
+                    ]
                 } else {
-                    (cur + 1) % FIELDS.len()
+                    &[
+                        ActiveField::EvTitle,
+                        ActiveField::EvDate,
+                        ActiveField::EvEndDate,
+                        ActiveField::EvStart,
+                        ActiveField::EvEnd,
+                        ActiveField::EvLocation,
+                        ActiveField::EvNotes,
+                    ]
                 };
-                self.active_field = FIELDS[next];
-                self.event_picker = match self.active_field {
-                    ActiveField::EvDate => {
-                        let d = CivilDate::parse(&self.event_draft.date_str)
-                            .unwrap_or(self.focus_date);
-                        self.picker_year = d.year;
-                        self.picker_month = d.month;
-                        EventPicker::Date
-                    }
-                    ActiveField::EvStart if !self.event_draft.all_day => EventPicker::StartTime,
-                    ActiveField::EvEnd if !self.event_draft.all_day => EventPicker::EndTime,
-                    _ => EventPicker::None,
+                let cur = fields.iter().position(|&f| f == self.active_field).unwrap_or(0);
+                let next = if shift {
+                    (cur + fields.len() - 1) % fields.len()
+                } else {
+                    (cur + 1) % fields.len()
                 };
+                self.active_field = fields[next];
+                // Keep inline pickers closed during keyboard Tab navigation so typing works seamlessly.
+                self.event_picker = EventPicker::None;
                 cx.notify();
             }
             "tab" if self.modal == ActiveModal::AddAccount => {
@@ -2090,9 +3425,28 @@ impl CalendarView {
                 self.active_field = fields[next];
                 cx.notify();
             }
-            "enter" | "return" => match self.modal {
+            "enter" | "return" => match self.modal.clone() {
                 ActiveModal::EditEvent { .. } => self.commit_event_draft(cx),
-                ActiveModal::ConfirmDelete { .. } => self.confirm_delete_event(cx),
+                ActiveModal::RecurringEditChoice {
+                    uid,
+                    occurrence_date,
+                    ..
+                } => {
+                    if let Some(ev) = self.workspace.event_by_uid(&uid).cloned() {
+                        self.open_edit_event_modal_direct(ev, Some(occurrence_date), cx);
+                    }
+                }
+                ActiveModal::ConfirmDelete { is_recurring, .. } => {
+                    self.confirm_delete_event_scoped(is_recurring, cx);
+                }
+                ActiveModal::ConfirmRemoveAccount { .. } => self.confirm_remove_account(cx),
+                ActiveModal::EditLocalCalendar { .. } => self.commit_local_calendar_draft(cx),
+                ActiveModal::ConfirmDeleteCalendar { .. } => self.confirm_delete_local_calendar(cx),
+                ActiveModal::ImportIcs { .. } => self.confirm_import_ics(cx),
+                ActiveModal::ManageAccounts => {
+                    self.close_modal();
+                    cx.notify();
+                }
                 ActiveModal::AddAccount => {
                     if self.account_draft.provider == AccountProvider::GoogleCalendar {
                         self.start_google_oauth_sign_in(cx);
@@ -2146,6 +3500,8 @@ impl CalendarView {
             let typing = self.active_field != ActiveField::None;
             match key {
                 "q" => self.dispatch_cmd(CalCmd::Quit, cx),
+                "z" if !in_modal && !typing && mods.shift => self.dispatch_cmd(CalCmd::Redo, cx),
+                "z" if !in_modal && !typing => self.dispatch_cmd(CalCmd::Undo, cx),
                 "n" if !in_modal && !typing => self.dispatch_cmd(CalCmd::NewEvent, cx),
                 "e" if !in_modal && !typing => self.dispatch_cmd(CalCmd::EditSelected, cx),
                 "c" if !in_modal && !typing => {
@@ -2199,6 +3555,7 @@ impl CalendarView {
             }
             ActiveField::EvTitle => self.event_draft.title.clear(),
             ActiveField::EvDate => self.event_draft.date_str.clear(),
+            ActiveField::EvEndDate => self.event_draft.end_date_str.clear(),
             ActiveField::EvStart => self.event_draft.start_str.clear(),
             ActiveField::EvEnd => self.event_draft.end_str.clear(),
             ActiveField::EvLocation => self.event_draft.location.clear(),
@@ -2207,6 +3564,7 @@ impl CalendarView {
             ActiveField::AccUrl => self.account_draft.server_url.clear(),
             ActiveField::AccUser => self.account_draft.username.clear(),
             ActiveField::AccSecret => self.account_draft.secret.clear(),
+            ActiveField::CalName => self.cal_draft_name.clear(),
         }
     }
 
@@ -2225,6 +3583,7 @@ impl CalendarView {
             }
             ActiveField::EvTitle => self.event_draft.title.push_str(&clean),
             ActiveField::EvDate => self.event_draft.date_str.push_str(&clean),
+            ActiveField::EvEndDate => self.event_draft.end_date_str.push_str(&clean),
             ActiveField::EvStart => self.event_draft.start_str.push_str(&clean),
             ActiveField::EvEnd => self.event_draft.end_str.push_str(&clean),
             ActiveField::EvLocation => self.event_draft.location.push_str(&clean),
@@ -2233,6 +3592,7 @@ impl CalendarView {
             ActiveField::AccUrl => self.account_draft.server_url.push_str(&clean),
             ActiveField::AccUser => self.account_draft.username.push_str(&clean),
             ActiveField::AccSecret => self.account_draft.secret.push_str(&clean),
+            ActiveField::CalName => self.cal_draft_name.push_str(&clean),
         }
     }
 
@@ -2248,6 +3608,9 @@ impl CalendarView {
             }
             ActiveField::EvDate => {
                 self.event_draft.date_str.pop();
+            }
+            ActiveField::EvEndDate => {
+                self.event_draft.end_date_str.pop();
             }
             ActiveField::EvStart => {
                 self.event_draft.start_str.pop();
@@ -2272,6 +3635,9 @@ impl CalendarView {
             }
             ActiveField::AccSecret => {
                 self.account_draft.secret.pop();
+            }
+            ActiveField::CalName => {
+                self.cal_draft_name.pop();
             }
         }
     }
@@ -2765,6 +4131,97 @@ impl Render for CalendarView {
                     .child(inspector),
             );
 
+        if let Some((cx_x, cx_y, ref cal_id_ref)) = self.cal_context_menu {
+            let cid = cal_id_ref.clone();
+            let cal_name = self
+                .workspace
+                .calendar_by_id(&cid)
+                .map(|c| c.name.clone())
+                .unwrap_or_default();
+            let local_cnt = self
+                .workspace
+                .calendars
+                .iter()
+                .filter(|c| self.workspace.is_local_calendar(&c.id))
+                .count();
+            let can_del = local_cnt > 1;
+            let items = vec![
+                MenuItem::action(self.tr("Rename / Change Color…")),
+                MenuItem::Separator,
+                MenuItem::action(self.tr("Delete Calendar…")).with_enabled(can_del),
+            ];
+            let vp = window.viewport_size();
+            let vp_w: f32 = vp.width.into();
+            let vp_h: f32 = vp.height.into();
+            let menu_w = s(248.0);
+            let menu_h = s(92.0);
+            let x = if vp_w.is_finite() && vp_w > menu_w + 16.0 {
+                cx_x.clamp(8.0, vp_w - menu_w - 8.0)
+            } else {
+                cx_x.max(8.0)
+            };
+            let y = if vp_h.is_finite() && vp_h > menu_h + 16.0 {
+                cx_y.clamp(8.0, vp_h - menu_h - 8.0)
+            } else {
+                cx_y.max(8.0)
+            };
+            let entity_ctx = cx.entity().clone();
+            root = root
+                .child(
+                    div()
+                        .id("cal-src-ctx-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.cal_context_menu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.cal_context_menu = None;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .left(px(x))
+                            .top(px(y))
+                            .occlude()
+                            .child(renku_popup_menu_items(
+                                &self.theme,
+                                &items,
+                                None,
+                                menu_w,
+                                move |idx, _ev, _w, cx| {
+                                    entity_ctx.update(cx, |v, cx| {
+                                        v.cal_context_menu = None;
+                                        match idx {
+                                            0 => v.open_local_calendar_modal(Some(cid.clone()), cx),
+                                            2 if can_del => {
+                                                v.modal = ActiveModal::ConfirmDeleteCalendar {
+                                                    calendar_id: cid.clone(),
+                                                    name: cal_name.clone(),
+                                                };
+                                                cx.notify();
+                                            }
+                                            _ => cx.notify(),
+                                        }
+                                    });
+                                },
+                            )),
+                    )
+                    .with_priority(25),
+                );
+        }
+
         // Context menu backdrop & viewport-clamped, occluded popup
         if let Some(ref popup) = self.context_menu {
             let uid = popup.event_uid.clone();
@@ -2897,20 +4354,35 @@ impl Render for CalendarView {
                     })
                     .detach();
                 }
-                root = root.child(
-                    div()
-                        .id("cal-toast")
-                        .absolute()
-                        .bottom(px(s(14.0)))
-                        .right(px(s(276.0)))
-                        .px(px(s(12.0)))
-                        .py(px(s(6.0)))
-                        .rounded(px(6.0))
-                        .bg(rgb(if dark { 0x262930 } else { 0x1F242D }))
-                        .text_size(px(small_sz))
-                        .text_color(rgb(0xFFFFFF))
-                        .child(msg.clone()),
-                );
+                let toast_pill = div()
+                    .id("cal-toast")
+                    .px(px(s(12.0)))
+                    .py(px(s(6.0)))
+                    .rounded(px(6.0))
+                    .bg(rgb(if dark { 0x262930 } else { 0x1F242D }))
+                    .text_size(px(small_sz))
+                    .text_color(rgb(0xFFFFFF))
+                    .child(msg.clone());
+                if self.modal != ActiveModal::None {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(px(s(14.0)))
+                            .flex()
+                            .justify_center()
+                            .child(toast_pill),
+                    );
+                } else {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .bottom(px(s(14.0)))
+                            .right(px(s(290.0)))
+                            .child(toast_pill),
+                    );
+                }
             }
         }
 
@@ -3136,20 +4608,55 @@ impl CalendarView {
             if matching_cals.is_empty() {
                 continue;
             }
+            let is_local_section = provider == AccountProvider::Local;
             let mut section = div()
                 .flex()
                 .flex_col()
                 .gap(px(s(5.0)))
                 .child(
                     div()
-                        .text_size(px(xs_sz))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(muted))
-                        .child(self.tr(provider.section_title_key()).to_string()),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(xs_sz))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(muted))
+                                .child(self.tr(provider.section_title_key()).to_string()),
+                        )
+                        .when(is_local_section, |el| {
+                            el.child(
+                                div()
+                                    .id("cal-new-local-btn")
+                                    .w(px(s(20.0)))
+                                    .h(px(s(18.0)))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(bg_card))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(accent))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.open_local_calendar_modal(None, cx);
+                                        }),
+                                    )
+                                    .child("+"),
+                            )
+                        }),
                 );
 
             for (idx, cal) in matching_cals.iter().enumerate() {
                 let cal_id = cal.id.clone();
+                let cal_id_r = cal.id.clone();
+                let cal_id_more = cal.id.clone();
                 let color = cal.color_rgb;
                 let visible = cal.visible;
                 section = section.child(
@@ -3182,6 +4689,20 @@ impl CalendarView {
                                 cx.notify();
                             }),
                         )
+                        .when(is_local_section, |el| {
+                            el.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev_mouse: &gpui::MouseDownEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    let mx: f32 = ev_mouse.position.x.into();
+                                    let my: f32 = ev_mouse.position.y.into();
+                                    this.context_menu = None;
+                                    this.menu_state.close();
+                                    this.cal_context_menu = Some((mx, my, cal_id_r.clone()));
+                                    cx.notify();
+                                }),
+                            )
+                        })
                         .child(
                             div()
                                 .w(px(s(14.0)))
@@ -3204,52 +4725,115 @@ impl CalendarView {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w(px(0.0))
                                 .overflow_hidden()
                                 .text_size(px(small_sz))
                                 .text_color(rgb(if visible { fg } else { muted }))
                                 .child(cal.name.clone()),
-                        ),
+                        )
+                        .when(is_local_section, |el| {
+                            el.child(
+                                div()
+                                    .id(("cal-src-more", idx))
+                                    .px(px(4.0))
+                                    .rounded(px(3.0))
+                                    .text_size(px(xs_sz))
+                                    .text_color(rgb(muted))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev_mouse: &gpui::MouseDownEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                            let mx: f32 = ev_mouse.position.x.into();
+                                            let my: f32 = ev_mouse.position.y.into();
+                                            this.context_menu = None;
+                                            this.menu_state.close();
+                                            this.cal_context_menu =
+                                                Some((mx, my, cal_id_more.clone()));
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("⋯"),
+                            )
+                        }),
                 );
             }
             cal_list = cal_list.child(section);
         }
+
+        // Toggle dated Tasks overlay on Day/Week/Month views
+        let tasks_on = self.show_tasks_on_grid;
+        cal_list = cal_list.child(
+            div()
+                .pt(px(s(4.0)))
+                .border_t_1()
+                .border_color(rgb(hairline))
+                .child(
+                    div()
+                        .id("cal-show-tasks-toggle")
+                        .py(px(2.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(s(7.0)))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.dispatch_cmd(CalCmd::ToggleShowTasks, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(s(14.0)))
+                                .h(px(s(14.0)))
+                                .rounded(px(3.5))
+                                .bg(rgb(if tasks_on { 0x1D9A9A } else { bg_card }))
+                                .border_1()
+                                .border_color(rgb(0x1D9A9A))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(tasks_on, |el| {
+                                    el.child(
+                                        img(cal_icon_image(CalIcon::Check, s(10.0) as u32, 0xFFFFFF))
+                                            .w(px(s(10.0)))
+                                            .h(px(s(10.0))),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(small_sz))
+                                .text_color(rgb(if tasks_on { fg } else { muted }))
+                                .child(self.tr("Show Tasks").to_string()),
+                        ),
+                ),
+        );
 
         let has_remote = self
             .workspace
             .accounts
             .iter()
             .any(|a| a.provider != AccountProvider::Local);
-        let sync_label = if self.syncing {
-            self.tr("Syncing…")
+        let pending_n = self.pending_offline_ops;
+        let sync_label: String = if self.syncing {
+            self.tr("Syncing…").to_string()
+        } else if pending_n > 0 {
+            self.tr_fmt("{count} pending", &[("{count}", &pending_n.to_string())])
         } else if has_remote {
-            self.tr("Synced")
+            self.tr("Synced").to_string()
         } else {
-            self.tr("Local Only")
+            self.tr("Local Only").to_string()
         };
 
         let footer = div()
-            .h(px(s(34.0)))
-            .px(px(s(12.0)))
+            .px(px(s(10.0)))
+            .py(px(s(7.0)))
             .border_t_1()
             .border_color(rgb(hairline))
             .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .id("cal-add-acc-btn")
-                    .text_size(px(small_sz))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(fg))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _w, cx| {
-                            this.dispatch_cmd(CalCmd::OpenAddAccount, cx);
-                        }),
-                    )
-                    .child(self.tr("+ Add Account…").to_string()),
-            )
+            .flex_col()
+            .gap(px(s(5.0)))
             .child(
                 div()
                     .id("cal-sync-pill")
@@ -3265,15 +4849,60 @@ impl CalendarView {
                         div()
                             .w(px(7.0))
                             .h(px(7.0))
+                            .flex_shrink_0()
                             .rounded(px(4.0))
-                            .bg(rgb(if has_remote { 0x2EA056 } else { muted })),
+                            .bg(rgb(if pending_n > 0 {
+                                0xE6A117
+                            } else if has_remote {
+                                0x2EA056
+                            } else {
+                                muted
+                            })),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(xs_sz))
                             .text_color(rgb(muted))
-                            .child(sync_label.to_string()),
+                            .child(sync_label),
                     ),
+            )
+            .child(
+                div()
+                    .id("cal-add-acc-btn")
+                    .h(px(s(24.0)))
+                    .px(px(s(8.0)))
+                    .rounded(px(5.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(xs_sz))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(fg))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _w, cx| {
+                            if has_remote {
+                                this.dispatch_cmd(CalCmd::OpenManageAccounts, cx);
+                            } else {
+                                this.dispatch_cmd(CalCmd::OpenAddAccount, cx);
+                            }
+                        }),
+                    )
+                    .child(if has_remote {
+                        self.tr("Accounts…").to_string()
+                    } else {
+                        self.tr("+ Add Account…").to_string()
+                    }),
             );
 
         div()
@@ -3310,8 +4939,8 @@ impl CalendarView {
         s: &impl Fn(f32) -> f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let start_m = ev
-            .start_time
+        let (_, disp_start, _, disp_end) = ev.display_local_bounds();
+        let start_m = disp_start
             .minutes_since_midnight()
             .clamp(start_hour * 60, end_hour * 60);
         let dur_m = ev.duration_minutes().clamp(15, GRID_VISIBLE_HOURS * 60);
@@ -3339,7 +4968,7 @@ impl CalendarView {
         let sub_line = if !ev.location.is_empty() && dur_m >= 90 {
             ev.location.clone()
         } else {
-            format!("{} – {}", ev.start_time, ev.end_time)
+            format!("{disp_start} – {disp_end}")
         };
 
         let mut card = div()
@@ -3661,12 +5290,13 @@ impl CalendarView {
             let d = mon.add_days(i);
             let mut cell = div()
                 .flex_1()
-                .h_full()
+                .min_w(px(0.0))
                 .px(px(2.0))
                 .border_l_1()
                 .border_color(rgb(hairline))
                 .flex()
-                .items_center()
+                .flex_col()
+                .gap(px(2.0))
                 .overflow_hidden();
             let ghost_allday = active_drag.filter(|dr| {
                 dr.kind == DragKind::MoveAllDay
@@ -3778,19 +5408,98 @@ impl CalendarView {
                         ),
                 );
             }
+            if self.show_tasks_on_grid {
+                let day_tasks = self.workspace.dated_tasks_in_range(d, d);
+                let total_tasks = day_tasks.len();
+                for (t_idx, task) in day_tasks.into_iter().take(2).enumerate() {
+                    let t_uid = task.uid.clone();
+                    let t_done = task.completed;
+                    let t_title = task.title.clone();
+                    let t_fill = soft_tint_rgb(0x1D9A9A, bg_canvas, dark);
+                    cell = cell.child(
+                        div()
+                            .id(("wk-task", (i as usize) * 8 + t_idx))
+                            .w_full()
+                            .h(px(s(19.0)))
+                            .px(px(s(4.0)))
+                            .rounded(px(4.0))
+                            .bg(rgb(t_fill))
+                            .border_l_2()
+                            .border_color(rgb(0x1D9A9A))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_task_completion(&t_uid, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(s(11.0)))
+                                    .h(px(s(11.0)))
+                                    .flex_shrink_0()
+                                    .rounded(px(2.5))
+                                    .bg(rgb(if t_done { 0x1D9A9A } else { bg_canvas }))
+                                    .border_1()
+                                    .border_color(rgb(0x1D9A9A))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(t_done, |el| {
+                                        el.child(
+                                            img(cal_icon_image(
+                                                CalIcon::Check,
+                                                s(8.0) as u32,
+                                                0xFFFFFF,
+                                            ))
+                                            .w(px(s(8.0)))
+                                            .h(px(s(8.0))),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .text_size(px(xs_sz))
+                                    .text_color(rgb(if t_done { muted } else { fg }))
+                                    .child(t_title),
+                            ),
+                    );
+                }
+                if total_tasks > 2 {
+                    cell = cell.child(
+                        div()
+                            .text_size(px((xs_sz * 0.86).round()))
+                            .text_color(rgb(muted))
+                            .child(self.tr_fmt(
+                                "+{count} more",
+                                &[("{count}", &(total_tasks - 2).to_string())],
+                            )),
+                    );
+                }
+            }
             all_day_cells = all_day_cells.child(cell);
         }
 
         let all_day_row = div()
-            .h(px(s(26.0)))
+            .min_h(px(s(26.0)))
+            .py(px(2.0))
             .bg(rgb(bg_toolbar))
             .border_b_1()
             .border_color(rgb(border))
             .flex()
-            .items_center()
+            .items_start()
             .child(
                 div()
                     .w(px(axis_w))
+                    .pt(px(s(4.0)))
                     .pr(px(s(6.0)))
                     .text_right()
                     .text_size(px(xs_sz))
@@ -3815,7 +5524,7 @@ impl CalendarView {
             );
         }
 
-        let now_dt = now_civil_utc();
+        let now_dt = now_civil_local();
         let cur_min = if self.demo_mode {
             13 * 60 + 20
         } else {
@@ -3899,7 +5608,8 @@ impl CalendarView {
             let intervals: Vec<(u16, u16)> = day_events
                 .iter()
                 .map(|ev| {
-                    let sm = ev.start_time.minutes_since_midnight();
+                    let (_, disp_start, _, _) = ev.display_local_bounds();
+                    let sm = disp_start.minutes_since_midnight();
                     (sm, sm.saturating_add(ev.duration_minutes()))
                 })
                 .collect();
@@ -4125,6 +5835,52 @@ impl CalendarView {
                     ),
             );
         }
+        if self.show_tasks_on_grid {
+            let day = self.focus_date;
+            let day_tasks: Vec<(String, String, bool)> = self
+                .workspace
+                .dated_tasks_in_range(day, day)
+                .into_iter()
+                .take(3)
+                .map(|t| (t.uid.clone(), t.title.clone(), t.completed))
+                .collect();
+            for (tidx, (t_uid, t_title, t_done)) in day_tasks.into_iter().enumerate() {
+                let t_fill = soft_tint_rgb(0x1D9A9A, bg_canvas, dark);
+                all_day_content = all_day_content.child(
+                    div()
+                        .id(("day-task", tidx))
+                        .h(px(s(19.0)))
+                        .px(px(s(6.0)))
+                        .rounded(px(4.0))
+                        .bg(rgb(t_fill))
+                        .border_l_2()
+                        .border_color(rgb(0x1D9A9A))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                this.toggle_task_completion(&t_uid, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(xs_sz))
+                                .text_color(rgb(if t_done { muted } else { 0x1D9A9A }))
+                                .child(if t_done { "☑" } else { "☐" }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(xs_sz))
+                                .text_color(rgb(if t_done { muted } else { fg }))
+                                .child(t_title),
+                        ),
+                );
+            }
+        }
         let all_day_row = div()
             .h(px(s(26.0)))
             .bg(rgb(bg_toolbar))
@@ -4207,7 +5963,8 @@ impl CalendarView {
         let intervals: Vec<(u16, u16)> = day_events
             .iter()
             .map(|ev| {
-                let sm = ev.start_time.minutes_since_midnight();
+                let (_, disp_start, _, _) = ev.display_local_bounds();
+                let sm = disp_start.minutes_since_midnight();
                 (sm, sm.saturating_add(ev.duration_minutes()))
             })
             .collect();
@@ -4249,7 +6006,7 @@ impl CalendarView {
         }
 
         if d == self.today {
-            let now_dt = now_civil_utc();
+            let now_dt = now_civil_local();
             let cur_min = if self.demo_mode {
                 13 * 60 + 20
             } else {
@@ -4499,6 +6256,55 @@ impl CalendarView {
                     }
                 }
 
+                if self.show_tasks_on_grid {
+                    let cell_tasks: Vec<(String, String, bool)> = self
+                        .workspace
+                        .dated_tasks_in_range(d, d)
+                        .into_iter()
+                        .take(2)
+                        .map(|t| (t.uid.clone(), t.title.clone(), t.completed))
+                        .collect();
+                    for (ti, (t_uid, t_title, t_done)) in cell_tasks.into_iter().enumerate() {
+                        let t_fill = soft_tint_rgb(0x1D9A9A, bg_canvas, dark);
+                        cell = cell.child(
+                            div()
+                                .id(("mo-task", (r * 7 + c) * 10 + ti))
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(t_fill))
+                                .border_l_2()
+                                .border_color(rgb(0x1D9A9A))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_task_completion(&t_uid, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px((small_sz * 0.85).round()))
+                                        .text_color(rgb(if t_done { muted } else { 0x1D9A9A }))
+                                        .child(if t_done { "☑" } else { "☐" }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .text_size(px((small_sz * 0.85).round()))
+                                        .text_color(rgb(if t_done { muted } else { fg }))
+                                        .child(t_title),
+                                ),
+                        );
+                    }
+                }
+
                 // Live drop preview pill when hovering a different cell
                 if is_drop_cell
                     && let Some(dr) = active_drag
@@ -4642,7 +6448,7 @@ impl CalendarView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut panel = div()
-            .w(px(s(258.0)))
+            .w(px(s(274.0)))
             .h_full()
             .bg(rgb(bg_inspector))
             .border_l_1()
@@ -4663,8 +6469,15 @@ impl CalendarView {
         };
 
         let cal = self.workspace.calendar_by_id(&ev.calendar_id);
-        let cal_name = cal.map_or("Personal", |c| c.name.as_str()).to_string();
+        let cal_name = cal.map_or_else(
+            || self.tr("Personal").to_string(),
+            |c| c.name.clone(),
+        );
         let cal_color = cal.map_or(accent, |c| c.color_rgb);
+        let acc_email = cal
+            .and_then(|c| self.workspace.account_by_id(&c.account_id))
+            .map(|a| a.username.clone())
+            .unwrap_or_default();
         let acc_name = cal
             .and_then(|c| self.workspace.account_by_id(&c.account_id))
             .map_or_else(
@@ -4682,7 +6495,14 @@ impl CalendarView {
         let time_str = if ev.all_day {
             self.tr("All-day").to_string()
         } else {
-            format!("{} – {}", ev.start_time, ev.end_time)
+            let (_, disp_start, _, disp_end) = ev.display_local_bounds();
+            if let Some(ref tz) = ev.tzid
+                && disp_start != ev.start_time
+            {
+                format!("{disp_start} – {disp_end} ({} {tz})", ev.start_time)
+            } else {
+                format!("{disp_start} – {disp_end}")
+            }
         };
         let repeat_str = match &ev.rrule {
             None => self.tr("No Repeat").to_string(),
@@ -4709,17 +6529,22 @@ impl CalendarView {
                 .py(px(s(7.0)))
                 .when(with_top, |el| el.border_t_1().border_color(rgb(hairline)))
                 .flex()
-                .items_center()
+                .items_start()
                 .justify_between()
                 .gap(px(s(8.0)))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_size(px(xs_sz))
                         .text_color(rgb(muted))
                         .child(label),
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_right()
+                        .overflow_hidden()
                         .text_size(px(xs_sz))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(fg))
@@ -4773,10 +6598,21 @@ impl CalendarView {
                     .flex_col()
                     .child(meta_row(
                         self.tr("Date").to_string(),
-                        self.catalog.format_date_long(ev.start_date),
+                        if ev.end_date > ev.start_date {
+                            format!(
+                                "{} – {}",
+                                self.catalog.format_date_long(ev.start_date),
+                                self.catalog.format_date_long(ev.end_date)
+                            )
+                        } else {
+                            self.catalog.format_date_long(ev.start_date)
+                        },
                         false,
                     ))
                     .child(meta_row(self.tr("Time").to_string(), time_str, true))
+                    .when_some(ev.tzid.clone(), |el, tz| {
+                        el.child(meta_row(self.tr("Timezone").to_string(), tz, true))
+                    })
                     .child(meta_row(self.tr("Repeat").to_string(), repeat_str, true))
                     .child(meta_row(self.tr("Alert").to_string(), alert_str, true))
                     .when(!ev.location.is_empty(), |el| {
@@ -4788,6 +6624,160 @@ impl CalendarView {
                     })
                     .child(meta_row(self.tr("Account").to_string(), acc_name, true)),
             );
+
+        if let Some(meeting_url) = ev.resolved_meeting_url() {
+            let m_url = meeting_url.clone();
+            details = details.child(
+                div()
+                    .id("cal-insp-join-meeting")
+                    .h(px(s(30.0)))
+                    .px(px(s(12.0)))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x2EA056))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(small_sz))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            this.open_meeting_url(&m_url, cx);
+                        }),
+                    )
+                    .child(self.tr("Join Meeting").to_string()),
+            );
+        }
+
+        if !ev.attendees.is_empty() {
+            let mut att_box = div()
+                .p(px(s(10.0)))
+                .rounded(px(7.0))
+                .bg(rgb(bg_card))
+                .border_1()
+                .border_color(rgb(border))
+                .flex()
+                .flex_col()
+                .gap(px(s(6.0)))
+                .child(
+                    div()
+                        .text_size(px(xs_sz))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(fg))
+                        .child(self.tr("Attendees").to_string()),
+                );
+            let self_status = ev
+                .attendees
+                .iter()
+                .find(|a| {
+                    a.is_self
+                        || (!acc_email.is_empty() && a.email.eq_ignore_ascii_case(&acc_email))
+                })
+                .map(|a| a.status);
+            for att in ev.attendees.iter().take(6) {
+                let dot_color = match att.status {
+                    AttendeeStatus::Accepted => 0x2EA056,
+                    AttendeeStatus::Tentative => 0xE6A117,
+                    AttendeeStatus::Declined => danger,
+                    AttendeeStatus::NeedsAction => muted,
+                };
+                let label = if !att.name.is_empty() {
+                    att.name.clone()
+                } else {
+                    att.email.clone()
+                };
+                att_box = att_box.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .flex_shrink_0()
+                                .rounded(px(4.0))
+                                .bg(rgb(dot_color)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .text_size(px(xs_sz))
+                                .text_color(rgb(fg))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px((xs_sz * 0.88).round()))
+                                .text_color(rgb(muted))
+                                .child(self.tr(att.status.label_key()).to_string()),
+                        ),
+                );
+            }
+            if ev.attendees.len() > 6 {
+                att_box = att_box.child(
+                    div()
+                        .text_size(px((xs_sz * 0.90).round()))
+                        .text_color(rgb(muted))
+                        .child(self.tr_fmt(
+                            "+{count} more",
+                            &[("{count}", &(ev.attendees.len() - 6).to_string())],
+                        )),
+                );
+            }
+            if !is_read_only {
+                let rsvp_btns = [
+                    ("cal-rsvp-yes", AttendeeStatus::Accepted, "Accept"),
+                    ("cal-rsvp-maybe", AttendeeStatus::Tentative, "Maybe"),
+                    ("cal-rsvp-no", AttendeeStatus::Declined, "Decline"),
+                ];
+                let mut rsvp_row = div().pt(px(4.0)).flex().gap(px(4.0));
+                for (bid, st, k) in rsvp_btns {
+                    let active = self_status == Some(st);
+                    rsvp_row = rsvp_row.child(
+                        div()
+                            .id(bid)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h(px(s(24.0)))
+                            .px(px(s(4.0)))
+                            .rounded(px(4.0))
+                            .bg(rgb(if active { accent } else { bg_card }))
+                            .border_1()
+                            .border_color(rgb(if active { accent } else { border }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px((xs_sz * 0.90).round()))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(if active { 0xFFFFFF } else { fg }))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.set_selected_rsvp(st, cx);
+                                }),
+                            )
+                            .child(self.tr(k).to_string()),
+                    );
+                }
+                att_box = att_box.child(rsvp_row);
+            }
+            details = details.child(att_box);
+        }
 
         if !ev.notes.is_empty() {
             details = details.child(
@@ -4872,10 +6862,11 @@ impl CalendarView {
                         .bg(rgb(if is_read_only { border } else { accent }))
                         .flex()
                         .items_center()
+                        .whitespace_nowrap()
                         .text_size(px(small_sz))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(if is_read_only { muted } else { 0xFFFFFF }))
-                        .cursor_pointer()
+                        .when(!is_read_only, |el| el.cursor_pointer())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _w, cx| {
@@ -4883,7 +6874,7 @@ impl CalendarView {
                                 this.dispatch_cmd(CalCmd::EditSelected, cx);
                             }),
                         )
-                        .child(self.tr("Edit Event").to_string()),
+                        .child(self.tr("Edit").to_string()),
                 )
                 .child(
                     div()
@@ -4896,10 +6887,11 @@ impl CalendarView {
                         .border_color(rgb(if is_read_only { border } else { del_border }))
                         .flex()
                         .items_center()
+                        .whitespace_nowrap()
                         .text_size(px(small_sz))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(if is_read_only { muted } else { danger }))
-                        .cursor_pointer()
+                        .when(!is_read_only, |el| el.cursor_pointer())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _w, cx| {
@@ -4908,7 +6900,17 @@ impl CalendarView {
                             }),
                         )
                         .child(self.tr("Delete").to_string()),
-                ),
+                )
+                .when(is_read_only, |el| {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .text_right()
+                            .text_size(px((xs_sz * 0.90).round()))
+                            .text_color(rgb(muted))
+                            .child(self.tr("Read-only").to_string()),
+                    )
+                }),
         )
     }
 
@@ -5081,6 +7083,7 @@ impl CalendarView {
 
                 div()
                     .w(px(s(490.0)))
+                    .max_h(relative(0.88))
                     .p(px(s(18.0)))
                     .rounded(px(9.0))
                     .bg(rgb(bg_card))
@@ -5091,32 +7094,42 @@ impl CalendarView {
                     .gap(px(s(12.0)))
                     .child(
                         div()
+                            .id("cal-modal-add-acc-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.modal_scroll)
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(s(12.0)))
                             .child(
                                 div()
-                                    .text_size(px((font_sz * 1.25).round()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(fg))
-                                    .child(self.tr("Add Calendar Account").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(xs_sz))
-                                    .text_color(rgb(muted))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
                                     .child(
-                                        self.tr("Connect Google Calendar, Apple iCloud, or any CalDAV server.")
-                                            .to_string(),
+                                        div()
+                                            .text_size(px((font_sz * 1.25).round()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(fg))
+                                            .child(self.tr("Add Calendar Account").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(xs_sz))
+                                            .text_color(rgb(muted))
+                                            .child(
+                                                self.tr("Connect Google Calendar, Apple iCloud, or any CalDAV server.")
+                                                    .to_string(),
+                                            ),
                                     ),
-                            ),
-                    )
-                    .child(list)
-                    .child(
-                        div()
-                            .p(px(s(10.0)))
-                            .rounded(px(7.0))
-                            .bg(rgb(bg_inset))
+                            )
+                            .child(list)
+                            .child(
+                                div()
+                                    .p(px(s(10.0)))
+                                    .rounded(px(7.0))
+                                    .bg(rgb(bg_inset))
                             .border_1()
                             .border_color(rgb(hairline))
                             .flex()
@@ -5315,33 +7328,43 @@ impl CalendarView {
                                         .child(self.tr("Connect Account").to_string()),
                                 )
                             }),
-                    )
+                    ))
             }
-            ActiveModal::EditEvent { editing_uid } => {
-                let heading = if editing_uid.is_some() {
+            ActiveModal::EditEvent {
+                editing_uid,
+                single_occurrence,
+            } => {
+                let is_single_occ = single_occurrence.is_some();
+                let heading = if is_single_occ {
+                    self.tr("Edit This Occurrence")
+                } else if editing_uid.is_some() {
                     self.tr("Edit Event")
                 } else {
                     self.tr("New Event")
                 };
                 let all_day = self.event_draft.all_day;
                 let date_open = self.event_picker == EventPicker::Date;
+                let end_date_open = self.event_picker == EventPicker::EndDate;
                 let start_open = self.event_picker == EventPicker::StartTime;
                 let end_open = self.event_picker == EventPicker::EndTime;
+                let tz_open = self.event_picker == EventPicker::Timezone;
                 let picker_tint = soft_tint_rgb(accent, bg_card, dark);
 
                 let date_display = if self.active_field == ActiveField::EvDate && !date_open {
                     format!("{}|", self.event_draft.date_str)
                 } else if let Some(d) = CivilDate::parse(&self.event_draft.date_str) {
-                    format!(
-                        "{}, {} {}, {}",
-                        self.tr(CivilDate::weekday_short_key(d.weekday_mon0())),
-                        self.tr(CivilDate::month_short_key(d.month)),
-                        d.day,
-                        d.year
-                    )
+                    self.catalog.format_date_long(d)
                 } else {
                     self.event_draft.date_str.clone()
                 };
+                let end_date_display =
+                    if self.active_field == ActiveField::EvEndDate && !end_date_open {
+                        format!("{}|", self.event_draft.end_date_str)
+                    } else if let Some(d) = CivilDate::parse(&self.event_draft.end_date_str) {
+                        self.catalog.format_date_long(d)
+                    } else {
+                        self.event_draft.end_date_str.clone()
+                    };
                 let start_display = if self.active_field == ActiveField::EvStart && !start_open {
                     format!("{}|", self.event_draft.start_str)
                 } else {
@@ -5352,83 +7375,88 @@ impl CalendarView {
                 } else {
                     self.event_draft.end_str.clone()
                 };
+                let active_tz_label = match self.event_draft.tzid.as_deref() {
+                    None | Some("Local") => self.tr("Local").to_string(),
+                    Some(tz) => tz.to_string(),
+                };
 
-                let mut modal_box = div()
-                    .w(px(s(468.0)))
-                    .p(px(s(18.0)))
-                    .rounded(px(9.0))
-                    .bg(rgb(bg_card))
-                    .border_1()
-                    .border_color(rgb(border))
+                let header_bar = div()
+                    .flex_shrink_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(s(10.0)))
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
+                            .text_size(px((font_sz * 1.25).round()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(fg))
+                            .child(heading.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("ev-toggle-allday")
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px((font_sz * 1.25).round()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(fg))
-                                    .child(heading.to_string()),
+                            .gap(px(s(6.0)))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    this.event_draft.all_day = !this.event_draft.all_day;
+                                    if this.event_draft.all_day
+                                        && matches!(
+                                            this.event_picker,
+                                            EventPicker::StartTime
+                                                | EventPicker::EndTime
+                                                | EventPicker::Timezone
+                                        )
+                                    {
+                                        this.event_picker = EventPicker::None;
+                                    }
+                                    cx.notify();
+                                }),
                             )
                             .child(
                                 div()
-                                    .id("ev-toggle-allday")
+                                    .w(px(s(14.0)))
+                                    .h(px(s(14.0)))
+                                    .rounded(px(3.5))
+                                    .bg(rgb(if all_day { accent } else { bg_card }))
+                                    .border_1()
+                                    .border_color(rgb(if all_day { accent } else { border }))
                                     .flex()
                                     .items_center()
-                                    .gap(px(s(6.0)))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.event_draft.all_day = !this.event_draft.all_day;
-                                            if this.event_draft.all_day
-                                                && matches!(
-                                                    this.event_picker,
-                                                    EventPicker::StartTime | EventPicker::EndTime
-                                                )
-                                            {
-                                                this.event_picker = EventPicker::None;
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(s(14.0)))
-                                            .h(px(s(14.0)))
-                                            .rounded(px(3.5))
-                                            .bg(rgb(if all_day { accent } else { bg_card }))
-                                            .border_1()
-                                            .border_color(rgb(if all_day { accent } else { border }))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(all_day, |el| {
-                                                el.child(
-                                                    img(cal_icon_image(
-                                                        CalIcon::Check,
-                                                        s(10.0) as u32,
-                                                        0xFFFFFF,
-                                                    ))
-                                                    .w(px(s(10.0)))
-                                                    .h(px(s(10.0))),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(xs_sz))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(fg))
-                                            .child(self.tr("All-day").to_string()),
-                                    ),
+                                    .justify_center()
+                                    .when(all_day, |el| {
+                                        el.child(
+                                            img(cal_icon_image(
+                                                CalIcon::Check,
+                                                s(10.0) as u32,
+                                                0xFFFFFF,
+                                            ))
+                                            .w(px(s(10.0)))
+                                            .h(px(s(10.0))),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(xs_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(fg))
+                                    .child(self.tr("All-day").to_string()),
                             ),
-                    )
+                    );
+
+                let mut body_col = div()
+                    .id("cal-modal-edit-ev-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.modal_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(10.0)))
                     .child(input_row(
                         "ev-in-title",
                         self.tr("Title").to_string(),
@@ -5443,6 +7471,7 @@ impl CalendarView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w(px(0.0))
                                     .flex()
                                     .flex_col()
                                     .gap(px(3.0))
@@ -5490,17 +7519,91 @@ impl CalendarView {
                                             .child(
                                                 div()
                                                     .flex_1()
+                                                    .min_w(px(0.0))
                                                     .overflow_hidden()
+                                                    .whitespace_nowrap()
                                                     .text_size(px(small_sz))
                                                     .text_color(rgb(fg))
                                                     .child(date_display),
                                             ),
                                     ),
                             )
-                            .when(!all_day, |row| {
-                                row.child(
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(xs_sz))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(muted))
+                                            .child(self.tr("End Date").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ev-in-end-date")
+                                            .h(px(s(28.0)))
+                                            .px(px(s(8.0)))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(if end_date_open {
+                                                picker_tint
+                                            } else {
+                                                bg_card
+                                            }))
+                                            .border_1()
+                                            .border_color(rgb(if end_date_open
+                                                || self.active_field == ActiveField::EvEndDate
+                                            {
+                                                accent
+                                            } else {
+                                                border
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(s(6.0)))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _ev, _w, cx| {
+                                                    this.toggle_event_picker(
+                                                        EventPicker::EndDate,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(
+                                                img(cal_icon_image(
+                                                    CalIcon::Calendar,
+                                                    s(13.0) as u32,
+                                                    if end_date_open { accent } else { muted },
+                                                ))
+                                                .w(px(s(13.0)))
+                                                .h(px(s(13.0))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(small_sz))
+                                                    .text_color(rgb(fg))
+                                                    .child(end_date_display),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .when(!all_day, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .gap(px(s(8.0)))
+                                .child(
                                     div()
-                                        .w(px(s(102.0)))
+                                        .w(px(s(106.0)))
                                         .flex()
                                         .flex_col()
                                         .gap(px(3.0))
@@ -5562,7 +7665,7 @@ impl CalendarView {
                                 )
                                 .child(
                                     div()
-                                        .w(px(s(102.0)))
+                                        .w(px(s(106.0)))
                                         .flex()
                                         .flex_col()
                                         .gap(px(3.0))
@@ -5622,26 +7725,144 @@ impl CalendarView {
                                                 ),
                                         ),
                                 )
-                            }),
-                    );
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(xs_sz))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(muted))
+                                                .child(self.tr("Timezone").to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ev-in-tz")
+                                                .h(px(s(28.0)))
+                                                .px(px(s(8.0)))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(if tz_open {
+                                                    picker_tint
+                                                } else {
+                                                    bg_card
+                                                }))
+                                                .border_1()
+                                                .border_color(rgb(if tz_open {
+                                                    accent
+                                                } else {
+                                                    border
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(4.0))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        this.toggle_event_picker(
+                                                            EventPicker::Timezone,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(small_sz))
+                                                        .text_color(rgb(fg))
+                                                        .child(active_tz_label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(xs_sz))
+                                                        .text_color(rgb(muted))
+                                                        .child("▾"),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    });
 
                 match self.event_picker {
-                    EventPicker::Date => {
-                        modal_box = modal_box.child(self.render_event_date_picker(
+                    EventPicker::Date | EventPicker::EndDate => {
+                        body_col = body_col.child(self.render_event_date_picker(
                             bg_card, bg_inset, border, fg, muted, accent, small_sz, xs_sz, &s, cx,
                         ));
                     }
                     EventPicker::StartTime if !all_day => {
-                        modal_box = modal_box.child(self.render_event_time_picker(
+                        body_col = body_col.child(self.render_event_time_picker(
                             false, bg_card, bg_inset, border, fg, muted, accent, small_sz, xs_sz,
                             &s, cx,
                         ));
                     }
                     EventPicker::EndTime if !all_day => {
-                        modal_box = modal_box.child(self.render_event_time_picker(
+                        body_col = body_col.child(self.render_event_time_picker(
                             true, bg_card, bg_inset, border, fg, muted, accent, small_sz, xs_sz,
                             &s, cx,
                         ));
+                    }
+                    EventPicker::Timezone if !all_day => {
+                        let cur_tz = self.event_draft.tzid.as_deref().unwrap_or("Local");
+                        let mut tz_list: Vec<String> =
+                            COMMON_TIMEZONES.iter().map(|t| (*t).to_string()).collect();
+                        if !tz_list.iter().any(|t| t == cur_tz) {
+                            tz_list.push(cur_tz.to_string());
+                        }
+                        let mut tz_grid = div()
+                            .p(px(s(8.0)))
+                            .rounded(px(7.0))
+                            .bg(rgb(bg_inset))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0));
+                        for (idx, tz) in tz_list.into_iter().enumerate() {
+                            let active = cur_tz == tz;
+                            let tz_val = if tz == "Local" {
+                                None
+                            } else {
+                                Some(tz.clone())
+                            };
+                            let lbl = if tz == "Local" {
+                                self.tr("Local").to_string()
+                            } else {
+                                tz
+                            };
+                            tz_grid = tz_grid.child(
+                                div()
+                                    .id(("ev-tz-pick", idx))
+                                    .h(px(s(22.0)))
+                                    .px(px(s(7.0)))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(if active { accent } else { bg_card }))
+                                    .border_1()
+                                    .border_color(rgb(if active { accent } else { border }))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px((xs_sz * 0.92).round()))
+                                    .text_color(rgb(if active { 0xFFFFFF } else { fg }))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            this.event_draft.tzid = tz_val.clone();
+                                            this.event_picker = EventPicker::None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(lbl),
+                            );
+                        }
+                        body_col = body_col.child(tz_grid);
                     }
                     _ => {}
                 }
@@ -5768,7 +7989,7 @@ impl CalendarView {
                     );
                 }
 
-                modal_box
+                let body_col = body_col
                     .child(
                         div()
                             .flex()
@@ -5787,21 +8008,23 @@ impl CalendarView {
                         div()
                             .flex()
                             .gap(px(s(10.0)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(xs_sz))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(muted))
-                                            .child(self.tr("Repeat").to_string()),
-                                    )
-                                    .child(rep_row),
-                            )
+                            .when(!is_single_occ, |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(xs_sz))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(muted))
+                                                .child(self.tr("Repeat").to_string()),
+                                        )
+                                        .child(rep_row),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -5830,10 +8053,27 @@ impl CalendarView {
                         self.event_draft.notes.clone(),
                         ActiveField::EvNotes,
                         cx,
-                    ))
+                    ));
+
+                div()
+                    .w(px(s(476.0)))
+                    .max_h(relative(0.88))
+                    .p(px(s(18.0)))
+                    .rounded(px(9.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(10.0)))
+                    .child(header_bar)
+                    .child(body_col)
                     .child(
                         div()
+                            .flex_shrink_0()
                             .pt(px(s(6.0)))
+                            .border_t_1()
+                            .border_color(rgb(hairline))
                             .flex()
                             .justify_end()
                             .gap(px(s(8.0)))
@@ -5847,6 +8087,7 @@ impl CalendarView {
                                     .border_color(rgb(border))
                                     .flex()
                                     .items_center()
+                                    .whitespace_nowrap()
                                     .text_size(px(small_sz))
                                     .text_color(rgb(fg))
                                     .cursor_pointer()
@@ -5868,6 +8109,7 @@ impl CalendarView {
                                     .bg(rgb(accent))
                                     .flex()
                                     .items_center()
+                                    .whitespace_nowrap()
                                     .text_size(px(small_sz))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xFFFFFF))
@@ -5882,14 +8124,149 @@ impl CalendarView {
                             ),
                     )
             }
-            ActiveModal::ConfirmDelete { title, .. } => {
-                let warn_bg = soft_tint_rgb(danger, bg_card, dark);
+            ActiveModal::RecurringEditChoice {
+                uid,
+                title,
+                occurrence_date,
+            } => {
+                let uid_one = uid.clone();
+                let uid_all = uid.clone();
+                let occ_d = *occurrence_date;
                 let body = self.tr_fmt(
-                    "Are you sure you want to delete \"{title}\"? This action cannot be undone.",
+                    "\"{title}\" is a recurring event. Do you want to edit only this occurrence or all events in the series?",
                     &[("{title}", title.as_str())],
                 );
                 div()
-                    .w(px(s(400.0)))
+                    .w(px(s(484.0)))
+                    .p(px(s(18.0)))
+                    .rounded(px(9.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .text_size(px((font_sz * 1.18).round()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(fg))
+                            .child(self.tr("Edit Recurring Event").to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(small_sz))
+                            .text_color(rgb(muted))
+                            .child(body),
+                    )
+                    .child(
+                        div()
+                            .pt(px(s(4.0)))
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("rec-edit-cancel")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.close_modal();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Cancel").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("rec-edit-all")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            if let Some(ev) =
+                                                this.workspace.event_by_uid(&uid_all).cloned()
+                                            {
+                                                this.open_edit_event_modal_direct(ev, None, cx);
+                                            }
+                                        }),
+                                    )
+                                    .child(self.tr("All Events").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("rec-edit-one")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(14.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(accent))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            if let Some(ev) =
+                                                this.workspace.event_by_uid(&uid_one).cloned()
+                                            {
+                                                this.open_edit_event_modal_direct(
+                                                    ev,
+                                                    Some(occ_d),
+                                                    cx,
+                                                );
+                                            }
+                                        }),
+                                    )
+                                    .child(self.tr("This Event Only").to_string()),
+                            ),
+                    )
+            }
+            ActiveModal::ConfirmDelete {
+                title,
+                is_recurring,
+                ..
+            } => {
+                let is_rec = *is_recurring;
+                let warn_bg = soft_tint_rgb(danger, bg_card, dark);
+                let body = if is_rec {
+                    self.tr_fmt(
+                        "\"{title}\" is a recurring event. Delete only this occurrence or all events in the series?",
+                        &[("{title}", title.as_str())],
+                    )
+                } else {
+                    self.tr_fmt(
+                        "Are you sure you want to delete \"{title}\"?",
+                        &[("{title}", title.as_str())],
+                    )
+                };
+                div()
+                    .w(px(s(if is_rec { 484.0 } else { 420.0 })))
                     .p(px(s(18.0)))
                     .rounded(px(9.0))
                     .bg(rgb(bg_card))
@@ -5948,11 +8325,522 @@ impl CalendarView {
                         div()
                             .pt(px(s(4.0)))
                             .flex()
+                            .flex_wrap()
                             .justify_end()
                             .gap(px(s(8.0)))
                             .child(
                                 div()
                                     .id("ev-del-cancel")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.close_modal();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Cancel").to_string()),
+                            )
+                            .when(is_rec, |el| {
+                                el.child(
+                                    div()
+                                        .id("ev-del-confirm")
+                                        .h(px(s(28.0)))
+                                        .px(px(s(12.0)))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(rgb(danger))
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .text_size(px(small_sz))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(danger))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                this.confirm_delete_event(cx);
+                                            }),
+                                        )
+                                        .child(self.tr("All Events").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .id("ev-del-one")
+                                        .h(px(s(28.0)))
+                                        .px(px(s(14.0)))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(danger))
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .text_size(px(small_sz))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                this.confirm_delete_event_scoped(true, cx);
+                                            }),
+                                        )
+                                        .child(self.tr("This Event Only").to_string()),
+                                )
+                            })
+                            .when(!is_rec, |el| {
+                                el.child(
+                                    div()
+                                        .id("ev-del-confirm")
+                                        .h(px(s(28.0)))
+                                        .px(px(s(14.0)))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(danger))
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .text_size(px(small_sz))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                this.confirm_delete_event(cx);
+                                            }),
+                                        )
+                                        .child(self.tr("Delete").to_string()),
+                                )
+                            }),
+                    )
+            }
+            ActiveModal::ManageAccounts => {
+                let remote_accs: Vec<CalendarAccount> = self
+                    .workspace
+                    .accounts
+                    .iter()
+                    .filter(|a| a.provider != AccountProvider::Local)
+                    .cloned()
+                    .collect();
+                let mut rows = div()
+                    .id("cal-modal-manage-acc-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.modal_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(8.0)));
+                if remote_accs.is_empty() {
+                    rows = rows.child(
+                        div()
+                            .p(px(s(14.0)))
+                            .rounded(px(7.0))
+                            .bg(rgb(bg_inset))
+                            .text_size(px(small_sz))
+                            .text_color(rgb(muted))
+                            .child(self.tr("No remote accounts configured.").to_string()),
+                    );
+                } else {
+                    for (idx, acc) in remote_accs.into_iter().enumerate() {
+                        let aid_re = acc.id.clone();
+                        let aid_rm = acc.id.clone();
+                        let aname = acc.display_name.clone();
+                        let sub = if !acc.username.is_empty() {
+                            acc.username.clone()
+                        } else {
+                            acc.server_url.clone()
+                        };
+                        let status_line = if let Some(ref err) = acc.last_sync_error {
+                            self.friendly_sync_error(err)
+                        } else if acc.last_sync_unix > 0 {
+                            self.tr("Synced").to_string()
+                        } else {
+                            self.tr("Not synced yet").to_string()
+                        };
+                        let has_err = acc.last_sync_error.is_some();
+                        rows = rows.child(
+                            div()
+                                .id(("macc-row", idx))
+                                .p(px(s(10.0)))
+                                .rounded(px(7.0))
+                                .bg(rgb(bg_inset))
+                                .border_1()
+                                .border_color(rgb(hairline))
+                                .flex()
+                                .items_center()
+                                .gap(px(s(10.0)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .text_size(px(small_sz))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(fg))
+                                                .child(acc.display_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .text_size(px(xs_sz))
+                                                .text_color(rgb(muted))
+                                                .child(sub),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .text_size(px((xs_sz * 0.92).round()))
+                                                .text_color(rgb(if has_err { danger } else { 0x2EA056 }))
+                                                .child(status_line),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(("macc-reauth", idx))
+                                        .flex_shrink_0()
+                                        .h(px(s(24.0)))
+                                        .px(px(s(9.0)))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(bg_card))
+                                        .border_1()
+                                        .border_color(rgb(border))
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .text_size(px(xs_sz))
+                                        .text_color(rgb(fg))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _w, cx| {
+                                                this.reconnect_account(&aid_re, cx);
+                                            }),
+                                        )
+                                        .child(self.tr("Reconnect").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .id(("macc-remove", idx))
+                                        .flex_shrink_0()
+                                        .h(px(s(24.0)))
+                                        .px(px(s(9.0)))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(bg_card))
+                                        .border_1()
+                                        .border_color(rgb(danger))
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .text_size(px(xs_sz))
+                                        .text_color(rgb(danger))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _w, cx| {
+                                                this.modal = ActiveModal::ConfirmRemoveAccount {
+                                                    account_id: aid_rm.clone(),
+                                                    name: aname.clone(),
+                                                };
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(self.tr("Remove").to_string()),
+                                ),
+                        );
+                    }
+                }
+                div()
+                    .w(px(s(520.0)))
+                    .max_h(relative(0.88))
+                    .p(px(s(18.0)))
+                    .rounded(px(9.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px((font_sz * 1.25).round()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(fg))
+                            .child(self.tr("Manage Accounts").to_string()),
+                    )
+                    .child(rows)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pt(px(s(6.0)))
+                            .border_t_1()
+                            .border_color(rgb(hairline))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .id("macc-add-new")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.dispatch_cmd(CalCmd::OpenAddAccount, cx);
+                                        }),
+                                    )
+                                    .child(self.tr("+ Add Account…").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("macc-close")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(14.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(accent))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.close_modal();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Done").to_string()),
+                            ),
+                    )
+            }
+            ActiveModal::ConfirmRemoveAccount { name, .. } => {
+                let warn_bg = soft_tint_rgb(danger, bg_card, dark);
+                let body = self.tr_fmt(
+                    "Remove \"{name}\" and delete its stored credentials from this computer?",
+                    &[("{name}", name.as_str())],
+                );
+                div()
+                    .w(px(s(420.0)))
+                    .p(px(s(18.0)))
+                    .rounded(px(9.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(s(12.0)))
+                            .child(
+                                div()
+                                    .w(px(s(34.0)))
+                                    .h(px(s(34.0)))
+                                    .flex_shrink_0()
+                                    .rounded(px(8.0))
+                                    .bg(rgb(warn_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(cal_icon_image(
+                                            CalIcon::Warning,
+                                            s(20.0) as u32,
+                                            danger,
+                                        ))
+                                        .w(px(s(20.0)))
+                                        .h(px(s(20.0))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(s(4.0)))
+                                    .child(
+                                        div()
+                                            .text_size(px((font_sz * 1.18).round()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(fg))
+                                            .child(self.tr("Remove Account?").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(small_sz))
+                                            .text_color(rgb(muted))
+                                            .child(body),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("rmacc-cancel")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.modal = ActiveModal::ManageAccounts;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Cancel").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("rmacc-confirm")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(14.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(danger))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.confirm_remove_account(cx);
+                                        }),
+                                    )
+                                    .child(self.tr("Remove").to_string()),
+                            ),
+                    )
+            }
+            ActiveModal::EditLocalCalendar { editing_id } => {
+                let title_str = if editing_id.is_some() {
+                    self.tr("Edit Local Calendar").to_string()
+                } else {
+                    self.tr("New Local Calendar").to_string()
+                };
+                let mut swatch_row = div().flex().gap(px(s(8.0)));
+                for (idx, &col) in PALETTE_COLORS.iter().enumerate() {
+                    let active = self.cal_draft_color == col;
+                    swatch_row = swatch_row.child(
+                        div()
+                            .id(("cal-col-swatch", idx))
+                            .w(px(s(24.0)))
+                            .h(px(s(24.0)))
+                            .rounded(px(12.0))
+                            .bg(rgb(col))
+                            .border_2()
+                            .border_color(rgb(if active { fg } else { col }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    this.cal_draft_color = col;
+                                    cx.notify();
+                                }),
+                            )
+                            .when(active, |el| {
+                                el.child(
+                                    img(cal_icon_image(CalIcon::Check, s(12.0) as u32, 0xFFFFFF))
+                                        .w(px(s(12.0)))
+                                        .h(px(s(12.0))),
+                                )
+                            }),
+                    );
+                }
+                div()
+                    .w(px(s(380.0)))
+                    .p(px(s(18.0)))
+                    .rounded(px(9.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .text_size(px((font_sz * 1.18).round()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(fg))
+                            .child(title_str),
+                    )
+                    .child(input_row(
+                        "cal-in-name",
+                        self.tr("Calendar Name").to_string(),
+                        self.cal_draft_name.clone(),
+                        ActiveField::CalName,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(xs_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(muted))
+                                    .child(self.tr("Color").to_string()),
+                            )
+                            .child(swatch_row),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("cal-edit-cancel")
                                     .h(px(s(28.0)))
                                     .px(px(s(12.0)))
                                     .rounded(px(6.0))
@@ -5974,11 +8862,11 @@ impl CalendarView {
                             )
                             .child(
                                 div()
-                                    .id("ev-del-confirm")
+                                    .id("cal-edit-save")
                                     .h(px(s(28.0)))
                                     .px(px(s(14.0)))
                                     .rounded(px(6.0))
-                                    .bg(rgb(danger))
+                                    .bg(rgb(accent))
                                     .flex()
                                     .items_center()
                                     .text_size(px(small_sz))
@@ -5988,10 +8876,381 @@ impl CalendarView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _ev, _w, cx| {
-                                            this.confirm_delete_event(cx);
+                                            this.commit_local_calendar_draft(cx);
+                                        }),
+                                    )
+                                    .child(self.tr("Save").to_string()),
+                            ),
+                    )
+            }
+            ActiveModal::ConfirmDeleteCalendar { name, .. } => {
+                let warn_bg = soft_tint_rgb(danger, bg_card, dark);
+                let body = self.tr_fmt(
+                    "Delete local calendar \"{name}\" and all of its events?",
+                    &[("{name}", name.as_str())],
+                );
+                div()
+                    .w(px(s(420.0)))
+                    .p(px(s(18.0)))
+                    .rounded(px(9.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(s(12.0)))
+                            .child(
+                                div()
+                                    .w(px(s(34.0)))
+                                    .h(px(s(34.0)))
+                                    .flex_shrink_0()
+                                    .rounded(px(8.0))
+                                    .bg(rgb(warn_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(cal_icon_image(
+                                            CalIcon::Warning,
+                                            s(20.0) as u32,
+                                            danger,
+                                        ))
+                                        .w(px(s(20.0)))
+                                        .h(px(s(20.0))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(s(4.0)))
+                                    .child(
+                                        div()
+                                            .text_size(px((font_sz * 1.18).round()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(fg))
+                                            .child(self.tr("Delete Calendar?").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(small_sz))
+                                            .text_color(rgb(muted))
+                                            .child(body),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("delcal-cancel")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.close_modal();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Cancel").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("delcal-confirm")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(14.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(danger))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.confirm_delete_local_calendar(cx);
                                         }),
                                     )
                                     .child(self.tr("Delete").to_string()),
+                            ),
+                    )
+            }
+            ActiveModal::ImportIcs {
+                file_name,
+                events,
+                tasks,
+                target_calendar_id,
+            } => {
+                let total_items = events.len() + tasks.len();
+                let mut preview = div()
+                    .id("cal-modal-import-ics-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.modal_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0));
+                let mut shown = 0usize;
+                for ev in events.iter().take(5) {
+                    let when = if ev.all_day {
+                        self.catalog.format_date_long(ev.start_date)
+                    } else {
+                        format!(
+                            "{} {}–{}",
+                            self.catalog.format_date_long(ev.start_date),
+                            ev.start_time.to_hhmm(),
+                            ev.end_time.to_hhmm()
+                        )
+                    };
+                    preview = preview.child(
+                        div()
+                            .px(px(s(8.0)))
+                            .py(px(s(5.0)))
+                            .rounded(px(5.0))
+                            .bg(rgb(bg_inset))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(fg))
+                                    .child(ev.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(xs_sz))
+                                    .text_color(rgb(muted))
+                                    .child(when),
+                            ),
+                    );
+                    shown += 1;
+                }
+                for t in tasks.iter().take(5usize.saturating_sub(shown)) {
+                    let when = t
+                        .due_date
+                        .map(|d| self.catalog.format_date_long(d))
+                        .unwrap_or_default();
+                    preview = preview.child(
+                        div()
+                            .px(px(s(8.0)))
+                            .py(px(s(5.0)))
+                            .rounded(px(5.0))
+                            .bg(rgb(bg_inset))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(fg))
+                                    .child(t.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(xs_sz))
+                                    .text_color(rgb(muted))
+                                    .child(when),
+                            ),
+                    );
+                    shown += 1;
+                }
+                if total_items > shown {
+                    preview = preview.child(
+                        div()
+                            .px(px(s(8.0)))
+                            .py(px(s(2.0)))
+                            .text_size(px(xs_sz))
+                            .text_color(rgb(muted))
+                            .child(self.tr_fmt(
+                                "+{count} more",
+                                &[("{count}", &(total_items - shown).to_string())],
+                            )),
+                    );
+                }
+                let writable_cals: Vec<(String, String, u32)> = self
+                    .workspace
+                    .calendars
+                    .iter()
+                    .filter(|c| !c.read_only)
+                    .map(|c| (c.id.clone(), c.name.clone(), c.color_rgb))
+                    .collect();
+                let mut target_row = div().flex().flex_wrap().gap(px(4.0));
+                for (idx, (cid, cname, ccol)) in writable_cals.into_iter().enumerate() {
+                    let active = *target_calendar_id == cid;
+                    let pill_bg = if active {
+                        soft_tint_rgb(ccol, bg_card, dark)
+                    } else {
+                        bg_card
+                    };
+                    target_row = target_row.child(
+                        div()
+                            .id(("ics-cal-pick", idx))
+                            .h(px(s(24.0)))
+                            .px(px(s(8.0)))
+                            .rounded(px(5.0))
+                            .bg(rgb(pill_bg))
+                            .border_1()
+                            .border_color(rgb(if active { ccol } else { border }))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    if let ActiveModal::ImportIcs {
+                                        ref mut target_calendar_id,
+                                        ..
+                                    } = this.modal
+                                    {
+                                        *target_calendar_id = cid.clone();
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(rgb(ccol)))
+                            .child(div().text_size(px(xs_sz)).text_color(rgb(fg)).child(cname)),
+                    );
+                }
+                div()
+                    .w(px(s(468.0)))
+                    .max_h(relative(0.88))
+                    .p(px(s(18.0)))
+                    .rounded(px(9.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px((font_sz * 1.2).round()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(fg))
+                                    .child(self.tr("Import Calendar File").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(xs_sz))
+                                    .text_color(rgb(muted))
+                                    .child(format!("{file_name} ({total_items})")),
+                            ),
+                    )
+                    .child(preview)
+                    .when(!events.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(xs_sz))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(muted))
+                                        .child(self.tr("Import Into Calendar").to_string()),
+                                )
+                                .child(target_row),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pt(px(s(6.0)))
+                            .border_t_1()
+                            .border_color(rgb(hairline))
+                            .flex()
+                            .justify_end()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("ics-import-cancel")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.close_modal();
+                                            this.drain_pending_ics_if_idle(cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Cancel").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("ics-import-confirm")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(14.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(accent))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.confirm_import_ics(cx);
+                                        }),
+                                    )
+                                    .child(self.tr("Import").to_string()),
                             ),
                     )
             }
@@ -6035,7 +9294,12 @@ impl CalendarView {
         s: &impl Fn(f32) -> f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let selected_date = CivilDate::parse(&self.event_draft.date_str);
+        let selected_date = if self.event_picker == EventPicker::EndDate {
+            CivilDate::parse(&self.event_draft.end_date_str)
+                .or_else(|| CivilDate::parse(&self.event_draft.date_str))
+        } else {
+            CivilDate::parse(&self.event_draft.date_str)
+        };
         let grid = CivilDate::month_grid_42(self.picker_year, self.picker_month);
         let title = self
             .catalog
@@ -6232,13 +9496,16 @@ impl CalendarView {
             .unwrap_or(CivilTime { hour: 14, minute: 0 });
         let cur_end = CivilTime::parse(&self.event_draft.end_str)
             .unwrap_or(CivilTime { hour: 15, minute: 0 });
+        let cur_start_d = CivilDate::parse(&self.event_draft.date_str).unwrap_or(self.focus_date);
+        let cur_end_d = CivilDate::parse(&self.event_draft.end_date_str).unwrap_or(cur_start_d);
+        let is_multi_day = cur_end_d > cur_start_d;
         let active_t = if is_end { cur_end } else { cur_start };
         let label = if is_end {
             self.tr("End")
         } else {
             self.tr("Start")
         };
-        let dur_label = format_duration_compact(cur_start, cur_end);
+        let dur_label = format_duration_compact_dates(cur_start_d, cur_start, cur_end_d, cur_end);
 
         let mut panel = div()
             .p(px(s(10.0)))
@@ -6362,7 +9629,7 @@ impl CalendarView {
             for col_idx in 0..6u8 {
                 let h = row_idx * 6 + col_idx;
                 let selected = active_t.hour == h;
-                let earlier = is_end && h < cur_start.hour;
+                let earlier = is_end && !is_multi_day && h < cur_start.hour;
                 let target_t = CivilTime {
                     hour: h,
                     minute: active_t.minute,
@@ -6574,6 +9841,7 @@ mod tests {
                 initial_date: Some(today),
                 initial_view: CalendarViewMode::Week,
                 demo_mode: false,
+                ..CalendarLaunchConfig::default()
             };
             let passed_win = passed_app.clone();
             let open_task = cx.open_window(
@@ -6605,13 +9873,14 @@ mod tests {
 
                 draw(cx);
 
-                // 1. Inspector "Edit Event" button opens edit modal and saves edits
-                dispatch(cx, mouse_down(MouseButton::Left, 865.0, 632.0));
+                // 1. Inspector "Edit" button opens edit modal and saves edits
+                dispatch(cx, mouse_down(MouseButton::Left, 845.0, 632.0));
                 let _ = handle.update(cx, |view, _, cx| {
                     assert_eq!(
                         view.modal,
                         ActiveModal::EditEvent {
-                            editing_uid: Some("ev-late-test".to_string())
+                            editing_uid: Some("ev-late-test".to_string()),
+                            single_occurrence: None,
                         }
                     );
                     view.event_draft.title = "Edited Late Test".to_string();
@@ -6625,13 +9894,15 @@ mod tests {
                 draw(cx);
 
                 // 2. Inspector "Delete" button opens ConfirmDelete warning (does NOT delete immediately)
-                dispatch(cx, mouse_down(MouseButton::Left, 955.0, 632.0));
+                dispatch(cx, mouse_down(MouseButton::Left, 910.0, 632.0));
                 let _ = handle.update(cx, |view, _, _| {
                     assert_eq!(
                         view.modal,
                         ActiveModal::ConfirmDelete {
                             uid: "ev-late-test".to_string(),
                             title: "Edited Late Test".to_string(),
+                            occurrence_date: Some(today),
+                            is_recurring: false,
                         }
                     );
                     assert_eq!(view.workspace.events.len(), 2);
@@ -6647,12 +9918,13 @@ mod tests {
                 // 3. Top Menu Bar "Edit" -> "Edit Event" & "Edit" -> "Delete"
                 dispatch(cx, mouse_down(MouseButton::Left, 48.0, 10.0));
                 draw(cx);
-                dispatch(cx, mouse_down(MouseButton::Left, 65.0, 35.0));
+                dispatch(cx, mouse_down(MouseButton::Left, 65.0, 88.0));
                 let _ = handle.update(cx, |view, _, _| {
                     assert_eq!(
                         view.modal,
                         ActiveModal::EditEvent {
-                            editing_uid: Some("ev-late-test".to_string())
+                            editing_uid: Some("ev-late-test".to_string()),
+                            single_occurrence: None,
                         }
                     );
                     view.close_modal();
@@ -6661,7 +9933,7 @@ mod tests {
 
                 dispatch(cx, mouse_down(MouseButton::Left, 48.0, 10.0));
                 draw(cx);
-                dispatch(cx, mouse_down(MouseButton::Left, 65.0, 106.0));
+                dispatch(cx, mouse_down(MouseButton::Left, 65.0, 158.0));
                 let _ = handle.update(cx, |view, _, _| {
                     assert!(matches!(view.modal, ActiveModal::ConfirmDelete { .. }));
                     view.close_modal();
@@ -6680,7 +9952,8 @@ mod tests {
                     assert_eq!(
                         view.modal,
                         ActiveModal::EditEvent {
-                            editing_uid: Some("ev-late-test".to_string())
+                            editing_uid: Some("ev-late-test".to_string()),
+                            single_occurrence: None,
                         }
                     );
                     view.close_modal();
@@ -6796,6 +10069,7 @@ mod tests {
                 initial_date: Some(today),
                 initial_view: CalendarViewMode::Week,
                 demo_mode: false,
+                ..CalendarLaunchConfig::default()
             };
             let passed_win = passed_app.clone();
             let open_task = cx.open_window(
@@ -6991,6 +10265,7 @@ mod tests {
                 initial_date: Some(tue),
                 initial_view: CalendarViewMode::Week,
                 demo_mode: false,
+                ..CalendarLaunchConfig::default()
             };
             let passed_win = passed_app.clone();
             let open_task = cx.open_window(
@@ -7117,6 +10392,7 @@ mod tests {
                 initial_date: Some(tue),
                 initial_view: CalendarViewMode::Week,
                 demo_mode: false,
+                ..CalendarLaunchConfig::default()
             };
             let passed_win = passed_app.clone();
             let open_task = cx.open_window(
@@ -7177,7 +10453,13 @@ mod tests {
                 dispatch(cx, mouse_up(MouseButton::Left, wed_x, y_1130));
                 draw(cx);
                 let _ = handle.update(cx, |view, _, cx| {
-                    assert_eq!(view.modal, ActiveModal::EditEvent { editing_uid: None });
+                    assert_eq!(
+                        view.modal,
+                        ActiveModal::EditEvent {
+                            editing_uid: None,
+                            single_occurrence: None,
+                        }
+                    );
                     assert_eq!(view.event_draft.date_str, "2026-12-30");
                     assert_eq!(view.event_draft.start_str, "10:00");
                     assert_eq!(view.event_draft.end_str, "11:30");
@@ -7195,7 +10477,13 @@ mod tests {
                 dispatch(cx, mouse_up(MouseButton::Left, thu_x, y_1345));
                 draw(cx);
                 let _ = handle.update(cx, |view, _, cx| {
-                    assert_eq!(view.modal, ActiveModal::EditEvent { editing_uid: None });
+                    assert_eq!(
+                        view.modal,
+                        ActiveModal::EditEvent {
+                            editing_uid: None,
+                            single_occurrence: None,
+                        }
+                    );
                     assert_eq!(view.event_draft.date_str, "2026-12-31");
                     assert_eq!(view.event_draft.start_str, "13:45");
                     assert_eq!(view.event_draft.end_str, "15:00");
@@ -7284,6 +10572,7 @@ mod tests {
                 initial_date: Some(today),
                 initial_view: CalendarViewMode::Week,
                 demo_mode: false,
+                ..CalendarLaunchConfig::default()
             };
             let passed_win = passed_app.clone();
             let open_task = cx.open_window(
@@ -7452,6 +10741,280 @@ mod tests {
                 .iter()
                 .any(|e| e.title == "Release Freeze" && e.all_day)
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pillars_1_2_3_end_to_end_ui_flows() {
+        let tmp = std::env::temp_dir().join(format!("renku_cal_pillars_ui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = CalendarStore::new(tmp.clone());
+        let mut ws = CalendarWorkspace::new_default();
+        let today = CivilDate::new(2026, 12, 29).unwrap();
+
+        // Add a remote account to verify Manage Accounts -> Remove Account
+        ws.accounts.push(CalendarAccount {
+            id: "acc-ic-rm".to_string(),
+            provider: AccountProvider::AppleIcloud,
+            display_name: "Test iCloud".to_string(),
+            username: "test@icloud.com".to_string(),
+            server_url: "https://caldav.icloud.com/".to_string(),
+            oauth_client_id: String::new(),
+            sync_tasks: false,
+            last_sync_unix: 1_798_000_000,
+            last_sync_error: None,
+        });
+
+        // Recurring event with attendee & meeting link
+        let mut rec = CalendarEvent::new(
+            "cal-personal",
+            "Weekly Sync",
+            today,
+            CivilTime::new(10, 0).unwrap(),
+            today,
+            CivilTime::new(11, 0).unwrap(),
+        )
+        .unwrap();
+        rec.uid = "rec-sync-1".to_string();
+        rec.rrule = Some(RecurrenceRule::daily());
+        rec.meeting_url = Some("https://meet.google.com/abc-defg-hij".to_string());
+        rec.attendees.push(renku_calendar_core::model::EventAttendee {
+            email: "me@example.com".to_string(),
+            name: "Me".to_string(),
+            status: AttendeeStatus::NeedsAction,
+            is_self: true,
+        });
+        ws.events.push(rec);
+
+        // Dated task on today
+        let mut task = TaskItem::new("list-inbox", "Verify Grid Pill").unwrap();
+        task.uid = "task-grid-1".to_string();
+        task.due_date = Some(today);
+        ws.tasks.push(task);
+        store.save_workspace(&ws).unwrap();
+
+        // External .ics file for Import Preview modal
+        let ics_path = tmp.join("external_invite.ics");
+        std::fs::write(
+            &ics_path,
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ext-ics-1\r\nDTSTART:20261230T150000Z\r\nDTEND:20261230T160000Z\r\nSUMMARY:Imported Invite\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        .unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let data_dir = tmp.clone();
+        let ics_for_test = ics_path.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1080.0), px(660.0)), cx);
+            let cfg = CalendarLaunchConfig {
+                data_dir: Some(data_dir),
+                initial_date: Some(today),
+                initial_view: CalendarViewMode::Week,
+                ..CalendarLaunchConfig::default()
+            };
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| CalendarView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                draw(cx);
+
+                // 1. Multi-day event with End Date + IANA Timezone + Undo/Redo
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.open_new_event_modal_at(today, 14, cx);
+                    v.event_draft.title = "Conference Trip".to_string();
+                    v.event_draft.end_date_str = today.add_days(2).to_iso();
+                    v.event_draft.tzid = Some("Europe/Paris".to_string());
+                    v.commit_event_draft(cx);
+                    let created = v
+                        .workspace
+                        .events
+                        .iter()
+                        .find(|e| e.title == "Conference Trip")
+                        .expect("multi-day event created");
+                    assert_eq!(created.end_date, today.add_days(2));
+                    assert_eq!(created.tzid.as_deref(), Some("Europe/Paris"));
+
+                    // Undo removes it, Redo restores it
+                    v.dispatch_cmd(CalCmd::Undo, cx);
+                    assert!(
+                        !v.workspace
+                            .events
+                            .iter()
+                            .any(|e| e.title == "Conference Trip")
+                    );
+                    v.dispatch_cmd(CalCmd::Redo, cx);
+                    assert!(
+                        v.workspace
+                            .events
+                            .iter()
+                            .any(|e| e.title == "Conference Trip")
+                    );
+                });
+                draw(cx);
+
+                // 2. Recurring event RSVP + single-occurrence delete (EXDATE) + single-occurrence edit
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.selected_event_uid = Some("rec-sync-1".to_string());
+                    v.selected_occurrence_date = Some(today.add_days(1));
+                    v.set_selected_rsvp(AttendeeStatus::Accepted, cx);
+                    assert_eq!(
+                        v.workspace.event_by_uid("rec-sync-1").unwrap().attendees[0].status,
+                        AttendeeStatus::Accepted
+                    );
+
+                    // Delete only Dec 30 occurrence via EXDATE
+                    v.request_delete_selected(cx);
+                    assert!(matches!(
+                        v.modal,
+                        ActiveModal::ConfirmDelete {
+                            is_recurring: true,
+                            ..
+                        }
+                    ));
+                    v.confirm_delete_event_scoped(true, cx);
+                    assert!(
+                        v.workspace
+                            .event_by_uid("rec-sync-1")
+                            .unwrap()
+                            .exdates
+                            .contains(&today.add_days(1))
+                    );
+
+                    // Edit only Dec 31 occurrence -> detaches override event
+                    v.selected_event_uid = Some("rec-sync-1".to_string());
+                    v.selected_occurrence_date = Some(today.add_days(2));
+                    v.open_edit_event_modal(cx);
+                    assert!(matches!(v.modal, ActiveModal::RecurringEditChoice { .. }));
+                    let parent = v.workspace.event_by_uid("rec-sync-1").unwrap().clone();
+                    v.open_edit_event_modal_direct(parent, Some(today.add_days(2)), cx);
+                    v.event_draft.title = "Special Sync".to_string();
+                    v.commit_event_draft(cx);
+                    assert!(
+                        v.workspace
+                            .events
+                            .iter()
+                            .any(|e| e.title == "Special Sync" && e.rrule.is_none())
+                    );
+                });
+                draw(cx);
+
+                // 3. Local Calendar Create -> Rename/Recolor -> Delete + Manage Accounts -> Remove
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.open_local_calendar_modal(None, cx);
+                    v.cal_draft_name = "Hobby".to_string();
+                    v.cal_draft_color = 0x8F5FD3;
+                    v.commit_local_calendar_draft(cx);
+                    let cid = v
+                        .workspace
+                        .calendars
+                        .iter()
+                        .find(|c| c.name == "Hobby")
+                        .expect("local cal created")
+                        .id
+                        .clone();
+                    v.open_local_calendar_modal(Some(cid.clone()), cx);
+                    v.cal_draft_name = "Hobbies".to_string();
+                    v.commit_local_calendar_draft(cx);
+                    assert!(v.workspace.calendars.iter().any(|c| c.name == "Hobbies"));
+                    v.modal = ActiveModal::ConfirmDeleteCalendar {
+                        calendar_id: cid,
+                        name: "Hobbies".to_string(),
+                    };
+                    v.confirm_delete_local_calendar(cx);
+                    assert!(!v.workspace.calendars.iter().any(|c| c.name == "Hobbies"));
+
+                    v.open_manage_accounts_modal(cx);
+                    assert_eq!(v.modal, ActiveModal::ManageAccounts);
+                    // Reconnecting an existing account must update it in place (never create a duplicate)
+                    let acc_cnt_before = v.workspace.accounts.len();
+                    v.reconnect_account("acc-ic-rm", cx);
+                    assert_eq!(
+                        v.account_draft.reconnecting_account_id.as_deref(),
+                        Some("acc-ic-rm")
+                    );
+                    v.account_draft.display_name = "Test iCloud Reconnected".to_string();
+                    v.commit_add_account(cx);
+                    assert_eq!(v.workspace.accounts.len(), acc_cnt_before);
+                    assert_eq!(
+                        v.workspace.account_by_id("acc-ic-rm").unwrap().display_name,
+                        "Test iCloud Reconnected"
+                    );
+
+                    // Overnight multi-day event time picker must allow 06:00 end time when end_date > start_date
+                    v.open_new_event_modal(cx);
+                    v.event_draft.date_str = "2026-12-30".to_string();
+                    v.event_draft.end_date_str = "2026-12-31".to_string();
+                    v.event_draft.start_str = "22:00".to_string();
+                    v.pick_event_time(true, CivilTime { hour: 6, minute: 0 }, cx);
+                    assert_eq!(v.event_draft.end_str, "06:00");
+                    assert!(COMMON_TIMEZONES.contains(&"Asia/Tokyo"));
+                    v.close_modal();
+
+                    v.open_manage_accounts_modal(cx);
+                    v.modal = ActiveModal::ConfirmRemoveAccount {
+                        account_id: "acc-ic-rm".to_string(),
+                        name: "Test iCloud Reconnected".to_string(),
+                    };
+                    v.confirm_remove_account(cx);
+                    assert!(v.workspace.account_by_id("acc-ic-rm").is_none());
+                    v.close_modal();
+                });
+                draw(cx);
+
+                // 4. .ics Import Preview modal & Tasks toggle + completion on grid
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.open_ics_import_preview(&ics_for_test, cx);
+                    assert!(matches!(v.modal, ActiveModal::ImportIcs { .. }));
+                    v.confirm_import_ics(cx);
+                    assert!(
+                        v.workspace
+                            .events
+                            .iter()
+                            .any(|e| e.title == "Imported Invite")
+                    );
+
+                    v.toggle_task_completion("task-grid-1", cx);
+                    assert!(v.workspace.task_by_uid("task-grid-1").unwrap().completed);
+                    v.dispatch_cmd(CalCmd::ToggleShowTasks, cx);
+                    assert!(!v.show_tasks_on_grid);
+                });
+                draw(cx);
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "pillars 1-3 headless GPUI test must finish");
+        let reloaded = store.load_workspace().unwrap();
+        assert!(reloaded.events.iter().any(|e| e.title == "Imported Invite"));
+        assert!(reloaded.events.iter().any(|e| e.title == "Conference Trip"));
+        assert!(reloaded.events.iter().any(|e| e.title == "Special Sync"));
+        assert!(reloaded.task_by_uid("task-grid-1").unwrap().completed);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

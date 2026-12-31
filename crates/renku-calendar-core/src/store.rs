@@ -184,7 +184,44 @@ impl CalendarStore {
         Ok(())
     }
 
+    /// Returns a lightweight change stamp (mtime + size hash) of `index.json` and `.ics`
+    /// files so the open Calendar GUI can hot-reload external writes from `renku-remindersd`
+    /// or `Tasks`.
+    pub fn workspace_stamp(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        let mut probe_file = |p: &Path| {
+            if let Ok(m) = std::fs::symlink_metadata(p) {
+                mix(&mut h, m.len());
+                if let Ok(t) = m.modified()
+                    && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
+                {
+                    mix(&mut h, d.as_secs());
+                    mix(&mut h, u64::from(d.subsec_nanos()));
+                }
+            }
+        };
+        probe_file(&self.root.join("index.json"));
+        for sub in ["calendars", "tasks"] {
+            let dir = self.root.join(sub);
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                paths.sort();
+                for p in paths {
+                    if p.extension().and_then(|e| e.to_str()) == Some("ics") {
+                        probe_file(&p);
+                    }
+                }
+            }
+        }
+        h
+    }
+
     fn write_calendar_ics_files(&self, ws: &CalendarWorkspace) -> Result<(), String> {
+        let mut expected = std::collections::HashSet::new();
         for cal in &ws.calendars {
             let evs: Vec<&CalendarEvent> = ws
                 .events
@@ -192,24 +229,45 @@ impl CalendarStore {
                 .filter(|e| e.calendar_id == cal.id)
                 .collect();
             let ics = serialize_ics(&cal.name, &evs, &[]);
-            let p = self
-                .root
-                .join("calendars")
-                .join(format!("{}.ics", sanitize_id_filename(&cal.id)));
+            let fname = format!("{}.ics", sanitize_id_filename(&cal.id));
+            let p = self.root.join("calendars").join(&fname);
             atomic_write_file(&p, ics.as_bytes(), 0o600, true)?;
+            expected.insert(fname);
+        }
+        if let Ok(rd) = std::fs::read_dir(self.root.join("calendars")) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("ics")
+                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && !expected.contains(name)
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
         }
         Ok(())
     }
 
     fn write_task_ics_files(&self, ws: &CalendarWorkspace) -> Result<(), String> {
+        let mut expected = std::collections::HashSet::new();
         for list in &ws.task_lists {
             let ts: Vec<&TaskItem> = ws.tasks.iter().filter(|t| t.list_id == list.id).collect();
             let ics = serialize_ics(&list.name, &[], &ts);
-            let p = self
-                .root
-                .join("tasks")
-                .join(format!("{}.ics", sanitize_id_filename(&list.id)));
+            let fname = format!("{}.ics", sanitize_id_filename(&list.id));
+            let p = self.root.join("tasks").join(&fname);
             atomic_write_file(&p, ics.as_bytes(), 0o600, true)?;
+            expected.insert(fname);
+        }
+        if let Ok(rd) = std::fs::read_dir(self.root.join("tasks")) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("ics")
+                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && !expected.contains(name)
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
         }
         Ok(())
     }
@@ -367,6 +425,10 @@ impl CalendarStore {
                 if all.len() == before {
                     return Ok(());
                 }
+                if all.is_empty() {
+                    secure_delete_file(&self.root.join("credentials.json"));
+                    return Ok(());
+                }
                 let bundle = CredentialBundle {
                     version: 1,
                     credentials: all,
@@ -385,6 +447,46 @@ impl CalendarStore {
         }
     }
 
+    /// Completely purges an account's stored credentials from RenkuPasswords and/or disk,
+    /// including provider-global slots (`icloud/primary` + `icloud.json`, `google/tokens` +
+    /// `tokens.json`) when no other account of the same provider remains.
+    /// Returns `Err` (fail-closed) if RenkuPasswords is locked so callers can abort account removal.
+    pub fn purge_account_credentials(
+        &self,
+        account_id: &str,
+        provider: crate::model::AccountProvider,
+        has_remaining_same_provider: bool,
+    ) -> Result<(), String> {
+        self.delete_credential(account_id)?;
+        if has_remaining_same_provider {
+            return Ok(());
+        }
+        match provider {
+            crate::model::AccountProvider::AppleIcloud => {
+                match probe_keychain(Some(&self.root)) {
+                    KeychainState::Unlocked(kc) => {
+                        kc.delete("icloud/primary")?;
+                    }
+                    KeychainState::Locked(msg) => return Err(msg),
+                    KeychainState::Unavailable => {}
+                }
+                secure_delete_file(&self.root.join("icloud.json"));
+            }
+            crate::model::AccountProvider::GoogleCalendar => {
+                match probe_keychain(Some(&self.root)) {
+                    KeychainState::Unlocked(kc) => {
+                        kc.delete("google/tokens")?;
+                    }
+                    KeychainState::Locked(msg) => return Err(msg),
+                    KeychainState::Unavailable => {}
+                }
+                secure_delete_file(&self.root.join("tokens.json"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Imports an external `.ics` file into `calendar_id` and `list_id` (scoping upserts
     /// per calendar/list so untrusted feeds cannot hijack items in other calendars).
     pub fn import_ics_file(
@@ -399,24 +501,35 @@ impl CalendarStore {
         let mut ev_added = 0usize;
         let mut task_added = 0usize;
 
-        for ev in parsed.events {
+        for mut ev in parsed.events {
+            // External .ics files must never inject remote CalDAV/Google hrefs, etags, or internal task links.
+            ev.remote_href.clear();
+            ev.etag.clear();
+            ev.linked_task_id = None;
             if let Some(existing) = ws
                 .events
                 .iter_mut()
                 .find(|e| e.calendar_id == ev.calendar_id && e.uid == ev.uid)
             {
+                ev.remote_href = existing.remote_href.clone();
+                ev.etag = existing.etag.clone();
                 *existing = ev;
             } else {
                 ws.events.push(ev);
                 ev_added += 1;
             }
         }
-        for t in parsed.tasks {
+        for mut t in parsed.tasks {
+            t.remote_href.clear();
+            t.etag.clear();
+            t.linked_event_id = None;
             if let Some(existing) = ws
                 .tasks
                 .iter_mut()
                 .find(|x| x.list_id == t.list_id && x.uid == t.uid)
             {
+                t.remote_href = existing.remote_href.clone();
+                t.etag = existing.etag.clone();
                 *existing = t;
             } else {
                 ws.tasks.push(t);

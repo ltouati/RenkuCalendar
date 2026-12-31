@@ -458,7 +458,7 @@ pub fn secure_delete_file(path: &Path) {
 
 /// Verifies that an executable helper binary is a real regular file (not a symlink),
 /// not group/world-writable (`mode & 0o022 == 0`), and owned by root (`uid 0`) or the current user.
-pub(crate) fn verify_trusted_executable(path: &Path) -> bool {
+pub fn verify_trusted_executable(path: &Path) -> bool {
     let Ok(my_uid) = current_effective_uid() else {
         return false;
     };

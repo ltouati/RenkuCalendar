@@ -230,6 +230,92 @@ pub fn sanitize_id_filename(raw: &str) -> String {
     format!("{prefix}-{}", stable_hash_hex(raw))
 }
 
+/// Acquires a per-data-dir private advisory lockfile (`.renku-calendar.lock`, `0o600`,
+/// `O_CREAT|O_EXCL|O_NOFOLLOW`) with stale-lock recovery (45s) to serialize multi-process
+/// read-modify-write operations between `Calendar`, `Tasks`, and `renku-remindersd`.
+pub struct DataDirLock {
+    path: PathBuf,
+}
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn acquire_data_dir_lock(data_dir: &Path) -> Result<DataDirLock, String> {
+    ensure_private_dir(data_dir)?;
+    let lock_path = data_dir.join(".renku-calendar.lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&lock_path) {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                return Ok(DataDirLock { path: lock_path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Recover stale lockfiles left by crashed processes (>45s old)
+                if let Ok(meta) = fs::symlink_metadata(&lock_path)
+                    && !meta.file_type().is_symlink()
+                    && let Ok(modified) = meta.modified()
+                    && modified
+                        .elapsed()
+                        .is_ok_and(|age| age > std::time::Duration::from_secs(45))
+                {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("timed out waiting for lock {}", lock_path.display()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed acquiring lock {}: {e}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+}
+
+/// Reads an HTTP response body from `reqwest::Response` enforcing a strict upper bound
+/// (`max_bytes`) on both declared `Content-Length` and streamed chunks to prevent OOM DoS.
+pub async fn read_reqwest_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "HTTP response exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading HTTP response body: {}", e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "HTTP response exceeds maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
