@@ -45,6 +45,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "migrate-secrets"
             | "sync"
             | "mock-sync-server"
+            | "mock-passwords-server"
     )
 }
 
@@ -84,6 +85,7 @@ CLI Commands:
   migrate-secrets [--data-dir <DIR>]
   sync         [--data-dir <DIR>] [--account <ID>] [--json]
   mock-sync-server --port <PORT> [--duration-secs <N>]
+  mock-passwords-server --socket <PATH> --unlock-signal <FILE> [--duration-secs <N>]
   -h, --help                Show this help message"
     );
 }
@@ -157,6 +159,7 @@ pub fn run_cli(cmd: &str, args: &[String]) -> Result<(), String> {
         "migrate-secrets" => cmd_migrate_secrets(args),
         "sync" => cmd_sync(args),
         "mock-sync-server" => cmd_mock_sync_server(args),
+        "mock-passwords-server" => cmd_mock_passwords_server(args),
         other => Err(format!("unknown command '{other}'")),
     }
 }
@@ -761,6 +764,121 @@ fn cmd_mock_sync_server(args: &[String]) -> Result<(), String> {
     println!("[OK] Mock CalDAV/iCloud/Google sync server listening on {}", server.base_url());
     std::thread::sleep(Duration::from_secs(duration_secs));
     server.stop();
+    Ok(())
+}
+
+fn cmd_mock_passwords_server(args: &[String]) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::Instant;
+
+    let p = ParsedArgs::parse(
+        args,
+        &["--socket", "--unlock-signal", "--duration-secs"],
+        &[],
+    )?;
+    let sock_path = PathBuf::from(p.val("--socket").ok_or("--socket is required")?);
+    let signal_path = PathBuf::from(
+        p.val("--unlock-signal")
+            .ok_or("--unlock-signal is required")?,
+    );
+    let duration_secs: u64 = p
+        .val("--duration-secs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30)
+        .clamp(1, 300);
+
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating socket dir {}: {e}", parent.display()))?;
+    }
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path)
+        .map_err(|e| format!("failed binding mock passwords socket: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed setting nonblocking socket: {e}"))?;
+
+    println!(
+        "[OK] Mock RenkuPasswords secret store listening on {}",
+        sock_path.display()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(duration_secs);
+    let mut entries: HashMap<String, serde_json::Value> = HashMap::new();
+    while Instant::now() < deadline {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut br = BufReader::new(match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                });
+                let mut line = String::new();
+                if br.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: serde_json::Value =
+                    serde_json::from_str(&line).unwrap_or_else(|_| serde_json::json!({}));
+                let op = req["op"].as_str().unwrap_or("");
+                let unlocked = signal_path.is_file();
+                let resp = match op {
+                    "status" => serde_json::json!({
+                        "ok": true, "unlocked": unlocked, "vault": "Personal", "pin_configured": true
+                    }),
+                    _ if !unlocked => serde_json::json!({
+                        "ok": false, "unlocked": false, "error": "Passwords vault is locked."
+                    }),
+                    "set" => {
+                        let k = format!(
+                            "{}/{}",
+                            req["app"].as_str().unwrap_or(""),
+                            req["key"].as_str().unwrap_or("")
+                        );
+                        entries.insert(k, req);
+                        serde_json::json!({ "ok": true, "unlocked": true, "found": true })
+                    }
+                    "get" => {
+                        let k = format!(
+                            "{}/{}",
+                            req["app"].as_str().unwrap_or(""),
+                            req["key"].as_str().unwrap_or("")
+                        );
+                        if let Some(v) = entries.get(&k) {
+                            serde_json::json!({
+                                "ok": true, "unlocked": true, "found": true,
+                                "title": v["title"], "username": v["username"],
+                                "url": v["url"], "secret": v["secret"],
+                                "secondary_secret": v["secondary_secret"],
+                                "metadata": v["metadata"]
+                            })
+                        } else {
+                            serde_json::json!({ "ok": true, "unlocked": true, "found": false })
+                        }
+                    }
+                    "delete" => {
+                        let k = format!(
+                            "{}/{}",
+                            req["app"].as_str().unwrap_or(""),
+                            req["key"].as_str().unwrap_or("")
+                        );
+                        let existed = entries.remove(&k).is_some();
+                        serde_json::json!({ "ok": true, "unlocked": true, "found": existed })
+                    }
+                    _ => serde_json::json!({ "ok": false, "error": "unknown op" }),
+                };
+                let mut out = resp.to_string();
+                out.push('\n');
+                let _ = stream.write_all(out.as_bytes());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = std::fs::remove_file(&sock_path);
     Ok(())
 }
 

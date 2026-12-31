@@ -607,6 +607,74 @@ EOF
   ! echo "$OPEN_JSON" | grep -q '"Disposable Task"'
 }
 
+case_passwords_vault_on_demand_unlock_prompt_and_sync() {
+  local VDATA="$WORK/vault_cal_data"
+  local PW_SOCK="$WORK/mock_passwords.sock"
+  local UNLOCK_SIG="$WORK/mock_passwords_unlocked"
+  local PROMPT_LOG="$WORK/mock_prompt_calls.log"
+  local PROMPT_BIN="$WORK/mock_unlock_prompt.sh"
+  rm -rf "$VDATA" "$PW_SOCK" "$UNLOCK_SIG" "$PROMPT_LOG" "$PROMPT_BIN"
+  mkdir -p "$VDATA"
+
+  # Executable mock Passwords --unlock-prompt binary: verifies exact args and unlocks daemon
+  cat > "$PROMPT_BIN" <<EOF
+#!/bin/sh
+echo "\$*" >> "$PROMPT_LOG"
+case "\$*" in
+  *"--unlock-prompt"*"--for-app RenkuCalendar"*)
+    touch "$UNLOCK_SIG"
+    exit 0
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+EOF
+  chmod +x "$PROMPT_BIN"
+
+  /boot/system/bin/renku-calendar mock-sync-server --port 18444 --duration-secs 30 > /tmp/cal_mock_srv2.log 2>&1 &
+  local SYNC_PID=$!
+  /boot/system/bin/renku-calendar mock-passwords-server \
+    --socket "$PW_SOCK" --unlock-signal "$UNLOCK_SIG" --duration-secs 30 > /tmp/cal_mock_pw.log 2>&1 &
+  local PW_PID=$!
+  for _ in $(seq 1 25); do [ -S "$PW_SOCK" ] && break; sleep 0.2; done
+  test -S "$PW_SOCK"
+
+  # 1. Vault starts locked -> icloud-auth must automatically pop --unlock-prompt --for-app RenkuCalendar
+  RENKU_PASSWORDS_SOCKET="$PW_SOCK" RENKU_PASSWORDS_BIN="$PROMPT_BIN" RENKU_PASSWORDS_NO_PROMPT=0 \
+    /boot/system/bin/renku-calendar icloud-auth --data-dir "$VDATA" \
+      --name "Apple iCloud Vault" --email "alex@icloud.com" \
+      --url "http://127.0.0.1:18444/icloud/" --password-env MOCK_ICLOUD_PASS
+
+  grep -q -- "--unlock-prompt --for-app RenkuCalendar" "$PROMPT_LOG"
+  # Secrets must live in Passwords vault (zero plaintext secret files on disk!)
+  test -f "$VDATA/.passwords_vault_active"
+  test ! -e "$VDATA/icloud.json"
+  test ! -e "$VDATA/credentials.json"
+
+  # 2. Subsequent sync uses the already-unlocked vault without prompting again
+  local CALLS_BEFORE
+  CALLS_BEFORE="$(wc -l < "$PROMPT_LOG")"
+  RENKU_PASSWORDS_SOCKET="$PW_SOCK" RENKU_PASSWORDS_BIN="$PROMPT_BIN" RENKU_PASSWORDS_NO_PROMPT=0 \
+    /boot/system/bin/renku-calendar sync --data-dir "$VDATA" --json | grep -q '"provider": "icloud"'
+  local CALLS_AFTER
+  CALLS_AFTER="$(wc -l < "$PROMPT_LOG")"
+  test "$CALLS_BEFORE" -eq "$CALLS_AFTER"
+
+  # 3. Relock daemon + simulate user clicking Cancel -> sync must fail without plaintext downgrade
+  rm -f "$UNLOCK_SIG"
+  local CANCEL_BIN="$WORK/mock_cancel_prompt.sh"
+  printf '#!/bin/sh\nexit 1\n' > "$CANCEL_BIN"
+  chmod +x "$CANCEL_BIN"
+  ! RENKU_PASSWORDS_SOCKET="$PW_SOCK" RENKU_PASSWORDS_BIN="$CANCEL_BIN" RENKU_PASSWORDS_NO_PROMPT=0 \
+    /boot/system/bin/renku-calendar sync --data-dir "$VDATA" >/dev/null 2>&1
+  test ! -e "$VDATA/icloud.json"
+  test ! -e "$VDATA/credentials.json"
+
+  kill "$PW_PID" "$SYNC_PID" 2>/dev/null || true
+  wait "$PW_PID" "$SYNC_PID" 2>/dev/null || true
+}
+
 e2e_run "Binaries, CLI --help, raw-secret rejection & SpotLight plugin" case_binaries_cli_and_spotlight
 e2e_run "Calendar CRUD, RRULE recurrence & RFC 5545 .ics import/export" case_calendar_crud_rrule_and_ics
 e2e_run "Live mock Google Calendar, Apple iCloud CalDAV (VEVENT+VTODO) & ICS sync" case_live_mock_google_icloud_caldav_sync
@@ -619,3 +687,4 @@ e2e_run "Calendar Edit Event & Delete Event confirmation warning + ICS persisten
 e2e_run "Calendar global Search jump, Day/Month/Year views, Repeat & Alert persistence" case_calendar_search_views_repeat_and_visibility
 e2e_run "Tasks GUI Today (Light EN & Dark FR) & interactive Quick-Add persistence" case_tasks_gui_light_dark_and_quick_add
 e2e_run "Tasks interactive New/Edit, Subtasks, Priority, Complete, Add List & Confirm-Delete VTODO persistence" case_tasks_interactive_crud_lists_subtasks_and_confirm_delete
+e2e_run "RenkuPasswords on-demand --unlock-prompt, vault-only iCloud sync & locked-vault guard" case_passwords_vault_on_demand_unlock_prompt_and_sync
