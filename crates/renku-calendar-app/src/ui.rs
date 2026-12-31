@@ -197,10 +197,13 @@ struct EventDraft {
     tzid: Option<String>,
     attendees: Vec<EventAttendee>,
     attendee_input: String,
+    attendee_error: Option<String>,
 }
 
 const RSVP_GREEN: u32 = 0x2EA056;
-const RSVP_AMBER: u32 = 0xD98A00;
+const RSVP_AMBER_BTN: u32 = 0xB87300;
+const RSVP_AMBER_TEXT_LIGHT: u32 = 0xA86400;
+const RSVP_AMBER_TEXT_DARK: u32 = 0xF2B84B;
 const RSVP_AMBER_BAR: u32 = 0xE6A117;
 const RSVP_RED: u32 = 0xDC4C46;
 
@@ -289,13 +292,16 @@ fn rsvp_grid_badge(
     bg_canvas: u32,
     dark: bool,
     xs_sz: f32,
+    top_align: bool,
     s: &impl Fn(f32) -> f32,
 ) -> Option<gpui::Div> {
     let status = badge?;
     let sz = s(13.0);
+    let top_nudge = if top_align { px(1.5) } else { px(0.0) };
     match status {
         AttendeeStatus::Tentative => Some(
             div()
+                .mt(top_nudge)
                 .w(px(sz))
                 .h(px(sz))
                 .flex_shrink_0()
@@ -311,6 +317,7 @@ fn rsvp_grid_badge(
         ),
         AttendeeStatus::Declined => Some(
             div()
+                .mt(top_nudge)
                 .w(px(sz))
                 .h(px(sz))
                 .flex_shrink_0()
@@ -327,6 +334,7 @@ fn rsvp_grid_badge(
         ),
         AttendeeStatus::NeedsAction => Some(
             div()
+                .mt(top_nudge)
                 .w(px(sz))
                 .h(px(sz))
                 .flex_shrink_0()
@@ -1057,6 +1065,7 @@ impl CalendarView {
             tzid: None,
             attendees: Vec::new(),
             attendee_input: String::new(),
+            attendee_error: None,
         };
         self.picker_year = date.year;
         self.picker_month = date.month;
@@ -1222,6 +1231,7 @@ impl CalendarView {
             tzid: ev.tzid,
             attendees: ev.attendees,
             attendee_input: String::new(),
+            attendee_error: None,
         };
         self.modal = ActiveModal::EditEvent {
             editing_uid: Some(ev.uid),
@@ -1233,15 +1243,22 @@ impl CalendarView {
         cx.notify();
     }
 
+    fn scroll_modal_to_bottom(&self) {
+        self.modal_scroll
+            .set_offset(gpui::point(px(0.0), px(-10_000.0)));
+    }
+
     fn open_edit_attendees_modal(&mut self, cx: &mut Context<Self>) {
         self.open_edit_event_modal(cx);
         if matches!(self.modal, ActiveModal::EditEvent { .. }) {
             self.active_field = ActiveField::EvAttendee;
+            self.scroll_modal_to_bottom();
             cx.notify();
         }
     }
 
     fn add_draft_attendees_from_input(&mut self, cx: &mut Context<Self>) -> bool {
+        self.event_draft.attendee_error = None;
         let raw = self.event_draft.attendee_input.trim().to_string();
         if raw.is_empty() {
             return true;
@@ -1266,7 +1283,9 @@ impl CalendarView {
         for tok in &tokens {
             let Some(clean) = validate_attendee_email(tok) else {
                 let msg = self.tr("Enter a valid email address.").to_string();
-                self.show_toast(msg);
+                self.active_field = ActiveField::EvAttendee;
+                self.event_draft.attendee_error = Some(msg);
+                self.scroll_modal_to_bottom();
                 cx.notify();
                 return false;
             };
@@ -1306,8 +1325,10 @@ impl CalendarView {
         self.event_draft.attendee_input.clear();
         if !added_any && saw_dup {
             let msg = self.tr("Participant already added.").to_string();
-            self.show_toast(msg);
+            self.active_field = ActiveField::EvAttendee;
+            self.event_draft.attendee_error = Some(msg);
         }
+        self.scroll_modal_to_bottom();
         cx.notify();
         true
     }
@@ -3896,7 +3917,10 @@ impl CalendarView {
             ActiveField::EvEnd => self.event_draft.end_str.clear(),
             ActiveField::EvLocation => self.event_draft.location.clear(),
             ActiveField::EvNotes => self.event_draft.notes.clear(),
-            ActiveField::EvAttendee => self.event_draft.attendee_input.clear(),
+            ActiveField::EvAttendee => {
+                self.event_draft.attendee_input.clear();
+                self.event_draft.attendee_error = None;
+            }
             ActiveField::AccName => self.account_draft.display_name.clear(),
             ActiveField::AccUrl => self.account_draft.server_url.clear(),
             ActiveField::AccUser => self.account_draft.username.clear(),
@@ -3925,7 +3949,10 @@ impl CalendarView {
             ActiveField::EvEnd => self.event_draft.end_str.push_str(&clean),
             ActiveField::EvLocation => self.event_draft.location.push_str(&clean),
             ActiveField::EvNotes => self.event_draft.notes.push_str(&clean),
-            ActiveField::EvAttendee => self.event_draft.attendee_input.push_str(&clean),
+            ActiveField::EvAttendee => {
+                self.event_draft.attendee_input.push_str(&clean);
+                self.event_draft.attendee_error = None;
+            }
             ActiveField::AccName => self.account_draft.display_name.push_str(&clean),
             ActiveField::AccUrl => self.account_draft.server_url.push_str(&clean),
             ActiveField::AccUser => self.account_draft.username.push_str(&clean),
@@ -3964,6 +3991,7 @@ impl CalendarView {
             }
             ActiveField::EvAttendee => {
                 self.event_draft.attendee_input.pop();
+                self.event_draft.attendee_error = None;
             }
             ActiveField::AccName => {
                 self.account_draft.display_name.pop();
@@ -4669,9 +4697,9 @@ impl Render for CalendarView {
         if self.modal != ActiveModal::None {
             let vp_h: f32 = window.viewport_size().height.into();
             let max_modal_h = if vp_h.is_finite() && vp_h > 200.0 {
-                (vp_h * 0.88).max(300.0)
+                (vp_h * 0.92).max(300.0)
             } else {
-                580.0
+                600.0
             };
             root = root.child(self.render_modal(bg_card, bg_inspector, border, hairline, fg, muted, accent, danger, dark, font_sz, small_sz, xs_sz, max_modal_h, s, cx));
         }
@@ -5333,7 +5361,7 @@ impl CalendarView {
             card = card.left(px(2.0)).right(px(2.0));
         }
 
-        let badge = rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, s);
+        let badge = rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, true, s);
 
         card.rounded(px(5.0))
             .bg(rgb(rstyle.fill))
@@ -5402,7 +5430,7 @@ impl CalendarView {
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_start()
                             .gap(px(3.0))
                             .overflow_hidden()
                             .when_some(badge, |el, b| el.child(b))
@@ -5728,7 +5756,7 @@ impl CalendarView {
                 let grab_col_offset = (d.days_since_epoch() - occ.occurrence_date.days_since_epoch()).max(0);
                 let is_start = d == occ.occurrence_date || i == 0;
                 let badge = if is_start {
-                    rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, &s)
+                    rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, false, &s)
                 } else {
                     None
                 };
@@ -6191,7 +6219,7 @@ impl CalendarView {
                 dark,
                 false,
             );
-            let badge = rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, &s);
+            let badge = rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, false, &s);
             let uid = ev.uid.clone();
             let uid_r = ev.uid.clone();
             let occ_date = occ.occurrence_date;
@@ -6653,7 +6681,7 @@ impl CalendarView {
                             dark,
                             is_dragging_this,
                         );
-                        let badge = rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, &s);
+                        let badge = rsvp_grid_badge(rstyle.badge, color, bg_canvas, dark, xs_sz, false, &s);
                         let uid = ev.uid.clone();
                         let uid_r = ev.uid.clone();
                         cell = cell.child(
@@ -7047,11 +7075,16 @@ impl CalendarView {
 
         let is_read_only = self.workspace.is_event_read_only(&ev.uid);
         let self_status = self.workspace.event_self_rsvp(ev);
+        let rsvp_amber_text = if dark {
+            RSVP_AMBER_TEXT_DARK
+        } else {
+            RSVP_AMBER_TEXT_LIGHT
+        };
         let rsvp_pill = self_status.map(|st| {
             let (pill_fg, pill_bg) = match st {
                 AttendeeStatus::Accepted => (RSVP_GREEN, soft_tint_rgb(RSVP_GREEN, bg_card, dark)),
                 AttendeeStatus::Tentative => {
-                    (RSVP_AMBER, soft_tint_rgb(RSVP_AMBER_BAR, bg_card, dark))
+                    (rsvp_amber_text, soft_tint_rgb(RSVP_AMBER_BAR, bg_card, dark))
                 }
                 AttendeeStatus::Declined => (danger, soft_tint_rgb(danger, bg_card, dark)),
                 AttendeeStatus::NeedsAction => (muted, lerp_rgb(bg_card, border, 0.45)),
@@ -7256,7 +7289,7 @@ impl CalendarView {
             for att in ev.attendees.iter().take(6) {
                 let (dot_color, status_col) = match att.status {
                     AttendeeStatus::Accepted => (RSVP_GREEN, RSVP_GREEN),
-                    AttendeeStatus::Tentative => (RSVP_AMBER_BAR, RSVP_AMBER),
+                    AttendeeStatus::Tentative => (RSVP_AMBER_BAR, rsvp_amber_text),
                     AttendeeStatus::Declined => (danger, danger),
                     AttendeeStatus::NeedsAction => (muted, muted),
                 };
@@ -7316,14 +7349,32 @@ impl CalendarView {
             }
             if !is_read_only {
                 let rsvp_btns = [
-                    ("cal-rsvp-yes", AttendeeStatus::Accepted, "Accept", RSVP_GREEN),
-                    ("cal-rsvp-maybe", AttendeeStatus::Tentative, "Maybe", RSVP_AMBER),
-                    ("cal-rsvp-no", AttendeeStatus::Declined, "Decline", RSVP_RED),
+                    (
+                        "cal-rsvp-yes",
+                        AttendeeStatus::Accepted,
+                        "Accept",
+                        RSVP_GREEN,
+                        RSVP_GREEN,
+                    ),
+                    (
+                        "cal-rsvp-maybe",
+                        AttendeeStatus::Tentative,
+                        "Maybe",
+                        RSVP_AMBER_BTN,
+                        rsvp_amber_text,
+                    ),
+                    (
+                        "cal-rsvp-no",
+                        AttendeeStatus::Declined,
+                        "Decline",
+                        RSVP_RED,
+                        RSVP_RED,
+                    ),
                 ];
                 let mut rsvp_row = div().flex().gap(px(4.0));
-                for (bid, st, k, tone) in rsvp_btns {
+                for (bid, st, k, fill_tone, icon_tone) in rsvp_btns {
                     let active = self_status == Some(st);
-                    let icon_col = if active { 0xFFFFFF } else { tone };
+                    let icon_col = if active { 0xFFFFFF } else { icon_tone };
                     let mut btn = div()
                         .id(bid)
                         .flex_1()
@@ -7331,9 +7382,9 @@ impl CalendarView {
                         .h(px(s(24.0)))
                         .px(px(s(3.0)))
                         .rounded(px(4.0))
-                        .bg(rgb(if active { tone } else { bg_card }))
+                        .bg(rgb(if active { fill_tone } else { bg_card }))
                         .border_1()
-                        .border_color(rgb(if active { tone } else { border }))
+                        .border_color(rgb(if active { fill_tone } else { border }))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -7399,6 +7450,42 @@ impl CalendarView {
                     .child(rsvp_row);
             }
             details = details.child(att_box);
+        } else if !is_read_only {
+            details = details.child(
+                div()
+                    .px(px(s(10.0)))
+                    .py(px(s(8.0)))
+                    .rounded(px(7.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(xs_sz))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(fg))
+                            .child(self.tr("Participants").to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("cal-insp-add-attendees")
+                            .text_size(px((xs_sz * 0.92).round()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(accent))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.open_edit_attendees_modal(cx);
+                                }),
+                            )
+                            .child(self.tr("Add…").to_string()),
+                    ),
+            );
         }
 
         if !ev.notes.is_empty() {
@@ -8772,6 +8859,8 @@ impl CalendarView {
                         };
                         let att_is_placeholder =
                             !att_focused && self.event_draft.attendee_input.is_empty();
+                        let att_err = self.event_draft.attendee_error.clone();
+                        let att_has_err = att_err.is_some();
                         div()
                             .flex()
                             .flex_col()
@@ -8801,7 +8890,9 @@ impl CalendarView {
                                             .rounded(px(5.0))
                                             .bg(rgb(bg_card))
                                             .border_1()
-                                            .border_color(rgb(if att_focused {
+                                            .border_color(rgb(if att_has_err {
+                                                danger
+                                            } else if att_focused {
                                                 accent
                                             } else {
                                                 border
@@ -8822,6 +8913,7 @@ impl CalendarView {
                                                 cx.listener(|this, _ev, _w, cx| {
                                                     this.active_field = ActiveField::EvAttendee;
                                                     this.event_picker = EventPicker::None;
+                                                    this.scroll_modal_to_bottom();
                                                     cx.notify();
                                                 }),
                                             )
@@ -8853,7 +8945,50 @@ impl CalendarView {
                                             .child(self.tr("Add").to_string()),
                                     ),
                             )
+                            .when_some(att_err, |el, err_msg| {
+                                el.child(
+                                    div()
+                                        .text_size(px((xs_sz * 0.92).round()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(danger))
+                                        .child(err_msg),
+                                )
+                            })
                     });
+
+                let max_scroll_y: f32 = self.modal_scroll.max_offset().y.into();
+                let scroll_body = if max_scroll_y > 1.0 {
+                    let vp_h: f32 = self.modal_scroll.bounds().size.height.into();
+                    let track_h = vp_h.max(60.0);
+                    let total_h = track_h + max_scroll_y;
+                    let thumb_h = ((track_h / total_h) * track_h).clamp(24.0, track_h);
+                    let cur_y: f32 = (-self.modal_scroll.offset().y).into();
+                    let frac = (cur_y / max_scroll_y).clamp(0.0, 1.0);
+                    let thumb_top = frac * (track_h - thumb_h);
+                    let thumb_col = lerp_rgb(muted, border, if dark { 0.35 } else { 0.25 });
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .relative()
+                        .flex()
+                        .child(body_col.pr(px(s(8.0))))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(thumb_top))
+                                .right(px(0.0))
+                                .w(px(4.0))
+                                .h(px(thumb_h))
+                                .rounded(px(2.0))
+                                .bg(rgb(thumb_col)),
+                        )
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .flex()
+                        .child(body_col)
+                };
 
                 div()
                     .w(px(s(476.0)))
@@ -8867,7 +9002,7 @@ impl CalendarView {
                     .flex_col()
                     .gap(px(s(8.0)))
                     .child(header_bar)
-                    .child(body_col)
+                    .child(scroll_body)
                     .child(
                         div()
                             .flex_shrink_0()
@@ -11650,17 +11785,23 @@ mod tests {
                     v.event_draft.title = "Conference Trip".to_string();
                     v.event_draft.end_date_str = today.add_days(2).to_iso();
                     v.event_draft.tzid = Some("Europe/Paris".to_string());
-                    // Invalid email must be rejected cleanly
+                    // Invalid email must be rejected cleanly with inline error and focus on EvAttendee
                     v.event_draft.attendee_input = "not-an-email".to_string();
                     assert!(!v.add_draft_attendees_from_input(cx));
                     assert!(v.event_draft.attendees.is_empty());
-                    // Add two participants, reject duplicate, remove one, leave a third typed in input to auto-flush on Save
+                    assert_eq!(v.active_field, ActiveField::EvAttendee);
+                    assert!(v.event_draft.attendee_error.is_some());
+                    v.backspace_active_field();
+                    assert!(v.event_draft.attendee_error.is_none());
+                    // Add two participants, reject duplicate with inline error, remove one, leave a third typed in input to auto-flush on Save
                     v.event_draft.attendee_input = "alice@renku.dev, temp@renku.dev".to_string();
                     assert!(v.add_draft_attendees_from_input(cx));
                     assert_eq!(v.event_draft.attendees.len(), 2);
+                    assert!(v.event_draft.attendee_error.is_none());
                     v.event_draft.attendee_input = "ALICE@renku.dev".to_string();
                     assert!(v.add_draft_attendees_from_input(cx));
                     assert_eq!(v.event_draft.attendees.len(), 2);
+                    assert!(v.event_draft.attendee_error.is_some());
                     v.remove_draft_attendee(1, cx);
                     assert_eq!(v.event_draft.attendees.len(), 1);
                     v.event_draft.attendee_input = "bob@renku.dev".to_string();
