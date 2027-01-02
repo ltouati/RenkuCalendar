@@ -3,7 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    AppContext, Application, AsyncApp, Bounds, TitlebarOptions, WeakEntity, WindowBounds,
+    WindowOptions, px, size,
+};
 use gpui_renku::RenkuPlatform;
 use renku_calendar_app::cli::{is_cli_subcommand, print_help, run_cli};
 use renku_calendar_app::ui::{CalendarLaunchConfig, CalendarView, CalendarViewMode};
@@ -12,6 +15,7 @@ use renku_calendar_core::fs_util::validate_abs_path;
 use renku_calendar_core::i18n::Catalog;
 use renku_calendar_core::model::CALENDAR_APP_SIGNATURE;
 use renku_kit::HaikuTheme;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -164,11 +168,42 @@ fn main() -> ExitCode {
         }
     };
 
+    type OpenIcsTarget = Rc<RefCell<Option<(WeakEntity<CalendarView>, AsyncApp)>>>;
     let platform_for_app = platform.clone();
-    Application::with_platform(platform).run(move |cx| {
+    let open_ics_target: OpenIcsTarget = Rc::new(RefCell::new(None));
+    let pending_early_ics: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+    let open_ics_target_cb = open_ics_target.clone();
+    let pending_early_ics_cb = pending_early_ics.clone();
+
+    let app = Application::with_platform(platform);
+    app.on_open_urls(move |urls| {
+        let paths: Vec<PathBuf> = urls.into_iter().map(PathBuf::from).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let target = open_ics_target_cb.borrow().clone();
+        if let Some((weak_view, mut async_cx)) = target {
+            let _ = weak_view.update(&mut async_cx, |v, cx| {
+                v.handle_open_ics_paths(paths, cx);
+            });
+        } else {
+            pending_early_ics_cb.borrow_mut().extend(paths);
+        }
+    });
+
+    app.run(move |cx| {
         let mut initial_ics_files = ics_files;
         for raw_p in platform_for_app.poll_app_open_paths() {
             let p = PathBuf::from(raw_p);
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ics"))
+                && !initial_ics_files.contains(&p)
+            {
+                initial_ics_files.push(p);
+            }
+        }
+        for p in pending_early_ics.borrow_mut().drain(..) {
             if p.extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("ics"))
@@ -216,7 +251,6 @@ fn main() -> ExitCode {
             ..Default::default()
         };
 
-        let poller_platform = platform_for_app.clone();
         let cfg = CalendarLaunchConfig {
             data_dir,
             e2e_actions_path,
@@ -224,17 +258,21 @@ fn main() -> ExitCode {
             initial_view,
             demo_mode,
             initial_ics_files,
-            open_paths_poller: Some(Rc::new(move || {
-                poller_platform
-                    .poll_app_open_paths()
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .collect()
-            })),
+            open_paths_poller: None,
         };
+        let open_ics_target_win = open_ics_target.clone();
+        let pending_early_ics_win = pending_early_ics.clone();
         cx.open_window(options, move |window, cx| {
             window.set_rem_size(px(16.0 * ui_scale));
-            cx.new(|cx| CalendarView::new(theme, catalog, cfg, window, cx))
+            let entity = cx.new(|cx| CalendarView::new(theme, catalog, cfg, window, cx));
+            let weak = entity.downgrade();
+            let async_cx = cx.to_async();
+            *open_ics_target_win.borrow_mut() = Some((weak, async_cx));
+            let early: Vec<PathBuf> = pending_early_ics_win.borrow_mut().drain(..).collect();
+            if !early.is_empty() {
+                entity.update(cx, |v, cx| v.handle_open_ics_paths(early, cx));
+            }
+            entity
         })
         .detach();
     });

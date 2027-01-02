@@ -8,6 +8,7 @@
 
 use renku_calendar_core::datetime::today_utc;
 use renku_calendar_core::fs_util::{sanitize_display_text, validate_abs_path};
+use renku_calendar_core::i18n::Catalog;
 use renku_calendar_core::model::{TaskItem, default_data_dir};
 use renku_calendar_core::store::CalendarStore;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,15 @@ const APP_CALENDAR_PATH: &str = "/boot/system/apps/Calendar";
 const APP_TASKS_PATH: &str = "/boot/system/apps/Tasks";
 
 fn query_items(data_dir: &Path, query: &str) -> Vec<serde_json::Value> {
+    let catalog = Catalog::load_for_locale(None);
+    query_items_with_catalog(data_dir, query, &catalog)
+}
+
+fn query_items_with_catalog(
+    data_dir: &Path,
+    query: &str,
+    catalog: &Catalog,
+) -> Vec<serde_json::Value> {
     let store = CalendarStore::new(data_dir.to_path_buf());
     let Ok(ws) = store.load_workspace() else {
         return Vec::new();
@@ -33,9 +43,9 @@ fn query_items(data_dir: &Path, query: &str) -> Vec<serde_json::Value> {
         if !title.is_empty() {
             results.push(serde_json::json!({
                 "id": format!("add-task:{title}"),
-                "title": format!("Add Task: {title}"),
-                "subtitle": "Create in Renku Tasks (Today)",
-                "category": "Tasks",
+                "title": catalog.tr_fmt("Add Task: {title}", &[("{title}", &title)]),
+                "subtitle": catalog.tr("Create in Tasks (Today)"),
+                "category": catalog.tr("Tasks"),
                 "action": "add_task",
                 "payload": title
             }));
@@ -49,7 +59,7 @@ fn query_items(data_dir: &Path, query: &str) -> Vec<serde_json::Value> {
                 "id": format!("event:{}", ev.uid),
                 "title": ev.title,
                 "subtitle": format!("{} {} – {}", occ.occurrence_date, ev.start_time, ev.end_time),
-                "category": "Calendar",
+                "category": catalog.tr("Calendar"),
                 "action": "open_calendar"
             }));
             if results.len() >= 8 {
@@ -62,12 +72,12 @@ fn query_items(data_dir: &Path, query: &str) -> Vec<serde_json::Value> {
         if q.is_empty() || task.title.to_ascii_lowercase().contains(&q) {
             let due = task
                 .due_date
-                .map_or_else(|| "No due date".to_string(), |d| d.to_iso());
+                .map_or_else(|| catalog.tr("No due date").to_string(), |d| d.to_iso());
             results.push(serde_json::json!({
                 "id": format!("task:{}", task.uid),
                 "title": task.title,
-                "subtitle": format!("Task • Due {due}"),
-                "category": "Tasks",
+                "subtitle": catalog.tr_fmt("Task • Due {due}", &[("{due}", &due)]),
+                "category": catalog.tr("Tasks"),
                 "action": "open_tasks"
             }));
             if results.len() >= 12 {
@@ -213,11 +223,12 @@ fn main() {
     }
 
     if manifest {
+        let catalog = Catalog::load_for_locale(None);
         println!(
             "{}",
             serde_json::json!({
                 "id": "renku-calendar-tasks",
-                "name": "Calendar & Tasks",
+                "name": catalog.tr("Calendar & Tasks"),
                 "version": "0.1.0",
                 "triggers": ["cal", "calendar", "event", "task", "todo"]
             })
@@ -297,6 +308,30 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("spawn failed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spotlight_plugin_localizes_quick_add_and_tasks_via_catalog() {
+        let dir = std::env::temp_dir().join("renku_cal_spotlight_i18n_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = CalendarStore::new(dir.clone());
+        let mut ws = store.load_workspace().unwrap();
+        let task = TaskItem::new("list-inbox", "Préparer démo").unwrap();
+        ws.tasks.push(task);
+        store.save_tasks_domain(&ws).unwrap();
+
+        let fr = Catalog::load_for_locale(Some("fr"));
+        let quick = query_items_with_catalog(&dir, "todo Acheter du pain", &fr);
+        assert_eq!(quick[0]["title"], "Ajouter une tâche : Acheter du pain");
+        assert_eq!(quick[0]["subtitle"], "Créer dans Tâches (Aujourd’hui)");
+        assert_eq!(quick[0]["category"], "Tâches");
+
+        let listed = query_items_with_catalog(&dir, "Préparer", &fr);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["subtitle"], "Tâche • Échéance : Aucune échéance");
+        assert_eq!(listed[0]["category"], "Tâches");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

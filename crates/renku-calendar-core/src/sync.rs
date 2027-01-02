@@ -2542,8 +2542,7 @@ fn handle_mock_conn(mut stream: TcpStream, state: &mut MockServerState) {
                     "application/json",
                     r#"{"error":"unauthorized"}"#.to_string(),
                 )
-            } else {
-                let (cal_id, _, _) = parse_mock_google_path(p).unwrap();
+            } else if let Some((cal_id, _, _)) = parse_mock_google_path(p) {
                 let items: Vec<serde_json::Value> = state
                     .google_events
                     .iter()
@@ -2555,6 +2554,12 @@ fn handle_mock_conn(mut stream: TcpStream, state: &mut MockServerState) {
                     "application/json",
                     serde_json::json!({ "items": items }).to_string(),
                 )
+            } else {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"bad_request"}"#.to_string(),
+                )
             }
         }
         ("POST", p) if parse_mock_google_path(p).is_some() => {
@@ -2564,8 +2569,7 @@ fn handle_mock_conn(mut stream: TcpStream, state: &mut MockServerState) {
                     "application/json",
                     r#"{"error":"unauthorized"}"#.to_string(),
                 )
-            } else {
-                let (cal_id, ev_id_opt, is_move) = parse_mock_google_path(p).unwrap();
+            } else if let Some((cal_id, ev_id_opt, is_move)) = parse_mock_google_path(p) {
                 if is_move {
                     let dst_cal = p
                         .split_once("destination=")
@@ -2591,6 +2595,12 @@ fn handle_mock_conn(mut stream: TcpStream, state: &mut MockServerState) {
                     state.google_events.push((cal_id, val.clone()));
                     ("200 OK", "application/json", val.to_string())
                 }
+            } else {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"bad_request"}"#.to_string(),
+                )
             }
         }
         ("PATCH", p) if parse_mock_google_path(p).is_some() => {
@@ -2600,8 +2610,7 @@ fn handle_mock_conn(mut stream: TcpStream, state: &mut MockServerState) {
                     "application/json",
                     r#"{"error":"unauthorized"}"#.to_string(),
                 )
-            } else {
-                let (cal_id, ev_id_opt, _) = parse_mock_google_path(p).unwrap();
+            } else if let Some((cal_id, ev_id_opt, _)) = parse_mock_google_path(p) {
                 let ev_id = ev_id_opt.unwrap_or_default();
                 let patch: serde_json::Value =
                     serde_json::from_slice(&req_body).unwrap_or_else(|_| serde_json::json!({}));
@@ -2622,6 +2631,12 @@ fn handle_mock_conn(mut stream: TcpStream, state: &mut MockServerState) {
                 } else {
                     ("404 Not Found", "application/json", r#"{"error":"not_found"}"#.to_string())
                 }
+            } else {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"bad_request"}"#.to_string(),
+                )
             }
         }
         ("DELETE", p) if parse_mock_google_path(p).is_some() => {
@@ -2631,13 +2646,18 @@ fn handle_mock_conn(mut stream: TcpStream, state: &mut MockServerState) {
                     "application/json",
                     r#"{"error":"unauthorized"}"#.to_string(),
                 )
-            } else {
-                let (cal_id, ev_id_opt, _) = parse_mock_google_path(p).unwrap();
+            } else if let Some((cal_id, ev_id_opt, _)) = parse_mock_google_path(p) {
                 let ev_id = ev_id_opt.unwrap_or_default();
                 state.google_events.retain(|(c, v)| {
                     !(c == &cal_id && v.get("id").and_then(|x| x.as_str()) == Some(ev_id.as_str()))
                 });
                 ("204 No Content", "application/json", String::new())
+            } else {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"bad_request"}"#.to_string(),
+                )
             }
         }
         ("PROPFIND", "/dav/" | "/icloud/") if depth == "0" => {

@@ -42,10 +42,10 @@ ICS Subscription	Calendar		Abonnement ICS
 Add Account…	Calendar		Ajouter un compte…
 Add Calendar Account	Calendar		Ajouter un compte calendrier
 Connect Google Calendar, Apple iCloud, or any CalDAV server.	Calendar		Connectez Google Agenda, Apple iCloud ou un serveur CalDAV.
-Sign in with Google (OAuth 2.0) for events & calendars	Calendar		Connectez-vous avec Google pour vos calendriers et événements
-Connect via iCloud CalDAV with an app-specific password	Calendar		Connectez votre compte Apple avec un mot de passe spécifique
+Sign in with Google for your calendars and events	Calendar		Connectez-vous avec Google pour vos calendriers et événements
+Connect with your Apple Account and an app-specific password	Calendar		Connectez votre compte Apple avec un mot de passe spécifique
 Nextcloud, Fastmail, Radicale, Baïkal, or any CalDAV URL	Calendar		Nextcloud, Fastmail, Radicale, Baïkal ou toute URL CalDAV
-Read-only webcal:// or https:// .ics feed URL	Calendar		Lien de calendrier en lecture seule (.ics ou webcal)
+Subscribe to a public calendar link (.ics)	Calendar		S’abonner à un lien de calendrier public (.ics)
 Sync All Now	Calendar		Tout synchroniser
 Synced	Calendar		Synchronisé
 Syncing…	Calendar		Synchronisation…
@@ -56,19 +56,18 @@ Server URL	Calendar		URL du serveur
 Display Name	Calendar		Nom affiché
 Username / Email	Calendar		Identifiant / E-mail
 Password / Access Token	Calendar		Mot de passe / Jeton
-OAuth Client ID (optional)	Calendar		ID client OAuth (optionnel)
-OAuth Client Secret (optional)	Calendar		Secret client OAuth (optionnel)
+Advanced	Calendar		Avancé
+Custom Client ID (optional)	Calendar		ID client personnalisé (optionnel)
+Custom Client Secret (optional)	Calendar		Secret client personnalisé (optionnel)
 Sign in with Google	Calendar		Se connecter avec Google
 Signing in with Google…	Calendar		Connexion à Google…
 Google Client ID is required for browser sign-in.	Calendar		L’ID client Google est requis pour la connexion par navigateur.
 Google sign-in is not configured for this build.	Calendar		La connexion Google n’est pas configurée pour cette version.
-OAuth Client ID	Calendar		ID client OAuth
-OAuth Client Secret	Calendar		Secret client OAuth
-Opens your browser to sign in securely with Google (OAuth 2.0).	Calendar		Ouvre votre navigateur pour vous connecter en toute sécurité avec Google.
+Opens your browser to sign in securely with Google.	Calendar		Ouvre votre navigateur pour vous connecter en toute sécurité avec Google.
 App-Specific Password	Calendar		Mot de passe pour app
 Generate an app-specific password at account.apple.com.	Calendar		Générez un mot de passe pour application sur account.apple.com.
 Credentials are stored privately on this computer.	Calendar		Les identifiants sont stockés en privé sur cet ordinateur.
-Also sync Tasks (VTODO) with Tasks app	Calendar		Synchroniser aussi les tâches avec l’app Tâches
+Also sync tasks with the Tasks app	Calendar		Synchroniser aussi les tâches avec l’app Tâches
 Connect Account	Calendar		Connecter le compte
 Remove Account	Calendar		Retirer le compte
 Date	Calendar		Date
@@ -282,3 +281,10 @@ Add…	Calendar		Ajouter…
 Enter a valid email address.	Calendar		Saisissez une adresse e-mail valide.
 Participant already added.	Calendar		Ce participant est déjà dans la liste.
 Your response	Calendar		Votre réponse
+Invalid due date (use YYYY-MM-DD)	Tasks		Date d’échéance invalide (format AAAA-MM-JJ)
+Invalid due time (use HH:MM)	Tasks		Heure d’échéance invalide (format HH:MM)
+Add Task: {title}	Tasks		Ajouter une tâche : {title}
+Create in Tasks (Today)	Tasks		Créer dans Tâches (Aujourd’hui)
+No due date	Tasks		Aucune échéance
+Task • Due {due}	Tasks		Tâche • Échéance : {due}
+Calendar & Tasks	Calendar		Calendrier et Tâches

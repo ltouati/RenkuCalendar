@@ -42,10 +42,10 @@ ICS Subscription	Calendar		ICS 照会
 Add Account…	Calendar		アカウントを追加…
 Add Calendar Account	Calendar		カレンダーアカウントを追加
 Connect Google Calendar, Apple iCloud, or any CalDAV server.	Calendar		Google カレンダー、Apple iCloud、または CalDAV サーバーに接続します。
-Sign in with Google (OAuth 2.0) for events & calendars	Calendar		Google でサインインしてカレンダーと予定を同期
-Connect via iCloud CalDAV with an app-specific password	Calendar		Apple Account と App 用パスワードで接続
+Sign in with Google for your calendars and events	Calendar		Google でサインインしてカレンダーと予定を同期
+Connect with your Apple Account and an app-specific password	Calendar		Apple Account と App 用パスワードで接続
 Nextcloud, Fastmail, Radicale, Baïkal, or any CalDAV URL	Calendar		Nextcloud・Fastmail・Radicale・Baïkal などの CalDAV URL
-Read-only webcal:// or https:// .ics feed URL	Calendar		読み取り専用のカレンダーリンク（.ics / webcal）
+Subscribe to a public calendar link (.ics)	Calendar		公開カレンダーリンクを購読 (.ics)
 Sync All Now	Calendar		今すぐ同期
 Synced	Calendar		同期済み
 Syncing…	Calendar		同期中…
@@ -56,19 +56,18 @@ Server URL	Calendar		サーバー URL
 Display Name	Calendar		表示名
 Username / Email	Calendar		ユーザー名 / メール
 Password / Access Token	Calendar		パスワード / トークン
-OAuth Client ID (optional)	Calendar		OAuth クライアント ID (任意)
-OAuth Client Secret (optional)	Calendar		OAuth クライアントシークレット (任意)
+Advanced	Calendar		詳細設定
+Custom Client ID (optional)	Calendar		カスタムクライアント ID (任意)
+Custom Client Secret (optional)	Calendar		カスタムクライアントシークレット (任意)
 Sign in with Google	Calendar		Google でサインイン
 Signing in with Google…	Calendar		Google にサインイン中…
 Google Client ID is required for browser sign-in.	Calendar		ブラウザサインインには Google クライアント ID が必要です。
 Google sign-in is not configured for this build.	Calendar		このビルドでは Google サインインが設定されていません。
-OAuth Client ID	Calendar		OAuth クライアント ID
-OAuth Client Secret	Calendar		OAuth クライアントシークレット
-Opens your browser to sign in securely with Google (OAuth 2.0).	Calendar		ブラウザを開いて Google で安全にサインインします。
+Opens your browser to sign in securely with Google.	Calendar		ブラウザを開いて Google で安全にサインインします。
 App-Specific Password	Calendar		アプリ用パスワード
 Generate an app-specific password at account.apple.com.	Calendar		account.apple.com でアプリ用パスワードを作成してください。
 Credentials are stored privately on this computer.	Calendar		認証情報はこのコンピュータ上にプライベート保存されます。
-Also sync Tasks (VTODO) with Tasks app	Calendar		タスクアプリとタスクも同期する
+Also sync tasks with the Tasks app	Calendar		タスクアプリとタスクも同期する
 Connect Account	Calendar		アカウントを接続
 Remove Account	Calendar		アカウントを削除
 Date	Calendar		日付
@@ -282,3 +281,10 @@ Add…	Calendar		追加…
 Enter a valid email address.	Calendar		有効なメールアドレスを入力してください。
 Participant already added.	Calendar		この参加者はすでに追加されています。
 Your response	Calendar		あなたの返答
+Invalid due date (use YYYY-MM-DD)	Tasks		期限日が無効です (YYYY-MM-DD 形式で入力)
+Invalid due time (use HH:MM)	Tasks		期限時刻が無効です (HH:MM 形式で入力)
+Add Task: {title}	Tasks		タスクを追加: {title}
+Create in Tasks (Today)	Tasks		タスクに追加 (今日)
+No due date	Tasks		期限なし
+Task • Due {due}	Tasks		タスク • 期限 {due}
+Calendar & Tasks	Calendar		カレンダーとタスク

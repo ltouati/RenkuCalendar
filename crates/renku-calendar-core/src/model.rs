@@ -1722,7 +1722,7 @@ impl CalendarWorkspace {
                 end_time: CivilTime { hour: 15, minute: 30 },
                 all_day: false,
                 location: "Renku Studio".to_string(),
-                notes: "Align BeOS yellow window tab, Google / iCloud / CalDAV sync, and BFS event attributes.".to_string(),
+                notes: "Align window styling, Google / iCloud / CalDAV sync, and local calendar storage.".to_string(),
                 rrule: Some(RecurrenceRule::weekly_on(tue.weekday_mon0())),
                 alert_minutes: Some(15),
                 linked_task_id: Some("demo-task-mocks".to_string()),

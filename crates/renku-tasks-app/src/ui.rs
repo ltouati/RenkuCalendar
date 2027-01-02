@@ -27,11 +27,77 @@ use renku_calendar_core::ui_common::{
     E2eAction, lerp_rgb, parse_e2e_actions, soft_tint_rgb, write_e2e_marker,
 };
 use renku_kit::{
-    HaikuTheme, MenuBarState, MenuItem, TopMenu, drain_evicted_aa_images, renku_menu_bar_backdrop,
-    renku_menu_bar_interactive, renku_popup_menu_items,
+    CaretBlinkState, HaikuTheme, MenuBarState, MenuItem, TopMenu, drain_evicted_aa_images,
+    renku_menu_bar_backdrop, renku_menu_bar_interactive, renku_popup_menu_items,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+fn caret_bar(height_px: f32, color: u32, visible: bool) -> gpui::Div {
+    div()
+        .w(px(1.5))
+        .h(px(height_px))
+        .flex_shrink_0()
+        .when(visible, |el| el.bg(rgb(color)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_text_with_caret(
+    val: String,
+    placeholder: Option<String>,
+    focused: bool,
+    caret_visible: bool,
+    font_sz: f32,
+    fg: u32,
+    muted: u32,
+    caret_color: u32,
+) -> gpui::Div {
+    let caret_h = (font_sz * 1.15).round().max(11.0);
+    let mut row = div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .flex()
+        .items_center()
+        .text_size(px(font_sz));
+    if val.is_empty() {
+        if focused {
+            row = row.child(caret_bar(caret_h, caret_color, caret_visible));
+        }
+        if let Some(ph) = placeholder {
+            row = row.child(div().text_color(rgb(muted)).child(ph));
+        }
+    } else {
+        row = row.child(div().text_color(rgb(fg)).child(val));
+        if focused {
+            row = row.child(caret_bar(caret_h, caret_color, caret_visible));
+        }
+    }
+    row
+}
+
+fn smart_card_dot_color(filter: SmartListFilter, dark: bool) -> u32 {
+    match filter {
+        SmartListFilter::Today => {
+            if dark {
+                0x5C9EFF
+            } else {
+                COLOR_BLUE
+            }
+        }
+        SmartListFilter::Scheduled => COLOR_CORAL,
+        SmartListFilter::All => {
+            if dark {
+                0xA0A5B0
+            } else {
+                0x4A4D55
+            }
+        }
+        SmartListFilter::Flagged => COLOR_AMBER,
+        SmartListFilter::Completed => 0x2EA056,
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct TasksLaunchConfig {
@@ -118,6 +184,7 @@ pub struct TasksView {
     new_list_name: String,
     selected_task_uid: Option<String>,
     active_field: ActiveField,
+    caret_blink: CaretBlinkState,
     modal: ActiveModal,
     draft: TaskDraft,
     context_menu: Option<ContextMenuPopup>,
@@ -180,6 +247,7 @@ impl TasksView {
             new_list_name: String::new(),
             selected_task_uid: initial_sel,
             active_field: ActiveField::None,
+            caret_blink: CaretBlinkState::new(),
             modal: ActiveModal::None,
             draft: TaskDraft::default(),
             context_menu: None,
@@ -337,10 +405,19 @@ impl TasksView {
         }
     }
 
+    fn set_active_field(&mut self, field: ActiveField) {
+        self.active_field = field;
+        if field == ActiveField::None {
+            self.caret_blink.disarm();
+        } else {
+            self.caret_blink.reset();
+        }
+    }
+
     fn clear_search(&mut self, cx: &mut Context<Self>) {
         self.search_query.clear();
         if self.active_field == ActiveField::Search {
-            self.active_field = ActiveField::None;
+            self.set_active_field(ActiveField::None);
         }
         self.ensure_valid_selection();
         self.rebuild_menus();
@@ -463,7 +540,7 @@ impl TasksView {
 
     fn close_modal(&mut self) {
         self.modal = ActiveModal::None;
-        self.active_field = ActiveField::None;
+        self.set_active_field(ActiveField::None);
     }
 
     fn default_list_id(&self) -> String {
@@ -493,7 +570,7 @@ impl TasksView {
             notes: String::new(),
         };
         self.modal = ActiveModal::EditTask { editing_uid: None };
-        self.active_field = ActiveField::EditTitle;
+        self.set_active_field(ActiveField::EditTitle);
         self.context_menu = None;
         cx.notify();
     }
@@ -515,7 +592,7 @@ impl TasksView {
         self.modal = ActiveModal::EditTask {
             editing_uid: Some(t.uid),
         };
-        self.active_field = ActiveField::EditTitle;
+        self.set_active_field(ActiveField::EditTitle);
         self.context_menu = None;
         cx.notify();
     }
@@ -537,7 +614,8 @@ impl TasksView {
             match CivilDate::parse(&self.draft.due_date_str) {
                 Some(d) => Some(d),
                 None => {
-                    self.show_toast("Invalid due date (use YYYY-MM-DD)");
+                    let msg = self.tr("Invalid due date (use YYYY-MM-DD)").to_string();
+                    self.show_toast(msg);
                     cx.notify();
                     return;
                 }
@@ -549,7 +627,8 @@ impl TasksView {
             match CivilTime::parse(&self.draft.due_time_str) {
                 Some(t) => Some(t),
                 None => {
-                    self.show_toast("Invalid due time (use HH:MM)");
+                    let msg = self.tr("Invalid due time (use HH:MM)").to_string();
+                    self.show_toast(msg);
                     cx.notify();
                     return;
                 }
@@ -639,7 +718,7 @@ impl TasksView {
         };
         self.context_menu = None;
         self.menu_state.close();
-        self.active_field = ActiveField::None;
+        self.set_active_field(ActiveField::None);
         self.modal = ActiveModal::ConfirmDelete {
             uid: t.uid,
             title: t.title,
@@ -759,13 +838,13 @@ impl TasksView {
                 cx.notify();
             }
             TaskCmd::FocusSearch => {
-                self.active_field = ActiveField::Search;
+                self.set_active_field(ActiveField::Search);
                 cx.notify();
             }
             TaskCmd::OpenAddList => {
                 self.new_list_name.clear();
                 self.modal = ActiveModal::AddList;
-                self.active_field = ActiveField::NewListName;
+                self.set_active_field(ActiveField::NewListName);
                 cx.notify();
             }
             TaskCmd::Quit => cx.quit(),
@@ -775,7 +854,7 @@ impl TasksView {
     fn select_smart(&mut self, filter: SmartListFilter, cx: &mut Context<Self>) {
         self.smart_filter = Some(filter);
         self.selected_list_id = None;
-        self.active_field = ActiveField::None;
+        self.set_active_field(ActiveField::None);
         self.ensure_valid_selection();
         self.rebuild_menus();
         cx.notify();
@@ -805,11 +884,11 @@ impl TasksView {
                     }
                 }
                 "quick-add" => {
-                    self.active_field = ActiveField::QuickAdd;
+                    self.set_active_field(ActiveField::QuickAdd);
                     cx.notify();
                 }
                 "subtask-add" => {
-                    self.active_field = ActiveField::SubtaskAdd;
+                    self.set_active_field(ActiveField::SubtaskAdd);
                     cx.notify();
                 }
                 "toggle-done" => self.dispatch_cmd(TaskCmd::ToggleComplete, cx),
@@ -858,7 +937,7 @@ impl TasksView {
                         self.persist_if_writable();
                         cx.notify();
                     } else if let Some(rest) = other.strip_prefix("search ") {
-                        self.active_field = ActiveField::Search;
+                        self.set_active_field(ActiveField::Search);
                         self.search_query = rest.trim().to_string();
                         self.ensure_valid_selection();
                         self.rebuild_menus();
@@ -943,7 +1022,7 @@ impl TasksView {
                 } else if self.modal != ActiveModal::None {
                     self.close_modal();
                 } else if self.active_field != ActiveField::None {
-                    self.active_field = ActiveField::None;
+                    self.set_active_field(ActiveField::None);
                 }
                 cx.notify();
             }
@@ -960,7 +1039,7 @@ impl TasksView {
                 } else {
                     (cur + 1) % FIELDS.len()
                 };
-                self.active_field = FIELDS[next];
+                self.set_active_field(FIELDS[next]);
                 cx.notify();
             }
             "enter" | "return" => match self.modal {
@@ -1052,6 +1131,9 @@ impl TasksView {
     }
 
     fn clear_active_field(&mut self) {
+        if self.active_field != ActiveField::None {
+            self.caret_blink.reset();
+        }
         match self.active_field {
             ActiveField::None => {}
             ActiveField::Search => {
@@ -1070,6 +1152,9 @@ impl TasksView {
     }
 
     fn insert_into_active_field(&mut self, text: &str) {
+        if self.active_field != ActiveField::None {
+            self.caret_blink.reset();
+        }
         let clean: String = sanitize_display_text(text, false)
             .chars()
             .take(512)
@@ -1092,6 +1177,9 @@ impl TasksView {
     }
 
     fn backspace_active_field(&mut self) {
+        if self.active_field != ActiveField::None {
+            self.caret_blink.reset();
+        }
         match self.active_field {
             ActiveField::None => {}
             ActiveField::Search => {
@@ -1196,6 +1284,10 @@ impl Render for TasksView {
         );
 
         // 2. Icon-free Top Toolbar (Search tasks...   Sort: Due Date   + New Task)
+        let caret_active = self.active_field != ActiveField::None;
+        self.caret_blink.ensure(caret_active, cx);
+        let caret_visible = caret_active && self.caret_blink.is_visible();
+
         let search_focused = self.active_field == ActiveField::Search;
         let sort_label = match self.sort_order {
             TaskSortOrder::DueDate => self.tr("Sort: Due Date"),
@@ -1228,7 +1320,7 @@ impl Render for TasksView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _ev, _w, cx| {
-                            this.active_field = ActiveField::Search;
+                            this.set_active_field(ActiveField::Search);
                             cx.notify();
                         }),
                     )
@@ -1237,18 +1329,16 @@ impl Render for TasksView {
                             .w(px(s(13.0)))
                             .h(px(s(13.0))),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_size(px(small_sz))
-                            .text_color(rgb(if self.search_query.is_empty() { muted } else { fg }))
-                            .child(if self.search_query.is_empty() {
-                                self.tr("Search tasks…").to_string()
-                            } else {
-                                self.search_query.clone()
-                            }),
-                    )
+                    .child(render_text_with_caret(
+                        self.search_query.clone(),
+                        Some(self.tr("Search tasks…").to_string()),
+                        search_focused,
+                        caret_visible,
+                        small_sz,
+                        fg,
+                        muted,
+                        fg,
+                    ))
                     .when(!self.search_query.is_empty(), |el| {
                         el.child(
                             div()
@@ -1258,13 +1348,10 @@ impl Render for TasksView {
                                 .text_size(px(small_sz))
                                 .text_color(rgb(muted))
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        cx.stop_propagation();
-                                        this.clear_search(cx);
-                                    }),
-                                )
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.clear_search(cx);
+                                }))
                                 .child("×"),
                         )
                     }),
@@ -1289,12 +1376,9 @@ impl Render for TasksView {
                             .text_size(px(small_sz))
                             .text_color(rgb(fg))
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _w, cx| {
-                                    this.dispatch_cmd(TaskCmd::CycleSort, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.dispatch_cmd(TaskCmd::CycleSort, cx);
+                            }))
                             .child(sort_label.to_string())
                             .child(
                                 img(task_icon_image(TaskIcon::ChevronDown, s(11.0) as u32, muted))
@@ -1315,12 +1399,9 @@ impl Render for TasksView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xFFFFFF))
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _w, cx| {
-                                    this.dispatch_cmd(TaskCmd::NewTask, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.dispatch_cmd(TaskCmd::NewTask, cx);
+                            }))
                             .child(self.tr("+ New Task").to_string()),
                     ),
             );
@@ -1329,10 +1410,10 @@ impl Render for TasksView {
         let sidebar = self.render_sidebar(bg_sidebar, bg_card, border, hairline, fg, muted, accent, dark, font_sz, small_sz, xs_sz, s, cx);
 
         // 4. Center Task List Pane
-        let center = self.render_center_list(bg_list, bg_card, border, hairline, fg, muted, accent, dark, font_sz, small_sz, xs_sz, s, cx);
+        let center = self.render_center_list(bg_list, bg_card, border, hairline, fg, muted, accent, dark, caret_visible, font_sz, small_sz, xs_sz, s, cx);
 
         // 5. Right Inspector Panel
-        let inspector = self.render_inspector(bg_inspector, bg_card, border, hairline, fg, muted, accent, danger, dark, font_sz, small_sz, xs_sz, s, cx);
+        let inspector = self.render_inspector(bg_inspector, bg_card, border, hairline, fg, muted, accent, danger, dark, caret_visible, font_sz, small_sz, xs_sz, s, cx);
 
         let mut root = div()
             .id("tasks-root")
@@ -1461,7 +1542,8 @@ impl Render for TasksView {
 
         if self.modal != ActiveModal::None {
             root = root.child(self.render_modal(
-                bg_card, border, fg, muted, accent, danger, dark, font_sz, small_sz, xs_sz, s, cx,
+                bg_card, border, fg, muted, accent, danger, dark, caret_visible, font_sz, small_sz,
+                xs_sz, s, cx,
             ));
         }
 
@@ -1534,18 +1616,20 @@ impl TasksView {
 
         let smart_card = |id: &'static str,
                           filter: SmartListFilter,
-                          dot_color: Option<u32>,
+                          dot_color: u32,
                           count: usize,
                           label: String,
                           cx: &mut Context<Self>| {
             let active = self.selected_list_id.is_none() && self.smart_filter == Some(filter);
+            let card_bg = if active { sel_bg } else { bg_card };
+            let dot_ring = lerp_rgb(dot_color, card_bg, 0.30);
             div()
                 .id(id)
                 .flex_1()
                 .h(px(s(76.0)))
                 .p(px(s(10.0)))
                 .rounded(px(8.0))
-                .bg(rgb(if active { sel_bg } else { bg_card }))
+                .bg(rgb(card_bg))
                 .border_1()
                 .border_color(rgb(if active { accent } else { border }))
                 .flex()
@@ -1556,14 +1640,15 @@ impl TasksView {
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _w, cx| this.select_smart(filter, cx)),
                 )
-                .child(match dot_color {
-                    Some(c) => div()
+                .child(
+                    div()
                         .w(px(s(10.0)))
                         .h(px(s(10.0)))
                         .rounded(px(s(5.0)))
-                        .bg(rgb(c)),
-                    None => div().h(px(s(10.0))),
-                })
+                        .bg(rgb(dot_color))
+                        .border_1()
+                        .border_color(rgb(dot_ring)),
+                )
                 .child(
                     div()
                         .flex()
@@ -1598,7 +1683,7 @@ impl TasksView {
                     .child(smart_card(
                         "sm-today",
                         SmartListFilter::Today,
-                        None,
+                        smart_card_dot_color(SmartListFilter::Today, dark),
                         counts.today,
                         self.tr("Today").to_string(),
                         cx,
@@ -1606,7 +1691,7 @@ impl TasksView {
                     .child(smart_card(
                         "sm-sched",
                         SmartListFilter::Scheduled,
-                        Some(COLOR_CORAL),
+                        smart_card_dot_color(SmartListFilter::Scheduled, dark),
                         counts.scheduled,
                         self.tr("Scheduled").to_string(),
                         cx,
@@ -1619,7 +1704,7 @@ impl TasksView {
                     .child(smart_card(
                         "sm-all",
                         SmartListFilter::All,
-                        Some(if dark { 0xA0A5B0 } else { 0x4A4D55 }),
+                        smart_card_dot_color(SmartListFilter::All, dark),
                         counts.all,
                         self.tr("All").to_string(),
                         cx,
@@ -1627,7 +1712,7 @@ impl TasksView {
                     .child(smart_card(
                         "sm-flag",
                         SmartListFilter::Flagged,
-                        Some(COLOR_AMBER),
+                        smart_card_dot_color(SmartListFilter::Flagged, dark),
                         counts.flagged,
                         self.tr("Flagged").to_string(),
                         cx,
@@ -1674,7 +1759,7 @@ impl TasksView {
                         cx.listener(move |this, _ev, _w, cx| {
                             this.selected_list_id = Some(lid.clone());
                             this.smart_filter = None;
-                            this.active_field = ActiveField::None;
+                            this.set_active_field(ActiveField::None);
                             this.ensure_valid_selection();
                             this.rebuild_menus();
                             cx.notify();
@@ -1782,6 +1867,7 @@ impl TasksView {
         muted: u32,
         accent: u32,
         dark: bool,
+        caret_visible: bool,
         font_sz: f32,
         small_sz: f32,
         xs_sz: f32,
@@ -1900,7 +1986,7 @@ impl TasksView {
                         MouseButton::Left,
                         cx.listener(move |this, ev_m: &gpui::MouseDownEvent, _w, cx| {
                             this.selected_task_uid = Some(uid_sel.clone());
-                            this.active_field = ActiveField::None;
+                            this.set_active_field(ActiveField::None);
                             this.context_menu = None;
                             this.rebuild_menus();
                             if ev_m.click_count >= 2 {
@@ -2037,7 +2123,7 @@ impl TasksView {
                             MouseButton::Left,
                             cx.listener(move |this, ev_m: &gpui::MouseDownEvent, _w, cx| {
                                 this.selected_task_uid = Some(uid_sel.clone());
-                                this.active_field = ActiveField::None;
+                                this.set_active_field(ActiveField::None);
                                 this.context_menu = None;
                                 this.rebuild_menus();
                                 if ev_m.click_count >= 2 {
@@ -2128,27 +2214,24 @@ impl TasksView {
                     .border_color(rgb(if qa_focused { accent } else { border }))
                     .flex()
                     .items_center()
-                    .text_size(px(small_sz))
-                    .text_color(rgb(if self.quick_add_text.is_empty() && !qa_focused {
-                        muted
-                    } else {
-                        fg
-                    }))
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _ev, _w, cx| {
-                            this.active_field = ActiveField::QuickAdd;
+                            this.set_active_field(ActiveField::QuickAdd);
                             cx.notify();
                         }),
                     )
-                    .child(if self.quick_add_text.is_empty() && !qa_focused {
-                        self.tr("+ Add a task…").to_string()
-                    } else if qa_focused {
-                        format!("{}|", self.quick_add_text)
-                    } else {
-                        self.quick_add_text.clone()
-                    }),
+                    .child(render_text_with_caret(
+                        self.quick_add_text.clone(),
+                        Some(self.tr("+ Add a task…").to_string()),
+                        qa_focused,
+                        caret_visible,
+                        small_sz,
+                        fg,
+                        muted,
+                        fg,
+                    )),
             );
 
         div()
@@ -2208,6 +2291,7 @@ impl TasksView {
         accent: u32,
         danger: u32,
         dark: bool,
+        caret_visible: bool,
         font_sz: f32,
         small_sz: f32,
         xs_sz: f32,
@@ -2474,27 +2558,26 @@ impl TasksView {
             div()
                 .id("subtask-add-in")
                 .pt(px(2.0))
-                .text_size(px(xs_sz))
-                .text_color(rgb(if self.subtask_add_text.is_empty() && !st_focused {
-                    muted
-                } else {
-                    fg
-                }))
+                .flex()
+                .items_center()
                 .cursor_text()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _w, cx| {
-                        this.active_field = ActiveField::SubtaskAdd;
+                        this.set_active_field(ActiveField::SubtaskAdd);
                         cx.notify();
                     }),
                 )
-                .child(if self.subtask_add_text.is_empty() && !st_focused {
-                    self.tr("+ Add subtask…").to_string()
-                } else if st_focused {
-                    format!("{}|", self.subtask_add_text)
-                } else {
-                    self.subtask_add_text.clone()
-                }),
+                .child(render_text_with_caret(
+                    self.subtask_add_text.clone(),
+                    Some(self.tr("+ Add subtask…").to_string()),
+                    st_focused,
+                    caret_visible,
+                    xs_sz,
+                    fg,
+                    muted,
+                    fg,
+                )),
         );
 
         let mut details = div()
@@ -2574,13 +2657,10 @@ impl TasksView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xFFFFFF))
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.dispatch_cmd(TaskCmd::ToggleComplete, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                this.dispatch_cmd(TaskCmd::ToggleComplete, cx);
+                            }))
                             .child(complete_btn_label.to_string()),
                     )
                     .child(
@@ -2598,13 +2678,10 @@ impl TasksView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(fg))
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.dispatch_cmd(TaskCmd::EditSelected, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                this.dispatch_cmd(TaskCmd::EditSelected, cx);
+                            }))
                             .child(self.tr("Edit").to_string()),
                     )
                     .child(
@@ -2622,13 +2699,10 @@ impl TasksView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(danger))
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.dispatch_cmd(TaskCmd::DeleteSelected, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                this.dispatch_cmd(TaskCmd::DeleteSelected, cx);
+                            }))
                             .child(self.tr("Delete").to_string()),
                     ),
             )
@@ -2644,6 +2718,7 @@ impl TasksView {
         accent: u32,
         danger: u32,
         dark: bool,
+        caret_visible: bool,
         font_sz: f32,
         small_sz: f32,
         xs_sz: f32,
@@ -2678,17 +2753,24 @@ impl TasksView {
                         .border_color(rgb(if focused { accent } else { border }))
                         .flex()
                         .items_center()
-                        .text_size(px(small_sz))
-                        .text_color(rgb(fg))
                         .cursor_text()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, _w, cx| {
-                                this.active_field = field;
+                                this.set_active_field(field);
                                 cx.notify();
                             }),
                         )
-                        .child(if focused { format!("{val}|") } else { val }),
+                        .child(render_text_with_caret(
+                            val,
+                            None,
+                            focused,
+                            caret_visible,
+                            small_sz,
+                            fg,
+                            muted,
+                            fg,
+                        )),
                 )
         };
 
@@ -3021,13 +3103,10 @@ impl TasksView {
                                     .text_size(px(small_sz))
                                     .text_color(rgb(fg))
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.close_modal();
-                                            cx.notify();
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.close_modal();
+                                        cx.notify();
+                                    }))
                                     .child(self.tr("Cancel").to_string()),
                             )
                             .child(
@@ -3043,12 +3122,9 @@ impl TasksView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xFFFFFF))
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.commit_task_draft(cx);
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.commit_task_draft(cx);
+                                    }))
                                     .child(self.tr("Save").to_string()),
                             ),
                     )
@@ -3134,13 +3210,10 @@ impl TasksView {
                                     .text_size(px(small_sz))
                                     .text_color(rgb(fg))
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.close_modal();
-                                            cx.notify();
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.close_modal();
+                                        cx.notify();
+                                    }))
                                     .child(self.tr("Cancel").to_string()),
                             )
                             .child(
@@ -3156,12 +3229,9 @@ impl TasksView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xFFFFFF))
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.confirm_delete_task(cx);
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.confirm_delete_task(cx);
+                                    }))
                                     .child(self.tr("Delete").to_string()),
                             ),
                     )
@@ -3209,13 +3279,10 @@ impl TasksView {
                                 .text_size(px(small_sz))
                                 .text_color(rgb(fg))
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.close_modal();
-                                        cx.notify();
-                                    }),
-                                )
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.close_modal();
+                                    cx.notify();
+                                }))
                                 .child(self.tr("Cancel").to_string()),
                         )
                         .child(
@@ -3231,12 +3298,9 @@ impl TasksView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xFFFFFF))
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.commit_add_list(cx);
-                                    }),
-                                )
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.commit_add_list(cx);
+                                }))
                                 .child(self.tr("Add List").to_string()),
                         ),
                 ),
@@ -3271,9 +3335,9 @@ impl TasksView {
 mod tests {
     use super::*;
     use gpui::{
-        AppContext, Application, Bounds, Keystroke, Modifiers, MouseDownEvent, PlatformInput,
-        Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, WindowBounds, WindowOptions,
-        size,
+        AppContext, Application, Bounds, Keystroke, Modifiers, MouseDownEvent, MouseUpEvent,
+        PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, WindowBounds,
+        WindowOptions, size,
     };
     use gpui_renku::RenkuPlatform;
 
@@ -3289,6 +3353,15 @@ mod tests {
 
     fn mouse_down(button: MouseButton, x: f32, y: f32) -> PlatformInput {
         mouse_down_clicks(button, x, y, 1)
+    }
+
+    fn mouse_up(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
     }
 
     fn key_down(key: &str) -> PlatformInput {
@@ -3536,6 +3609,7 @@ mod tests {
                 // Inspector Edit button opens EditTask modal and saves edit
                 // Inspector bottom buttons are at y ~ 632 (Mark Complete | Edit | Delete)
                 dispatch(cx, mouse_down(MouseButton::Left, 955.0, 632.0));
+                dispatch(cx, mouse_up(MouseButton::Left, 955.0, 632.0));
                 let _ = handle.update(cx, |view, _, cx| {
                     assert_eq!(
                         view.modal,
@@ -3575,6 +3649,7 @@ mod tests {
                 draw(cx);
                 // Click Inspector Mark Incomplete button to toggle back to incomplete
                 dispatch(cx, mouse_down(MouseButton::Left, 855.0, 632.0));
+                dispatch(cx, mouse_up(MouseButton::Left, 855.0, 632.0));
                 let _ = handle.update(cx, |view, _, _| {
                     assert!(!view.workspace.task_by_uid("task-seed").unwrap().completed);
                 });
@@ -3587,6 +3662,7 @@ mod tests {
 
                 // Via Inspector Delete button
                 dispatch(cx, mouse_down(MouseButton::Left, 1020.0, 632.0));
+                dispatch(cx, mouse_up(MouseButton::Left, 1020.0, 632.0));
                 let _ = handle.update(cx, |view, _, _| {
                     assert_eq!(
                         view.modal,
@@ -3910,6 +3986,7 @@ mod tests {
                 draw(cx);
                 // Click the clear-search '×' button inside the search box (x ~ 218, y ~ 44)
                 dispatch(cx, mouse_down(MouseButton::Left, 218.0, 44.0));
+                dispatch(cx, mouse_up(MouseButton::Left, 218.0, 44.0));
                 let _ = handle.update(cx, |view, _, _| {
                     assert!(
                         view.search_query.is_empty(),
@@ -3965,6 +4042,136 @@ mod tests {
         });
 
         assert!(passed.get(), "tasks full matrix test must finish");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tasks_caret_blink_arms_on_focus_disarms_idle_and_today_dot_is_visible() {
+        // Verify Today tile dot has high contrast in both light and dark themes
+        assert_eq!(smart_card_dot_color(SmartListFilter::Today, false), COLOR_BLUE);
+        assert_eq!(smart_card_dot_color(SmartListFilter::Today, true), 0x5C9EFF);
+        assert_ne!(
+            smart_card_dot_color(SmartListFilter::Today, false),
+            soft_tint_rgb(COLOR_BLUE, 0xFFFFFF, false)
+        );
+        assert_ne!(
+            smart_card_dot_color(SmartListFilter::Today, true),
+            soft_tint_rgb(COLOR_BLUE, 0x262930, true)
+        );
+
+        let tmp = std::env::temp_dir().join("renku_tasks_caret_blink_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let today = CivilDate::new(2026, 4, 21).unwrap();
+        let platform = RenkuPlatform::new_headless_software(2);
+        let data_dir = tmp.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1040.0), px(640.0)), cx);
+            let cfg = TasksLaunchConfig {
+                data_dir: Some(data_dir),
+                e2e_actions_path: None,
+                reference_date: Some(today),
+                demo_mode: true,
+            };
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("fr"));
+                    cx.new(|cx| TasksView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+
+                // Initially unfocused -> 0 Hz idle disarm
+                draw(cx);
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(view.active_field, ActiveField::None);
+                    assert!(
+                        !view.caret_blink.is_timer_armed(),
+                        "unfocused TasksView must stay at 0 Hz idle"
+                    );
+
+                    // Focus Search box -> caret timer arms and caret is visible
+                    view.dispatch_cmd(TaskCmd::FocusSearch, cx);
+                    assert_eq!(view.active_field, ActiveField::Search);
+                });
+                draw(cx);
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert!(
+                        view.caret_blink.is_timer_armed(),
+                        "focused Search box must arm CaretBlinkState timer"
+                    );
+                    assert!(view.caret_blink.is_visible());
+
+                    // Focus QuickAdd and SubtaskAdd -> stay armed
+                    view.set_active_field(ActiveField::QuickAdd);
+                    cx.notify();
+                });
+                draw(cx);
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert!(view.caret_blink.is_timer_armed());
+                    view.set_active_field(ActiveField::SubtaskAdd);
+                    cx.notify();
+                });
+                draw(cx);
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert!(view.caret_blink.is_timer_armed());
+
+                    // Open EditTask modal and test localized French date/time validation errors
+                    view.open_new_task_modal(cx);
+                    view.draft.title = "Tâche test".to_string();
+                    view.draft.due_date_str = "not-a-date".to_string();
+                    view.commit_task_draft(cx);
+                    let err_date = view
+                        .toast_msg
+                        .as_ref()
+                        .map(|(m, _)| m.as_str())
+                        .unwrap_or("");
+                    assert_eq!(err_date, "Date d’échéance invalide (format AAAA-MM-JJ)");
+
+                    view.draft.due_date_str = "2026-04-21".to_string();
+                    view.draft.due_time_str = "99:99".to_string();
+                    view.commit_task_draft(cx);
+                    let err_time = view
+                        .toast_msg
+                        .as_ref()
+                        .map(|(m, _)| m.as_str())
+                        .unwrap_or("");
+                    assert_eq!(err_time, "Heure d’échéance invalide (format HH:MM)");
+
+                    // Closing modal returns to ActiveField::None and disarms caret blink (0 Hz)
+                    view.close_modal();
+                    assert_eq!(view.active_field, ActiveField::None);
+                    assert!(
+                        !view.caret_blink.is_timer_armed(),
+                        "closing modal must disarm CaretBlinkState immediately"
+                    );
+                });
+                draw(cx);
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "tasks caret blink & i18n test must finish");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
