@@ -2,106 +2,51 @@
 
 [![CI](https://github.com/ltouati/RenkuCalendar/actions/workflows/ci.yml/badge.svg)](https://github.com/ltouati/RenkuCalendar/actions/workflows/ci.yml)
 
-Native BeOS-style **Calendar** (`apps/Calendar`) and **Tasks** (`apps/Tasks`) suite for **RenkuOS / Haiku** — offline-first, pure Rust on **GPUI**, with live sync for **Google Calendar**, **Apple iCloud**, **CalDAV**, and **ICS subscriptions**, plus native desktop reminders, **Control Center "Up Next"**, **SpotLight** search, and encrypted **RenkuPasswords** vault storage.
+Native Calendar and Tasks apps for RenkuOS that work offline first and sync cleanly with Google Calendar, Apple iCloud, CalDAV servers, and `.ics` feeds.
 
----
+![Calendar — Week View (Light)](docs/screenshots/calendar-week-light.png)
 
-## Install on RenkuOS (`x86_64`)
+| Calendar — Week (Dark, French) | Calendar — Month (Light) |
+| :---: | :---: |
+| ![Calendar Week Dark FR](docs/screenshots/calendar-week-dark-fr.png) | ![Calendar Month Light](docs/screenshots/calendar-month-light.png) |
+
+| Tasks — Today (Light) | Tasks — Today (Dark, French) |
+| :---: | :---: |
+| ![Tasks Today Light](docs/screenshots/tasks-today-light.png) | ![Tasks Today Dark FR](docs/screenshots/tasks-today-dark-fr.png) |
+
+## What It Does
+
+- **Four Calendar views with direct manipulation:** Switch between **Day**, **Week**, **Month**, and **Year** views; drag on the grid to create, move, or resize events in 15-minute steps; undo/redo (`Alt+Z` / `Alt+Shift+Z`); and read long all-day event titles cleanly with ellipsis truncation.
+- **Rich event editor, RSVPs & one-click meetings:** Inline date, time, and DST-aware IANA timezone pickers; daily/weekly/monthly/yearly recurrence (**This Event Only** or **All Events**); at-a-glance **Accepted / Maybe / Declined / Awaiting** badges; automatic **Join Meeting** links (Meet, Zoom, Teams, Jitsi, Webex); and `.ics` invite preview & import.
+- **Companion Tasks app (`apps/Tasks`):** 2×2 smart cards (**Today**, **Scheduled**, **All**, **Flagged**), custom color-coded lists, quick-add bar, due dates & alerts, priorities, interactive subtasks, and optional display/linking of dated tasks directly inside Calendar.
+- **Offline-first sync across 4 providers:** Sync **Google Calendar**, **Apple iCloud**, **CalDAV** (events + tasks), and read-only **ICS / `webcal://`** feeds with an automatic offline write queue; optional custom Google OAuth fields stay tucked behind a collapsible **Advanced** toggle.
+- **Deep RenkuOS desktop integration:** Native desktop reminders (`VALARM`), Control Center **"Up Next"** widget, **RenkuSpotLight** search & quick `task <title>` capture, and encrypted credential storage in **RenkuPasswords**.
+- **Native look, 5 languages & 0 Hz idle efficiency:** Automatically detects your RenkuOS language (**English, French, German, Spanish, Japanese**), adapts live to Light/Dark themes and HiDPI font sizes, and uses blinking text carets that disarm to **0 Hz** when unfocused.
+
+## Quick Start
+
+Install on RenkuOS (`x86_64`) from [GitHub Releases](https://github.com/ltouati/RenkuCalendar/releases):
 
 ```bash
-renku-auto-update --only calendar
+pkgman install -y renku_calendar-<version>-1-x86_64.hpkg
 ```
 
-Or download a release from [GitHub Releases](https://github.com/ltouati/RenkuCalendar/releases) and install with `pkgman install -y renku_calendar-<version>-1-x86_64.hpkg`.
+*(Or run `renku-auto-update --only calendar` if you use RenkuOS Auto Update.)*
 
----
+Open **Calendar** or **Tasks** from Deskbar **Applications → Calendar** / **Applications → Tasks**, or launch `renku-calendar` / `renku-tasks` from Terminal.
 
-## Screenshots
-
-| Calendar — Week (Light, EN) | Calendar — Week (Dark, FR) |
-| :---: | :---: |
-| [![Calendar Week Light EN](https://raw.githubusercontent.com/ltouati/RenkuCalendar/e2e-screenshots/screenshots/calendar_week_light_en.png)](https://github.com/ltouati/RenkuCalendar/blob/e2e-screenshots/screenshots/calendar_week_light_en.png) | [![Calendar Week Dark FR](https://raw.githubusercontent.com/ltouati/RenkuCalendar/e2e-screenshots/screenshots/calendar_week_dark_fr.png)](https://github.com/ltouati/RenkuCalendar/blob/e2e-screenshots/screenshots/calendar_week_dark_fr.png) |
-
-| Calendar — Month (Light, EN) | Add Account (Google / iCloud / CalDAV / ICS) |
-| :---: | :---: |
-| [![Calendar Month Light EN](https://raw.githubusercontent.com/ltouati/RenkuCalendar/e2e-screenshots/screenshots/calendar_month_light_en.png)](https://github.com/ltouati/RenkuCalendar/blob/e2e-screenshots/screenshots/calendar_month_light_en.png) | [![Add Account Modal](https://raw.githubusercontent.com/ltouati/RenkuCalendar/e2e-screenshots/screenshots/calendar_modal_add_account.png)](https://github.com/ltouati/RenkuCalendar/blob/e2e-screenshots/screenshots/calendar_modal_add_account.png) |
-
-| Tasks — Today (Light, EN) | Tasks — Today (Dark, FR) |
-| :---: | :---: |
-| [![Tasks Today Light EN](https://raw.githubusercontent.com/ltouati/RenkuCalendar/e2e-screenshots/screenshots/tasks_today_light_en.png)](https://github.com/ltouati/RenkuCalendar/blob/e2e-screenshots/screenshots/tasks_today_light_en.png) | [![Tasks Today Dark FR](https://raw.githubusercontent.com/ltouati/RenkuCalendar/e2e-screenshots/screenshots/tasks_today_dark_fr.png)](https://github.com/ltouati/RenkuCalendar/blob/e2e-screenshots/screenshots/tasks_today_dark_fr.png) |
-
----
-
-## What You Can Do
-
-### Calendar (`apps/Calendar`)
-
-- **Four Views, Instant Navigation:** Switch between **Day**, **Week**, **Month**, and **Year** views with a mini-month sidebar, all-day strip, red current-time line, and global live **Search**.
-- **Direct Manipulation:**
-  - **Drag to create:** Press and drag up or down on any empty Day/Week slot to schedule a timed event.
-  - **Drag to reschedule & resize:** Drag timed, all-day, or month events to a new time or day (including onto the mini-calendar), or drag the bottom edge to resize in 15-minute steps.
-  - **Undo / Redo (`Alt+Z` / `Alt+Shift+Z`):** Undo or redo creates, edits, moves, resizes, RSVPs, deletes, and single-occurrence splits — synced back to your remote calendar.
-- **Rich Event Editor:**
-  - **Inline pickers:** Visual date picker, multi-day end dates, quick hour/minute time picker, and full IANA **Timezone** picker (DST-aware conversions across timezones).
-  - **Recurring events:** Daily, Weekly, Monthly, and Yearly rules; editing or deleting a recurring event lets you choose **This Event Only** or **All Events**.
-  - **Participants & RSVP:** Add or remove participants by email (with inline validation and automatic full-name deduplication). Respond with **Accept**, **Maybe**, or **Decline** directly in the Inspector across Local, Google, iCloud, and CalDAV.
-  - **At-a-glance RSVP states:**
-    - **Accepted** — solid tinted card + emerald badge.
-    - **Maybe** — warm amber tint + amber `?` badge.
-    - **Declined** — hollow card, strikethrough title, crimson `×` badge, hides **Join Meeting**, and silences reminders & Control Center "Up Next".
-    - **Awaiting Reply** — hollow card with crisp calendar outline + `?` badge.
-  - **One-Click Join Meeting:** Automatically detects Google Meet, Zoom, Teams, Jitsi, and Webex links and surfaces a green **Join Meeting** button.
-- **Tasks Right on Your Schedule:** Toggle **Show Tasks** in the sidebar to view and check off dated tasks inside Week, Day, and Month grids, or link any task bidirectionally to an event.
-- **Manage Accounts & Local Calendars:** Create, rename, recolor, and delete local calendars from the sidebar (`+` / `…`), or reconnect and remove synced accounts in **Accounts → Manage Accounts…**.
-- **`.ics` Invites:** Double-click or open any `.ics` file to preview its events and choose a destination calendar before importing.
-
-### Tasks (`apps/Tasks`)
-
-- **2×2 Smart Cards:** One-click filters for **Today**, **Scheduled**, **All**, and **Flagged**, plus custom color-coded **Lists** and **Completed** history.
-- **Fast Capture & Subtasks:** Pinned `+ Add a task…` quick-add bar, due date & time, alert lead time, priority (`Low` / `Medium` / `High`), interactive **Subtasks**, delete confirmation warnings, and bidirectional links to Calendar events.
-
-### Desktop & Sync Integration
-
-- **Four Sync Providers + Offline Queue:** Sync **Google Calendar**, **Apple iCloud**, **CalDAV** (Nextcloud, Fastmail, Radicale, Baïkal — events + tasks), and read-only **ICS / `webcal://`** feeds. Edits made offline are queued automatically and replayed when you reconnect; remote edits and deletions sync cleanly via incremental deltas.
-- **Native Reminders (`VALARM`):** Background reminder service posts native RenkuOS notifications for upcoming events and due tasks, deduplicates alerts, re-arms automatically when rescheduled, and stays silent for completed tasks or declined events.
-- **Control Center "Up Next" Widget:** Shows your next imminent meeting (with one-click **Join Meeting**) or upcoming events and tasks directly in RenkuShell's Control Center.
-- **RenkuSpotLight Search:** Find upcoming recurring events and open tasks from SpotLight, or type `task <title>` to capture a task instantly.
-- **Encrypted Credentials (`RenkuPasswords`):** All account passwords and OAuth tokens are stored inside your encrypted **Passwords** vault (prompting on demand to unlock when needed, never silently downgrading to plaintext).
-- **Native Theme & 5 Languages:** Live Light/Dark theme switching, HiDPI scaling, and full localization in **English, French, German, Spanish, and Japanese**.
-
----
-
-## Connect Your Accounts
+### Connect Your Accounts
 
 Open **Accounts → Add Account…** (`Alt+A`) and pick your provider:
 
+![Add Account Modal](docs/screenshots/calendar-add-account.png)
+
 | Provider | How to Connect |
 | :--- | :--- |
-| **Google Calendar** | Select **Google Calendar** and click **Sign in with Google**. Your browser opens Google's sign-in screen and returns to Calendar automatically. |
-| **Apple iCloud** | 1. Go to [account.apple.com](https://account.apple.com) → **Sign-In and Security → App-Specific Passwords** and generate a password (`xxxx-xxxx-xxxx-xxxx`).<br>2. Select **Apple iCloud Calendar**, enter your Apple Account email and App-Specific Password, and click **Connect Account**. *(Do not use your main Apple password.)* |
-| **CalDAV Server** | Select **CalDAV Server**, enter your server `https://…` URL, username, and password, and optionally check **Also sync Tasks (VTODO)**. |
-| **ICS Subscription** | Select **ICS Subscription** and paste any `https://` or `webcal://` `.ics` feed URL (read-only). |
-
-<details>
-<summary><strong>Self-built binaries: using your own Google Cloud OAuth credentials</strong></summary>
-
-Official GitHub Releases include built-in OAuth credentials so **Sign in with Google** works out of the box. If you compile from source without them:
-
-1. In **Google Cloud Console**, enable the **Google Calendar API** and create an **OAuth client ID** of type **Desktop app**.
-2. Provide `client_id` and `client_secret` via either:
-   - Environment variables `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, or
-   - `/boot/home/config/settings/RenkuCalendar/google_oauth.json` (`chmod 600`):
-     ```json
-     {
-       "client_id": "YOUR_CLIENT_ID.apps.googleusercontent.com",
-       "client_secret": "GOCSPX-YOUR_CLIENT_SECRET"
-     }
-     ```
-     *(Add `"scope": "https://www.googleapis.com/auth/calendar.readonly"` to restrict access to read-only.)*
-
-</details>
-
----
+| **Google Calendar** | Click **Sign in with Google**; your browser signs in and returns automatically. Expand **Advanced** only if using custom OAuth credentials. |
+| **Apple iCloud** | Generate an App-Specific Password at [account.apple.com](https://account.apple.com) (`xxxx-xxxx-xxxx-xxxx`), enter your Apple Account email and password, and click **Connect Account**. |
+| **CalDAV Server** | Enter your server `https://…` URL, username, and password; optionally check **Also sync Tasks**. |
+| **ICS Subscription** | Paste any `https://` or `webcal://` `.ics` feed URL (read-only). |
 
 ## Keyboard Shortcuts
 
@@ -123,12 +68,10 @@ All `Alt+` shortcuts also accept `Ctrl` or `Cmd`.
 
 ---
 
-## CLI, Building & Architecture
-
 <details>
-<summary><strong>CLI commands (<code>renku-calendar</code> &amp; <code>renku-tasks</code>)</strong></summary>
+<summary><strong>Command-Line Options</strong></summary>
 
-Both apps install CLI symlinks at `/boot/system/bin/renku-calendar` and `/boot/system/bin/renku-tasks` (passwords/secrets must always be passed via `*-env` variables, never raw argv flags):
+Both apps install CLI commands at `/boot/system/bin/renku-calendar` and `/boot/system/bin/renku-tasks` (secrets are passed via `*-env` variables, never raw argv flags):
 
 ```bash
 # Calendar
@@ -151,12 +94,12 @@ renku-tasks done --uid <TASK_UID>
 renku-tasks add-list --name "Release"
 ```
 
-Shared GUI launch flags: `--data-dir <DIR>`, `--demo`, `--date <YYYY-MM-DD>`, `--dark` / `--light`, `--locale <en|fr|de|es|ja>`, and `--view <day|week|month|year>` (Calendar). Passing a `.ics` path opens the Import Preview modal directly.
+GUI launch flags: `--data-dir <DIR>`, `--demo`, `--date <YYYY-MM-DD>`, `--dark` / `--light`, `--locale <en|fr|de|es|ja>`, and `--view <day|week|month|year>` (Calendar). Passing a `.ics` file path opens the Import Preview modal directly.
 
 </details>
 
 <details>
-<summary><strong>Building, testing &amp; packaging from source</strong></summary>
+<summary><strong>Building from Source &amp; Custom Google OAuth Credentials</strong></summary>
 
 ```bash
 # Host unit, integration & headless GPUI tests + Clippy
@@ -171,21 +114,27 @@ HAIKU_SYSROOT=/path/to/cross-tools-x86_64/sysroot \
 VERSION=0.1.0~dev1 bash scripts/build-hpkg.sh
 ```
 
-CI runs host tests, Clippy `-D warnings`, 5-locale `.catkeys` validation, SPDX/safety checks, `x86_64-unknown-haiku` cross-compilation, and a 15-case live QEMU E2E suite ([tests/e2e/run-e2e.sh](tests/e2e/run-e2e.sh)) before publishing each `.hpkg` release.
+Official releases bundle Google OAuth credentials. For self-built binaries, create a Desktop OAuth client in Google Cloud Console (Google Calendar API enabled) and either enter it under **Add Account → Google Calendar → Advanced**, set `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, or place a `0600` file at `/boot/home/config/settings/RenkuCalendar/google_oauth.json`:
+
+```json
+{
+  "client_id": "YOUR_CLIENT_ID.apps.googleusercontent.com",
+  "client_secret": "GOCSPX-YOUR_CLIENT_SECRET"
+}
+```
 
 </details>
 
 <details>
-<summary><strong>Architecture &amp; security hardening</strong></summary>
+<summary><strong>Architecture &amp; Privacy/Security</strong></summary>
 
-- **Safety & Transport:** `#![forbid(unsafe_code)]`, zero `Arc<Mutex<...>>`, pure-Rust TLS (`rustls` + WebPKI roots, zero OpenSSL), `Zeroizing` secrets, `0600` private storage, `O_NOFOLLOW | O_NONBLOCK` atomic file I/O, and fail-closed `RenkuPasswords` IPC vault integration.
 - **Workspace Crates:**
-  - `crates/renku-calendar-core/` — Civil date/time, TZif v2 timezones, RFC 5545 `RRULE`/`EXDATE`/`.ics` parser & serializer, domain-scoped store, offline write queue, Google/iCloud/CalDAV/ICS incremental sync engine, `VALARM` reminders, `RenkuPasswords` client, and `.catkeys` i18n.
-  - `crates/renku-calendar-app/` — GPUI **Calendar** (`apps/Calendar`) & `renku-calendar` CLI.
-  - `crates/renku-tasks-app/` — GPUI **Tasks** (`apps/Tasks`) & `renku-tasks` CLI.
-  - `crates/renku-calendar-cc-widget/` — RenkuShell Control Center **Up Next** widget (`renku-calendar-widget`).
+  - `crates/renku-calendar-core/` — Civil date/time, TZif v2 timezones, RFC 5545 `RRULE`/`EXDATE`/`.ics` codec, local store, offline write queue, Google/iCloud/CalDAV/ICS sync engine, `VALARM` reminders, `RenkuPasswords` IPC client, and `.catkeys` i18n.
+  - `crates/renku-calendar-app/` — GPUI **Calendar** (`apps/Calendar`) and `renku-calendar` CLI.
+  - `crates/renku-tasks-app/` — GPUI **Tasks** (`apps/Tasks`) and `renku-tasks` CLI.
+  - `crates/renku-calendar-cc-widget/` — Control Center **Up Next** widget (`renku-calendar-widget`).
   - `crates/renku-calendar-spotlight/` — **RenkuSpotLight** plugin (`renku-calendar-plugin`).
-  - `data/catalogs/`, `packaging/`, `scripts/`, `tests/e2e/` — 5-locale `.catkeys`, HVIF `.rdef` resources, `.hpkg` packaging, and QEMU E2E suite.
+- **Security Hardening:** `#![forbid(unsafe_code)]`, pure-Rust TLS (`rustls` + WebPKI roots), `Zeroizing` in-memory secrets, `0600` private storage, `O_NOFOLLOW | O_NONBLOCK` atomic file I/O, and fail-closed `RenkuPasswords` vault storage (never silently downgrading to plaintext).
 
 </details>
 
